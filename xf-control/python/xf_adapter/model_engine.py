@@ -38,8 +38,12 @@ def _wrap_cache_method_two_tier(cls: Any) -> None:
     orig_cache = cls.__dict__["cache"]
 
     def _two_tier_cache(self: Any) -> str:
+        check_source = getattr(self, "_check_source", None)
+
         writable_dir = self.get_cache_dir()
         if self.get_cache_status():
+            if callable(check_source):
+                check_source(may_record=False)
             return writable_dir
 
         ro_root = os.environ.get("XF_READONLY_CACHE_DIR", "").strip()
@@ -54,12 +58,30 @@ def _wrap_cache_method_two_tier(cls: Any) -> None:
                 ro_candidate = os.path.join(ro_v2, rel)
                 if os.path.exists(ro_candidate):
                     prev_dir = getattr(self, "_cache_dir", writable_dir)
+                    prev_prefix = getattr(self, "_v2_cache_dir_prefix", v2_prefix)
+                    orig_get_for_spec = getattr(type(self), "get_cache_dir_for_spec", None)
+                    bound_spec_override = False
                     try:
                         self._cache_dir = ro_candidate
+                        if hasattr(self, "_v2_cache_dir_prefix"):
+                            self._v2_cache_dir_prefix = ro_v2
                         if self.get_cache_status():
+                            if callable(check_source):
+                                if callable(orig_get_for_spec):
+                                    self.get_cache_dir_for_spec = (
+                                        lambda mn, sp, _fn=orig_get_for_spec, _rv2=ro_v2: os.path.join(
+                                            _rv2, os.path.basename(_fn(mn, sp))
+                                        )
+                                    )
+                                    bound_spec_override = True
+                                check_source(may_record=False)
                             return ro_candidate
                     finally:
                         self._cache_dir = prev_dir
+                        if hasattr(self, "_v2_cache_dir_prefix"):
+                            self._v2_cache_dir_prefix = prev_prefix
+                        if bound_spec_override and "get_cache_dir_for_spec" in self.__dict__:
+                            del self.__dict__["get_cache_dir_for_spec"]
 
         return orig_cache(self)
 
