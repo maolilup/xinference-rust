@@ -81,7 +81,9 @@ impl ResolvedStatePaths {
         }
     }
 
-    /// Dynamic list of writable state paths required for consistent backup / rollback snapshots.
+    /// Dynamic list of writable state paths required for consistent backup / rollback snapshots
+    /// (SQLite DBs including `auth.db` favorites, persisted secrets, settings, v2 + legacy custom
+    /// registrations, and instance writable cache containing partial downloads & lock files).
     pub fn snapshot_manifest(&self) -> Vec<PathBuf> {
         vec![
             self.auth_db.clone(),
@@ -93,6 +95,7 @@ impl ResolvedStatePaths {
             self.system_settings_file.clone(),
             self.custom_model_v2_dir.clone(),
             self.custom_model_dir.clone(),
+            self.writable_cache_dir.clone(),
         ]
     }
 }

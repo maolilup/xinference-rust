@@ -3,6 +3,7 @@ pub mod downloads;
 pub mod favorites;
 pub mod history;
 pub mod settings;
+pub mod state_snapshot;
 
 pub use auth::{
     normalize_scopes, AccessTokenClaims, ApiKeyRecord, ApiKeyUpdatePatch, AuthDbError, AuthError,
@@ -21,6 +22,10 @@ pub use history::{
     LaunchHistoryStore, UpsertAutostartInput,
 };
 pub use settings::SystemSettingsStore;
+pub use state_snapshot::{
+    capture_state_snapshot, checkpoint_sqlite_file, restore_state_snapshot, SnapshotEntry,
+    SnapshotError, StateSnapshotManifest,
+};
 
 #[cfg(test)]
 mod tests {
