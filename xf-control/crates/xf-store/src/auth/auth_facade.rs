@@ -7,7 +7,9 @@ use crate::auth::api_key_crypto::{
     aes_decrypt_base64, aes_encrypt_base64, constant_time_eq, derive_encryption_key,
     generate_api_key, generate_urlsafe_token, hash_password, sha256_hex, verify_password,
 };
-use crate::auth::auth_sqlite::{ApiKeyRecord, AuthDbError, AuthSqlite, ModelPermission, UserRecord};
+use crate::auth::auth_sqlite::{
+    ApiKeyRecord, ApiKeyUpdatePatch, AuthDbError, AuthSqlite, ModelPermission, UserRecord,
+};
 use crate::auth::ip_key_rate_limit::IpKeyRateLimiter;
 use crate::auth::jwt_token::JwtSigner;
 use crate::auth::persisted_secret::load_or_create_persisted_secret;
@@ -295,6 +297,118 @@ impl AuthFacade {
         Ok(self.db.list_users()?)
     }
 
+    pub fn list_users_filtered(&self, source: Option<&str>) -> Result<Vec<UserRecord>, AuthError> {
+        Ok(self.db.list_users_filtered(source)?)
+    }
+
+    pub fn get_user_by_id(&self, user_id: i64) -> Result<Option<UserRecord>, AuthError> {
+        Ok(self.db.get_user_by_id(user_id)?)
+    }
+
+    fn reject_permission_escalation(
+        caller: &UserRecord,
+        requested: &[String],
+    ) -> Result<(), AuthError> {
+        let caller_scopes = normalize_scopes(caller.permissions.iter().map(String::as_str));
+        if caller_scopes.contains("admin") {
+            return Ok(());
+        }
+        let escalated: Vec<&str> = requested
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !caller_scopes.contains(*p))
+            .collect();
+        if !escalated.is_empty() {
+            return Err(AuthError::Forbidden(format!(
+                "Cannot grant permissions you do not hold: {escalated:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn reject_admin_target_takeover(
+        caller: &UserRecord,
+        target: &UserRecord,
+    ) -> Result<(), AuthError> {
+        let caller_scopes = normalize_scopes(caller.permissions.iter().map(String::as_str));
+        if caller_scopes.contains("admin") {
+            return Ok(());
+        }
+        if normalize_scopes(target.permissions.iter().map(String::as_str)).contains("admin") {
+            return Err(AuthError::Forbidden(
+                "Non-admin cannot perform this action on an admin user".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn create_user_for_caller(
+        &self,
+        caller: &UserRecord,
+        username: &str,
+        password: &str,
+        permissions: &[String],
+    ) -> Result<i64, AuthError> {
+        Self::reject_permission_escalation(caller, permissions)?;
+        self.create_user(username, password, permissions)
+    }
+
+    pub fn update_user_for_caller(
+        &self,
+        caller: &UserRecord,
+        user_id: i64,
+        enabled: Option<bool>,
+        permissions: Option<&[String]>,
+    ) -> Result<(), AuthError> {
+        let target = self
+            .db
+            .get_user_by_id(user_id)?
+            .ok_or_else(|| AuthError::NotFound("User not found".into()))?;
+        if enabled.is_some() || permissions.is_some() {
+            Self::reject_admin_target_takeover(caller, &target)?;
+        }
+        if let Some(perms) = permissions {
+            Self::reject_permission_escalation(caller, perms)?;
+        }
+        if let Some(en) = enabled {
+            self.db.set_user_enabled(user_id, en)?;
+        }
+        if let Some(perms) = permissions {
+            self.db.set_user_permissions(user_id, perms)?;
+        }
+        Ok(())
+    }
+
+    pub fn update_user_permissions_for_caller(
+        &self,
+        caller: &UserRecord,
+        user_id: i64,
+        permissions: &[String],
+    ) -> Result<(), AuthError> {
+        let target = self
+            .db
+            .get_user_by_id(user_id)?
+            .ok_or_else(|| AuthError::NotFound("User not found".into()))?;
+        Self::reject_admin_target_takeover(caller, &target)?;
+        Self::reject_permission_escalation(caller, permissions)?;
+        self.db.set_user_permissions(user_id, permissions)?;
+        Ok(())
+    }
+
+    pub fn delete_user_for_caller(
+        &self,
+        caller: &UserRecord,
+        user_id: i64,
+    ) -> Result<(), AuthError> {
+        let target = self
+            .db
+            .get_user_by_id(user_id)?
+            .ok_or_else(|| AuthError::NotFound("User not found".into()))?;
+        Self::reject_admin_target_takeover(caller, &target)?;
+        self.db.delete_user(user_id)?;
+        Ok(())
+    }
+
     pub fn create_user(
         &self,
         username: &str,
@@ -375,8 +489,36 @@ impl AuthFacade {
         Ok(self.db.list_api_keys(user_id)?)
     }
 
+    pub fn get_api_key_by_id(&self, key_id: i64) -> Result<Option<ApiKeyRecord>, AuthError> {
+        Ok(self.db.get_api_key_by_id(key_id)?)
+    }
+
     pub fn set_api_key_enabled(&self, key_id: i64, enabled: bool) -> Result<bool, AuthError> {
         Ok(self.db.set_api_key_enabled(key_id, enabled)?)
+    }
+
+    pub fn update_api_key(
+        &self,
+        key_id: i64,
+        patch: &ApiKeyUpdatePatch,
+        model_permissions: Option<&[ModelPermission]>,
+    ) -> Result<bool, AuthError> {
+        let found = self.db.update_api_key(key_id, patch)?;
+        if !found {
+            return Ok(false);
+        }
+        if let Some(perms) = model_permissions {
+            self.db.set_api_key_model_permissions(key_id, perms)?;
+        }
+        Ok(true)
+    }
+
+    pub fn set_api_key_model_permissions(
+        &self,
+        key_id: i64,
+        permissions: &[ModelPermission],
+    ) -> Result<bool, AuthError> {
+        Ok(self.db.set_api_key_model_permissions(key_id, permissions)?)
     }
 
     pub fn delete_api_key(&self, key_id: i64) -> Result<bool, AuthError> {

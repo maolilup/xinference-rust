@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use xf_store::{normalize_scopes, ModelPermission};
+use xf_store::{normalize_scopes, ApiKeyUpdatePatch, ModelPermission};
 
 use crate::app_state::SharedState;
 use crate::auth_guard::{auth_error_to_response, require_auth, MaybePeerAddr};
@@ -273,42 +273,86 @@ pub async fn list_api_keys(
     Json(out).into_response()
 }
 
-#[derive(Debug, Deserialize)]
-pub struct UpdateApiKeyPayload {
-    pub enabled: Option<bool>,
-}
-
 pub async fn update_api_key(
     State(state): State<SharedState>,
     peer: MaybePeerAddr,
     headers: HeaderMap,
     AxumPath(key_id): AxumPath<i64>,
-    Json(body): Json<UpdateApiKeyPayload>,
+    Json(body): Json<Value>,
 ) -> Response {
+    let path = format!("/v1/admin/keys/{key_id}");
     if let Err(resp) = require_auth(
         &state,
         "PUT",
-        "/v1/admin/keys",
+        &path,
         &headers,
         peer.0,
         &["keys:manage"],
     ) {
         return resp;
     }
-    if let Some(enabled) = body.enabled {
-        match state.auth.set_api_key_enabled(key_id, enabled) {
-            Ok(true) => {}
-            Ok(false) => {
+    let Some(obj) = body.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": "Request body must be a JSON object" })),
+        )
+            .into_response();
+    };
+    let mut patch = ApiKeyUpdatePatch::default();
+    if let Some(v) = obj.get("name") {
+        let Some(s) = v.as_str() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "detail": "API key name must be a string" })),
+            )
+                .into_response();
+        };
+        patch.name = Some(s.to_string());
+    }
+    if let Some(v) = obj.get("description") {
+        patch.description = Some(v.as_str().map(String::from));
+    }
+    if let Some(v) = obj.get("enabled") {
+        patch.enabled = v.as_bool().or_else(|| v.as_i64().map(|n| n != 0));
+    }
+    if let Some(v) = obj.get("expires_at") {
+        patch.expires_at = Some(v.as_str().map(String::from));
+    }
+    if let Some(v) = obj.get("rate_limit_max_failures") {
+        patch.rate_limit_max_failures = Some(v.as_i64());
+    }
+    if let Some(v) = obj.get("rate_limit_window_seconds") {
+        patch.rate_limit_window_seconds = Some(v.as_i64());
+    }
+    if let Some(v) = obj.get("rate_limit_ban_seconds") {
+        patch.rate_limit_ban_seconds = Some(v.as_i64());
+    }
+    let model_perms: Option<Vec<ModelPermission>> = match obj.get("model_permissions") {
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(p) => Some(p),
+            Err(e) => {
                 return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "detail": "API key not found" })),
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "detail": format!("Invalid model_permissions: {e}") })),
                 )
                     .into_response()
             }
-            Err(e) => return auth_error_to_response(e, &[]),
-        }
+        },
+        None => None,
+    };
+
+    match state
+        .auth
+        .update_api_key(key_id, &patch, model_perms.as_deref())
+    {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "detail": "API key not found" })),
+        )
+            .into_response(),
+        Err(e) => auth_error_to_response(e, &[]),
     }
-    Json(json!({ "ok": true })).into_response()
 }
 
 pub async fn delete_api_key(
@@ -365,10 +409,16 @@ pub async fn reveal_api_key(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ListUsersQuery {
+    pub source: Option<String>,
+}
+
 pub async fn list_users(
     State(state): State<SharedState>,
     peer: MaybePeerAddr,
     headers: HeaderMap,
+    Query(q): Query<ListUsersQuery>,
 ) -> Response {
     if let Err(resp) = require_auth(
         &state,
@@ -380,7 +430,7 @@ pub async fn list_users(
     ) {
         return resp;
     }
-    match state.auth.list_users() {
+    match state.auth.list_users_filtered(q.source.as_deref()) {
         Ok(users) => {
             let out: Vec<Value> = users
                 .into_iter()

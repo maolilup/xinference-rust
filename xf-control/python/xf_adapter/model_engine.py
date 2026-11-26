@@ -238,6 +238,38 @@ def _create_single_modality_instance(params: Dict[str, Any]) -> Any:
             model_path,
             **extra_kwargs,
         )
+    if model_type == "video":
+        from xinference.model.video.core import create_video_model_instance  # type: ignore
+
+        return create_video_model_instance(
+            model_uid,
+            model_name,
+            download_hub=resolved_hub,
+            model_path=model_path,
+            model_engine=model_engine,
+            model_format=model_format,
+            **extra_kwargs,
+        )
+    if model_type == "world":
+        from xinference.model.world.core import create_world_model_instance  # type: ignore
+
+        return create_world_model_instance(
+            model_uid,
+            model_name,
+            download_hub=resolved_hub,
+            model_path=model_path,
+            model_engine=model_engine,
+            **extra_kwargs,
+        )
+    if model_type == "flexible":
+        from xinference.model.flexible.core import create_flexible_model_instance  # type: ignore
+
+        return create_flexible_model_instance(
+            model_uid,
+            model_name,
+            model_path=model_path,
+            **extra_kwargs,
+        )
     from xinference.model.core import create_model_instance  # type: ignore
 
     return create_model_instance(

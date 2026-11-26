@@ -10,7 +10,9 @@ pub use auth_facade::{
     AuthError, AuthFacade, AuthRequestContext, AuthenticatedPrincipal, CreatedApiKeyResponse,
     LoginResponse, ERROR_CODE_IP_BANNED, ERROR_CODE_KEY_BANNED,
 };
-pub use auth_sqlite::{ApiKeyRecord, AuthDbError, ModelPermission, UserRecord};
+pub use auth_sqlite::{
+    ApiKeyRecord, ApiKeyUpdatePatch, AuthDbError, ModelPermission, UserRecord,
+};
 pub use ip_key_rate_limit::{BannedIpInfo, BannedKeyInfo, IpKeyRateLimiter, KeyIpBanInfo};
 pub use jwt_token::AccessTokenClaims;
 pub use scope_alias::{normalize_scopes, API_KEY_ALLOWED_SCOPES, INITIAL_ADMIN_PERMISSIONS};

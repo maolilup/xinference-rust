@@ -130,6 +130,17 @@ pub struct ApiKeyRecord {
     pub model_permissions: Vec<ModelPermission>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ApiKeyUpdatePatch {
+    pub name: Option<String>,
+    pub description: Option<Option<String>>,
+    pub enabled: Option<bool>,
+    pub expires_at: Option<Option<String>>,
+    pub rate_limit_max_failures: Option<Option<i64>>,
+    pub rate_limit_window_seconds: Option<Option<i64>>,
+    pub rate_limit_ban_seconds: Option<Option<i64>>,
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct RefreshTokenRecord {
@@ -343,18 +354,95 @@ impl AuthSqlite {
     }
 
     pub(crate) fn list_users(&self) -> Result<Vec<UserRecord>, AuthDbError> {
+        self.list_users_filtered(None)
+    }
+
+    pub(crate) fn list_users_filtered(
+        &self,
+        source: Option<&str>,
+    ) -> Result<Vec<UserRecord>, AuthDbError> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, username, password_hash, source, oidc_sub, enabled, must_change_password, token_version, created_at FROM users ORDER BY id",
-        )?;
-        let rows = stmt.query_map([], row_to_user_base)?;
         let mut out = Vec::new();
-        for r in rows {
-            let mut u = r?;
-            u.permissions = load_user_permissions(&conn, u.id)?;
-            out.push(u);
+        if let Some(src) = source {
+            let mut stmt = conn.prepare(
+                "SELECT id, username, password_hash, source, oidc_sub, enabled, must_change_password, token_version, created_at FROM users WHERE source = ?1 ORDER BY id",
+            )?;
+            for r in stmt.query_map(params![src], row_to_user_base)? {
+                let mut u = r?;
+                u.permissions = load_user_permissions(&conn, u.id)?;
+                out.push(u);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, username, password_hash, source, oidc_sub, enabled, must_change_password, token_version, created_at FROM users ORDER BY id",
+            )?;
+            for r in stmt.query_map([], row_to_user_base)? {
+                let mut u = r?;
+                u.permissions = load_user_permissions(&conn, u.id)?;
+                out.push(u);
+            }
         }
         Ok(out)
+    }
+
+    pub(crate) fn set_user_enabled(&self, user_id: i64, enabled: bool) -> Result<bool, AuthDbError> {
+        self.with_immediate_tx(|conn| {
+            let updated = if enabled {
+                conn.execute(
+                    "UPDATE users SET enabled = 1 WHERE id = ?1",
+                    params![user_id],
+                )?
+            } else {
+                let n = conn.execute(
+                    "UPDATE users SET enabled = 0, token_version = token_version + 1 WHERE id = ?1",
+                    params![user_id],
+                )?;
+                conn.execute(
+                    "DELETE FROM refresh_tokens WHERE user_id = ?1",
+                    params![user_id],
+                )?;
+                n
+            };
+            Ok(updated > 0)
+        })
+    }
+
+    pub(crate) fn set_user_permissions(
+        &self,
+        user_id: i64,
+        permissions: &[String],
+    ) -> Result<(), AuthDbError> {
+        self.with_immediate_tx(|conn| {
+            conn.execute(
+                "DELETE FROM user_permissions WHERE user_id = ?1",
+                params![user_id],
+            )?;
+            for p in permissions {
+                conn.execute(
+                    "INSERT OR IGNORE INTO user_permissions (user_id, permission) VALUES (?1, ?2)",
+                    params![user_id, p],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn delete_user(&self, user_id: i64) -> Result<bool, AuthDbError> {
+        self.with_immediate_tx(|conn| {
+            conn.execute(
+                "DELETE FROM refresh_tokens WHERE user_id = ?1",
+                params![user_id],
+            )?;
+            conn.execute(
+                "DELETE FROM user_permissions WHERE user_id = ?1",
+                params![user_id],
+            )?;
+            conn.execute(
+                "DELETE FROM api_keys WHERE user_id = ?1",
+                params![user_id],
+            )?;
+            Ok(conn.execute("DELETE FROM users WHERE id = ?1", params![user_id])? > 0)
+        })
     }
 
     pub(crate) fn get_user_token_version(&self, user_id: i64) -> Result<Option<i64>, AuthDbError> {
@@ -518,6 +606,117 @@ impl AuthSqlite {
                 params![i64::from(enabled), key_id],
             )?;
             Ok(updated > 0)
+        })
+    }
+
+    pub(crate) fn update_api_key(
+        &self,
+        key_id: i64,
+        patch: &ApiKeyUpdatePatch,
+    ) -> Result<bool, AuthDbError> {
+        let trimmed_name = if let Some(ref raw_name) = patch.name {
+            let t = raw_name.trim();
+            if t.is_empty() {
+                return Err(AuthDbError::ApiKeyNameRequired);
+            }
+            Some(t.to_string())
+        } else {
+            None
+        };
+        self.with_immediate_tx(|conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM api_keys WHERE id = ?1",
+                    params![key_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Ok(false);
+            }
+            if let Some(ref new_name) = trimmed_name {
+                let dup: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM api_keys WHERE id != ?1 AND lower(trim(name, char(9) || char(10) || char(11) || char(12) || char(13) || ' ')) = lower(trim(?2, char(9) || char(10) || char(11) || char(12) || char(13) || ' '))",
+                        params![key_id, new_name],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if dup.is_some() {
+                    return Err(AuthDbError::ApiKeyNameConflict);
+                }
+                conn.execute(
+                    "UPDATE api_keys SET name = ?1 WHERE id = ?2",
+                    params![new_name, key_id],
+                )?;
+            }
+            if let Some(ref desc) = patch.description {
+                conn.execute(
+                    "UPDATE api_keys SET description = ?1 WHERE id = ?2",
+                    params![desc.as_deref(), key_id],
+                )?;
+            }
+            if let Some(enabled) = patch.enabled {
+                conn.execute(
+                    "UPDATE api_keys SET enabled = ?1 WHERE id = ?2",
+                    params![i64::from(enabled), key_id],
+                )?;
+            }
+            if let Some(ref exp) = patch.expires_at {
+                conn.execute(
+                    "UPDATE api_keys SET expires_at = ?1 WHERE id = ?2",
+                    params![exp.as_deref(), key_id],
+                )?;
+            }
+            if let Some(val) = patch.rate_limit_max_failures {
+                conn.execute(
+                    "UPDATE api_keys SET rate_limit_max_failures = ?1 WHERE id = ?2",
+                    params![val, key_id],
+                )?;
+            }
+            if let Some(val) = patch.rate_limit_window_seconds {
+                conn.execute(
+                    "UPDATE api_keys SET rate_limit_window_seconds = ?1 WHERE id = ?2",
+                    params![val, key_id],
+                )?;
+            }
+            if let Some(val) = patch.rate_limit_ban_seconds {
+                conn.execute(
+                    "UPDATE api_keys SET rate_limit_ban_seconds = ?1 WHERE id = ?2",
+                    params![val, key_id],
+                )?;
+            }
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn set_api_key_model_permissions(
+        &self,
+        key_id: i64,
+        permissions: &[ModelPermission],
+    ) -> Result<bool, AuthDbError> {
+        self.with_immediate_tx(|conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM api_keys WHERE id = ?1",
+                    params![key_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Ok(false);
+            }
+            conn.execute(
+                "DELETE FROM api_key_model_permissions WHERE api_key_id = ?1",
+                params![key_id],
+            )?;
+            for perm in permissions {
+                conn.execute(
+                    "INSERT OR IGNORE INTO api_key_model_permissions (api_key_id, permission_type, permission_value) VALUES (?1, ?2, ?3)",
+                    params![key_id, perm.permission_type, perm.permission_value],
+                )?;
+            }
+            Ok(true)
         })
     }
 

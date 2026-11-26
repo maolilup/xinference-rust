@@ -465,6 +465,105 @@ def dispatch_real_inference(
         with TorchCancelGuard(model, cancel_event):
             return model.docanalyze(file_bytes=raw_bytes, filename=filename, **kwargs)
 
+    # ---------------- Extended Modalities (M4): SDAPI / ControlNet / Video / World / Flexible ----------------
+    if method == "sdapi_txt2img":
+        with TorchCancelGuard(model, cancel_event):
+            res = _resolve_awaitable(model.txt2img(**params))
+            return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
+
+    if method == "sdapi_img2img":
+        with TorchCancelGuard(model, cancel_event):
+            res = _resolve_awaitable(model.img2img(**params))
+            return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
+
+    if method == "sdapi_interrupt":
+        req_id = params.get("request_id", "")
+        abort_fn = getattr(model, "abort_request", None)
+        status = _resolve_awaitable(abort_fn(req_id)) if callable(abort_fn) else "interrupted"
+        return {"status": status}
+
+    if method == "controlnet_model_list":
+        res = _resolve_awaitable(model.controlnet_model_list())
+        return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
+
+    if method == "controlnet_module_list":
+        res = _resolve_awaitable(model.controlnet_module_list())
+        return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
+
+    if method == "controlnet_control_types":
+        res = _resolve_awaitable(model.controlnet_control_types())
+        return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
+
+    if method == "controlnet_detect":
+        with TorchCancelGuard(model, cancel_event):
+            res = _resolve_awaitable(model.controlnet_detect(**params))
+            return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
+
+    if method == "video_text_to_video":
+        kwargs = dict(params.get("kwargs") or {})
+        with TorchCancelGuard(model, cancel_event):
+            res = _resolve_awaitable(
+                model.text_to_video(
+                    prompt=params["prompt"],
+                    n=int(params.get("n", 1)),
+                    **kwargs,
+                )
+            )
+            return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
+
+    if method == "video_image_to_video":
+        from PIL import Image  # type: ignore
+
+        img = Image.open(io.BytesIO(base64.b64decode(params["image_base64"])))
+        kwargs = dict(params.get("kwargs") or {})
+        if params.get("video_base64"):
+            kwargs["video"] = base64.b64decode(params["video_base64"])
+        with TorchCancelGuard(model, cancel_event):
+            res = _resolve_awaitable(
+                model.image_to_video(
+                    image=img,
+                    prompt=params.get("prompt"),
+                    negative_prompt=params.get("negative_prompt"),
+                    n=int(params.get("n", 1)),
+                    **kwargs,
+                )
+            )
+            return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
+
+    if method == "video_flf_to_video":
+        from PIL import Image  # type: ignore
+
+        first_img = Image.open(io.BytesIO(base64.b64decode(params["first_frame_base64"])))
+        last_img = Image.open(io.BytesIO(base64.b64decode(params["last_frame_base64"])))
+        kwargs = dict(params.get("kwargs") or {})
+        with TorchCancelGuard(model, cancel_event):
+            res = _resolve_awaitable(
+                model.flf_to_video(
+                    first_frame=first_img,
+                    last_frame=last_img,
+                    prompt=params.get("prompt"),
+                    negative_prompt=params.get("negative_prompt"),
+                    n=int(params.get("n", 1)),
+                    **kwargs,
+                )
+            )
+            return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
+
+    if method == "world_generations":
+        kwargs = {k: v for k, v in params.items() if k != "model"}
+        with TorchCancelGuard(model, cancel_event):
+            res = _resolve_awaitable(model.generate(**kwargs))
+            return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
+
+    if method == "flexible_infer":
+        args = params.get("args") or []
+        kwargs = dict(params.get("kwargs") or {})
+        if not isinstance(args, list):
+            args = [args]
+        with TorchCancelGuard(model, cancel_event):
+            res = _resolve_awaitable(model.infer(*args, **kwargs))
+            return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
+
     raise ValueError(f"Unsupported inference method: {method}")
 
 
@@ -691,5 +790,37 @@ def dispatch_mock_inference(
 
     if method == "image_docanalyze":
         return {"filename": params.get("filename", "doc.pdf"), "pages": [{"page": 1, "text": "mock-doc"}]}
+
+    if method in ("sdapi_txt2img", "sdapi_img2img"):
+        return {
+            "images": [base64.b64encode(b"\x89PNG\r\n\x1a\nsdapi").decode("ascii")],
+            "parameters": {"prompt": params.get("prompt", "")},
+            "info": "{}",
+        }
+
+    if method == "sdapi_interrupt":
+        return {"status": "interrupted", "request_id": params.get("request_id", "")}
+
+    if method == "controlnet_model_list":
+        return {"model_list": ["mock-canny-v1"]}
+
+    if method == "controlnet_module_list":
+        return {"module_list": ["none", "canny", "depth"]}
+
+    if method == "controlnet_control_types":
+        return {"control_types": {"All": {"module_list": ["none", "canny"], "model_list": ["mock-canny-v1"]}}}
+
+    if method == "controlnet_detect":
+        imgs = params.get("controlnet_input_images") or []
+        return {"images": imgs if imgs else ["mock-detected-b64"], "info": "Success"}
+
+    if method in ("video_text_to_video", "video_image_to_video", "video_flf_to_video"):
+        return {"created": 0, "data": [{"url": f"mock://{method}.mp4"}]}
+
+    if method == "world_generations":
+        return {"created": 0, "data": [{"url": "mock://world.mp4"}]}
+
+    if method == "flexible_infer":
+        return {"args": params.get("args") or [], "kwargs": params.get("kwargs") or {}}
 
     return None

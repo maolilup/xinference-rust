@@ -8,9 +8,10 @@ use tower_http::cors::CorsLayer;
 use crate::app_state::SharedState;
 use crate::frontend::ShellStaticRouter;
 use crate::routes::{
-    audio_routes, auth_routes, autostart_routes, cache_download_routes, cluster_routes,
-    embedding_rerank_routes, image_routes, llm_routes, metrics_routes, model_lifecycle_routes,
-    model_routes, runtime_log_routes, security_routes, settings_routes, virtualenv_routes,
+    admin_user_routes, audio_routes, auth_routes, autostart_routes, cache_download_routes,
+    cluster_routes, embedding_rerank_routes, image_routes, llm_routes, metrics_routes,
+    model_lifecycle_routes, model_routes, runtime_log_routes, sdapi_routes, security_routes,
+    settings_routes, video_world_flexible_routes, virtualenv_routes,
 };
 
 pub fn build_router(state: SharedState) -> Router {
@@ -34,13 +35,34 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route(
             "/v1/admin/keys/:key_id",
-            delete(auth_routes::delete_api_key).put(auth_routes::update_api_key),
+            get(admin_user_routes::get_api_key)
+                .delete(auth_routes::delete_api_key)
+                .put(auth_routes::update_api_key),
         )
         .route(
             "/v1/admin/keys/:key_id/reveal",
             get(auth_routes::reveal_api_key),
         )
-        .route("/v1/admin/users", get(auth_routes::list_users))
+        .route(
+            "/v1/admin/keys/:key_id/permissions",
+            get(admin_user_routes::get_key_permissions)
+                .put(admin_user_routes::update_key_permissions),
+        )
+        .route(
+            "/v1/admin/users",
+            get(auth_routes::list_users).post(admin_user_routes::create_user),
+        )
+        .route(
+            "/v1/admin/users/:user_id",
+            get(admin_user_routes::get_user)
+                .put(admin_user_routes::update_user)
+                .delete(admin_user_routes::delete_user),
+        )
+        .route(
+            "/v1/admin/users/:user_id/permissions",
+            get(admin_user_routes::get_user_permissions)
+                .put(admin_user_routes::update_user_permissions),
+        )
         .route(
             "/v1/admin/users/:user_id/password",
             put(auth_routes::change_user_password),
@@ -245,6 +267,49 @@ pub fn build_router(state: SharedState) -> Router {
         .route(
             "/v1/images/docanalyze",
             post(image_routes::create_doc_analyze),
+        )
+        // Extended modalities (M4): SD WebUI, ControlNet, Video, Worlds, Flexible
+        .route("/sdapi/v1/options", post(sdapi_routes::sdapi_options))
+        .route("/sdapi/v1/sd-models", get(sdapi_routes::sdapi_sd_models))
+        .route("/sdapi/v1/samplers", get(sdapi_routes::sdapi_samplers))
+        .route("/sdapi/v1/upscalers", get(sdapi_routes::sdapi_upscalers))
+        .route("/sdapi/v1/loras", get(sdapi_routes::sdapi_loras))
+        .route("/sdapi/v1/progress", get(sdapi_routes::sdapi_progress))
+        .route("/sdapi/v1/interrupt", post(sdapi_routes::sdapi_interrupt))
+        .route("/sdapi/v1/txt2img", post(sdapi_routes::sdapi_txt2img))
+        .route("/sdapi/v1/img2img", post(sdapi_routes::sdapi_img2img))
+        .route(
+            "/controlnet/model_list",
+            get(sdapi_routes::controlnet_model_list),
+        )
+        .route(
+            "/controlnet/module_list",
+            get(sdapi_routes::controlnet_module_list),
+        )
+        .route(
+            "/controlnet/control_types",
+            get(sdapi_routes::controlnet_control_types),
+        )
+        .route("/controlnet/detect", post(sdapi_routes::controlnet_detect))
+        .route(
+            "/v1/video/generations",
+            post(video_world_flexible_routes::create_videos),
+        )
+        .route(
+            "/v1/video/generations/image",
+            post(video_world_flexible_routes::create_videos_from_images),
+        )
+        .route(
+            "/v1/video/generations/flf",
+            post(video_world_flexible_routes::create_videos_from_flf),
+        )
+        .route(
+            "/v1/worlds/generations",
+            post(video_world_flexible_routes::create_world),
+        )
+        .route(
+            "/v1/flexible/infers",
+            post(video_world_flexible_routes::create_flexible_infer),
         )
         // Web UI Maintenance: virtualenvs, cache, 9-state downloads, autostart
         .route(

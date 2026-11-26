@@ -192,3 +192,40 @@ pub fn require_auth(
         .map(Some)
         .map_err(|e| auth_error_to_response(e, required_scopes))
 }
+
+/// Enforce `v4.2.0` API key `model_permissions` (`all` / `model_type` / `model_uid`).
+/// JWT user sessions bypass per-key model restrictions.
+pub fn check_model_access(
+    principal: Option<&AuthenticatedPrincipal>,
+    model_uid: &str,
+    model_type: Option<&str>,
+) -> Result<(), Response> {
+    let Some(AuthenticatedPrincipal::ApiKey { api_key, .. }) = principal else {
+        return Ok(());
+    };
+    if api_key.model_permissions.is_empty() {
+        return Ok(());
+    }
+    let allowed = api_key.model_permissions.iter().any(|p| match p.permission_type.as_str() {
+        "all" => true,
+        "model_type" => match (p.permission_value.as_deref(), model_type) {
+            (Some(v), Some(mt)) => v.eq_ignore_ascii_case(mt),
+            _ => false,
+        },
+        "model_uid" | "model" | "model_name" => p
+            .permission_value
+            .as_deref()
+            .map(|v| v == model_uid)
+            .unwrap_or(false),
+        _ => false,
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "detail": format!("API key does not have permission to access model `{model_uid}`") })),
+        )
+            .into_response())
+    }
+}

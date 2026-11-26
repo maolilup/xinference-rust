@@ -1,3 +1,4 @@
+pub mod admin_user_routes;
 pub mod audio_routes;
 pub mod auth_routes;
 pub mod autostart_routes;
@@ -10,6 +11,8 @@ pub mod metrics_routes;
 pub mod model_lifecycle_routes;
 pub mod model_routes;
 pub mod runtime_log_routes;
+pub mod sdapi_routes;
 pub mod security_routes;
 pub mod settings_routes;
+pub mod video_world_flexible_routes;
 pub mod virtualenv_routes;
