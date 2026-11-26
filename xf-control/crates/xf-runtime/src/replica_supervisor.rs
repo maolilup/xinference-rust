@@ -769,3 +769,57 @@ fn now_ts() -> f64 {
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_model_venv_rejects_paths_outside_server_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed_writable = tmp.path().join("writable_venvs");
+        let allowed_shared = tmp.path().join("shared_venvs");
+        let rogue_venv = tmp.path().join("rogue_venv");
+        std::fs::create_dir_all(&allowed_writable).unwrap();
+        std::fs::create_dir_all(&allowed_shared).unwrap();
+        std::fs::create_dir_all(rogue_venv.join("Scripts")).unwrap();
+        std::fs::write(rogue_venv.join("pyvenv.cfg"), "version = 3.12.5\n").unwrap();
+        std::fs::write(rogue_venv.join("Scripts").join("python.exe"), b"").unwrap();
+
+        let abi = AbiBaseConfig::from_env(tmp.path().join("py"))
+            .with_virtualenv_root(&allowed_shared);
+        let sup = ReplicaSupervisor::new(
+            abi,
+            IpcRuntimeConfig::default(),
+            tmp.path().join("home"),
+            None,
+            tmp.path().join("writable_cache").join("v2"),
+            allowed_writable,
+            None,
+        );
+        let req = LaunchModelRequest {
+            model_uid: Some("test-uid".to_string()),
+            model_name: "demo".to_string(),
+            model_type: "LLM".to_string(),
+            model_engine: Some("llama.cpp".to_string()),
+            model_format: None,
+            model_size_in_billions: None,
+            quantization: None,
+            replica: None,
+            n_gpu: None,
+            gpu_idx: None,
+            download_hub: None,
+            model_path: None,
+            virtual_env_dir: Some(rogue_venv.to_string_lossy().into_owned()),
+            adapter_mode: None,
+            require_xinference_v420: None,
+            max_in_flight: None,
+            extra_kwargs: serde_json::Map::new(),
+        };
+        let err = sup.resolve_model_venv(&req).unwrap_err();
+        assert!(
+            matches!(err, SupervisorError::BadRequest(_)),
+            "expected BadRequest for outside venv, got {err:?}"
+        );
+    }
+}

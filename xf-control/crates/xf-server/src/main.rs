@@ -109,6 +109,8 @@ async fn main() -> anyhow::Result<()> {
         ipc_config,
         paths.xinference_home.clone(),
         paths.cache_dir.clone(),
+        paths.writable_cache_dir.clone(),
+        paths.writable_virtualenv_dir.clone(),
         args.fallback_venv.clone(),
     ));
 

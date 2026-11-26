@@ -140,3 +140,50 @@ pub fn build_adapter_spawn_spec(
         env: env_map,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn spawn_spec_propagates_custom_writable_cache_alongside_readonly_cache() {
+        let base = std::env::temp_dir().join("xf-spawn-spec-cache-test");
+        let venv = ResolvedVenv {
+            venv_root: base.join("venv"),
+            python_executable: base.join("venv").join("Scripts").join("python.exe"),
+            python_version: "3.12.5".to_string(),
+            python_abi: "3.12".to_string(),
+            base_home: None,
+            include_system_site_packages: false,
+            abi_base_paths: Vec::new(),
+        };
+        let custom_writable = base.join("custom_writable").join("v2");
+        let ro_shared = base.join("readonly_shared").join("v2");
+        let abi_cfg = AbiBaseConfig::from_env(base.join("py"))
+            .with_cache_dir(&ro_shared)
+            .with_writable_cache_dir(&custom_writable);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345);
+        let launch = AdapterLaunchConfig {
+            runtime_id: "r0".to_string(),
+            generation: 1,
+            hello_token: "tok".to_string(),
+            control_addr: addr,
+            data_addr: addr,
+            xinference_home: base.join("home"),
+            writable_cache_dir: abi_cfg.writable_cache_dir.clone(),
+            cuda_visible_devices: None,
+            adapter_mode: "model".to_string(),
+            ipc: IpcRuntimeConfig::default(),
+        };
+        let spec = build_adapter_spawn_spec(&venv, &abi_cfg, &launch);
+        assert_eq!(
+            spec.env.get("XINFERENCE_CACHE_DIR").map(String::as_str),
+            Some(base.join("custom_writable").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            spec.env.get("XF_READONLY_CACHE_DIR").map(String::as_str),
+            Some(base.join("readonly_shared").to_string_lossy().as_ref())
+        );
+    }
+}

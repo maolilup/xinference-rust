@@ -55,7 +55,12 @@ mod tests {
         )
         .unwrap();
 
-        let catalog_dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../xinference/model"));
+        let primary = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../xinference/model"));
+        let fallback = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../xinference-v4.2.0/xinference/model"
+        ));
+        let catalog_dir = if primary.is_dir() { primary } else { fallback };
         let paths = ResolvedStatePaths::resolve(&home, catalog_dir, None, Some(dist));
         let mut auth_cfg = AuthRuntimeConfig::from_env(true);
         auth_cfg.rate_limit = RateLimitSettings {
@@ -82,6 +87,8 @@ mod tests {
             IpcRuntimeConfig::default(),
             paths.xinference_home.clone(),
             paths.cache_dir.clone(),
+            paths.writable_cache_dir.clone(),
+            paths.writable_virtualenv_dir.clone(),
             None,
         ));
         let downloads = Arc::new(

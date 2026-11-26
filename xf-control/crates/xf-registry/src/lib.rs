@@ -19,7 +19,12 @@ mod tests {
 
     #[test]
     fn loads_390_v420_json_files_and_supports_v2_plus_legacy_custom_storage() {
-        let catalog_dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../xinference/model"));
+        let primary = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../xinference/model"));
+        let fallback = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../xinference-v4.2.0/xinference/model"
+        ));
+        let catalog_dir = if primary.is_dir() { primary } else { fallback };
         assert!(catalog_dir.is_dir());
 
         let tmp = tempdir().unwrap();
