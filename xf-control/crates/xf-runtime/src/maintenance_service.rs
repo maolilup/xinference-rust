@@ -1,0 +1,531 @@
+use std::collections::HashSet;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+use thiserror::Error;
+
+const MAX_RUNTIME_LOG_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Error)]
+pub enum MaintenanceError {
+    #[error("bad request: {0}")]
+    BadRequest(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Service facade separating **read-only shared reuse directories** from **writable
+/// instance-owned maintenance directories** (virtualenvs, model weight cache, runtime logs).
+/// Destructive operations (`remove_*`) are strictly confined to writable roots and reject
+/// attempts to mutate read-only production assets with `Forbidden`.
+#[derive(Debug, Clone)]
+pub struct MaintenanceService {
+    writable_venv_root: PathBuf,
+    readonly_venv_root: Option<PathBuf>,
+    writable_cache_root: PathBuf,
+    readonly_cache_root: Option<PathBuf>,
+    xinference_home: PathBuf,
+    bind_addr: String,
+}
+
+impl MaintenanceService {
+    pub fn new(
+        writable_venv_root: PathBuf,
+        readonly_venv_root: Option<PathBuf>,
+        writable_cache_root: PathBuf,
+        readonly_cache_root: Option<PathBuf>,
+        xinference_home: PathBuf,
+        bind_addr: String,
+    ) -> Self {
+        let readonly_venv_root = readonly_venv_root.filter(|p| !same_path(p, &writable_venv_root));
+        let readonly_cache_root =
+            readonly_cache_root.filter(|p| !same_path(p, &writable_cache_root));
+        Self {
+            writable_venv_root,
+            readonly_venv_root,
+            writable_cache_root,
+            readonly_cache_root,
+            xinference_home,
+            bind_addr,
+        }
+    }
+
+    pub fn writable_venv_root(&self) -> &Path {
+        &self.writable_venv_root
+    }
+
+    pub fn writable_cache_root(&self) -> &Path {
+        &self.writable_cache_root
+    }
+
+    pub fn list_virtual_envs(
+        &self,
+        model_name_filter: Option<&str>,
+        model_engine_filter: Option<&str>,
+    ) -> Vec<Value> {
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        self.scan_venv_root(
+            &self.writable_venv_root,
+            false,
+            model_name_filter,
+            model_engine_filter,
+            &mut seen,
+            &mut items,
+        );
+        if let Some(ref ro) = self.readonly_venv_root {
+            self.scan_venv_root(
+                ro,
+                true,
+                model_name_filter,
+                model_engine_filter,
+                &mut seen,
+                &mut items,
+            );
+        }
+        items.sort_by(|a, b| {
+            a.get("model_name")
+                .and_then(|v| v.as_str())
+                .cmp(&b.get("model_name").and_then(|v| v.as_str()))
+        });
+        items
+    }
+
+    pub fn list_virtual_env_packages(
+        &self,
+        model_name: &str,
+        model_engine: &str,
+        python_version: &str,
+    ) -> Result<Vec<Value>, MaintenanceError> {
+        validate_segment(model_name)?;
+        validate_segment(model_engine)?;
+        validate_segment(python_version)?;
+
+        let rel = Path::new(model_name).join(model_engine).join(python_version);
+        let writable_dir = self.writable_venv_root.join(&rel);
+        let venv_dir = if writable_dir.is_dir() {
+            writable_dir
+        } else if let Some(ro_dir) = self
+            .readonly_venv_root
+            .as_ref()
+            .map(|r| r.join(&rel))
+            .filter(|p| p.is_dir())
+        {
+            ro_dir
+        } else {
+            return Err(MaintenanceError::NotFound(format!(
+                "Virtualenv not found: {model_name}/{model_engine}/{python_version}"
+            )));
+        };
+
+        let mut packages = read_installed_dist_info_packages(&venv_dir.join("Lib").join("site-packages"));
+        packages.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+        Ok(packages
+            .into_iter()
+            .map(|(name, version, size_bytes)| {
+                json!({ "name": name, "version": version, "size_bytes": size_bytes })
+            })
+            .collect())
+    }
+
+    /// Delete ONLY an instance-owned writable virtualenv; rejects deleting read-only shared venvs.
+    pub fn remove_virtual_env(
+        &self,
+        model_name: &str,
+        model_engine: Option<&str>,
+        python_version: Option<&str>,
+    ) -> Result<bool, MaintenanceError> {
+        validate_segment(model_name)?;
+        if let Some(eng) = model_engine {
+            validate_segment(eng)?;
+        }
+        if let Some(pv) = python_version {
+            validate_segment(pv)?;
+        }
+
+        let rel = build_venv_rel(model_name, model_engine, python_version);
+        let writable_target = self.writable_venv_root.join(&rel);
+        if writable_target.exists() {
+            ensure_contained(&self.writable_venv_root, &writable_target)?;
+            fs::remove_dir_all(&writable_target)?;
+            return Ok(true);
+        }
+        if let Some(ref ro) = self.readonly_venv_root {
+            if ro.join(&rel).exists() {
+                return Err(MaintenanceError::Forbidden(format!(
+                    "Virtualenv `{}` belongs to read-only shared directory and cannot be deleted",
+                    rel.display()
+                )));
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn list_cached_models(&self, model_name_filter: Option<&str>) -> Vec<Value> {
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        self.scan_cache_root(
+            &self.writable_cache_root,
+            false,
+            model_name_filter,
+            &mut seen,
+            &mut items,
+        );
+        if let Some(ref ro) = self.readonly_cache_root {
+            self.scan_cache_root(ro, true, model_name_filter, &mut seen, &mut items);
+        }
+        items.sort_by(|a, b| {
+            a.get("model_name")
+                .and_then(|v| v.as_str())
+                .cmp(&b.get("model_name").and_then(|v| v.as_str()))
+        });
+        items
+    }
+
+    pub fn list_model_files(&self, model_version: &str) -> Result<Vec<String>, MaintenanceError> {
+        validate_segment(model_version)?;
+        let mut paths = Vec::new();
+        let w = self.writable_cache_root.join(model_version);
+        if w.exists() {
+            paths.push(w.to_string_lossy().into_owned());
+        } else if let Some(ro) = self
+            .readonly_cache_root
+            .as_ref()
+            .map(|r| r.join(model_version))
+            .filter(|p| p.exists())
+        {
+            paths.push(ro.to_string_lossy().into_owned());
+        }
+        Ok(paths)
+    }
+
+    /// Delete ONLY an instance-owned writable cache directory; rejects deleting read-only cache.
+    pub fn remove_cached_model(&self, model_version: &str) -> Result<bool, MaintenanceError> {
+        validate_segment(model_version)?;
+        let writable_target = self.writable_cache_root.join(model_version);
+        if writable_target.exists() {
+            ensure_contained(&self.writable_cache_root, &writable_target)?;
+            fs::remove_dir_all(&writable_target)?;
+            return Ok(true);
+        }
+        if let Some(ref ro) = self.readonly_cache_root {
+            if ro.join(model_version).exists() {
+                return Err(MaintenanceError::Forbidden(format!(
+                    "Cached model `{model_version}` belongs to read-only shared cache and cannot be deleted"
+                )));
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn read_runtime_logs(&self, cursor: &str) -> Value {
+        let log_path = resolve_runtime_log_path(&self.xinference_home);
+        read_bounded_log_tail(&log_path, cursor)
+    }
+
+    fn scan_venv_root(
+        &self,
+        root: &Path,
+        read_only: bool,
+        model_name_filter: Option<&str>,
+        model_engine_filter: Option<&str>,
+        seen: &mut HashSet<(String, String, String)>,
+        items: &mut Vec<Value>,
+    ) {
+        let Ok(models) = fs::read_dir(root) else {
+            return;
+        };
+        for m_entry in models.flatten() {
+            let m_path = m_entry.path();
+            if !m_path.is_dir() {
+                continue;
+            }
+            let model_name = m_entry.file_name().to_string_lossy().into_owned();
+            if model_name_filter.map(|f| f != model_name).unwrap_or(false) {
+                continue;
+            }
+            let Ok(engines) = fs::read_dir(&m_path) else {
+                continue;
+            };
+            for e_entry in engines.flatten() {
+                let e_path = e_entry.path();
+                if !e_path.is_dir() {
+                    continue;
+                }
+                let model_engine = e_entry.file_name().to_string_lossy().into_owned();
+                if model_engine_filter
+                    .map(|f| !f.eq_ignore_ascii_case(&model_engine))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let Ok(py_vers) = fs::read_dir(&e_path) else {
+                    continue;
+                };
+                for pv_entry in py_vers.flatten() {
+                    let pv_path = pv_entry.path();
+                    if !pv_path.is_dir() || !pv_path.join("pyvenv.cfg").is_file() {
+                        continue;
+                    }
+                    let python_version = pv_entry.file_name().to_string_lossy().into_owned();
+                    let key = (model_name.clone(), model_engine.clone(), python_version.clone());
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    let real_path = fs::canonicalize(&pv_path).unwrap_or_else(|_| pv_path.clone());
+                    items.push(json!({
+                        "model_name": model_name,
+                        "model_engine": model_engine,
+                        "path": pv_path.to_string_lossy(),
+                        "real_path": real_path.to_string_lossy(),
+                        "python_version": python_version,
+                        "actor_ip_address": self.bind_addr,
+                        "size_bytes": dir_size_bytes(&pv_path),
+                        "read_only": read_only,
+                    }));
+                }
+            }
+        }
+    }
+
+    fn scan_cache_root(
+        &self,
+        root: &Path,
+        read_only: bool,
+        model_name_filter: Option<&str>,
+        seen: &mut HashSet<String>,
+        items: &mut Vec<Value>,
+    ) {
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !path.is_dir() || name.starts_with('.') {
+                continue;
+            }
+            if let Some(filter) = model_name_filter {
+                if !name.to_ascii_lowercase().contains(&filter.to_ascii_lowercase()) {
+                    continue;
+                }
+            }
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let real_path = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            items.push(json!({
+                "model_name": name,
+                "model_type": Value::Null,
+                "model_engine": Value::Null,
+                "model_size_in_billions": Value::Null,
+                "model_format": Value::Null,
+                "quantization": Value::Null,
+                "model_version": name,
+                "path": path.to_string_lossy(),
+                "real_path": real_path.to_string_lossy(),
+                "actor_ip_address": self.bind_addr,
+                "size_bytes": dir_size_bytes(&path),
+                "read_only": read_only,
+            }));
+        }
+    }
+}
+
+fn validate_segment(s: &str) -> Result<(), MaintenanceError> {
+    if s.trim().is_empty()
+        || s.contains("..")
+        || s.contains('/')
+        || s.contains('\\')
+        || s.contains(':')
+    {
+        return Err(MaintenanceError::BadRequest(format!(
+            "Unsafe path segment: `{s}`"
+        )));
+    }
+    Ok(())
+}
+
+fn build_venv_rel(
+    model_name: &str,
+    model_engine: Option<&str>,
+    python_version: Option<&str>,
+) -> PathBuf {
+    let mut p = PathBuf::from(model_name);
+    if let Some(eng) = model_engine {
+        p.push(eng);
+        if let Some(pv) = python_version {
+            p.push(pv);
+        }
+    }
+    p
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn ensure_contained(root: &Path, target: &Path) -> Result<(), MaintenanceError> {
+    let canon_root = fs::canonicalize(root)?;
+    let canon_target = fs::canonicalize(target)?;
+    if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+        return Err(MaintenanceError::Forbidden(
+            "Target path escapes writable root".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_runtime_log_path(xinference_home: &Path) -> PathBuf {
+    if let Ok(dir) = std::env::var("XINFERENCE_LOG_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir).join("runtime.log");
+        }
+    }
+    xinference_home.join("logs").join("runtime.log")
+}
+
+fn read_bounded_log_tail(path: &Path, cursor: &str) -> Value {
+    let Ok(mut file) = fs::File::open(path) else {
+        return json!({ "text": "", "cursor": "", "has_more": false, "reset": false });
+    };
+    let Ok(meta) = file.metadata() else {
+        return json!({ "text": "", "cursor": "", "has_more": false, "reset": false });
+    };
+    let total_len = meta.len();
+    let parsed_offset = cursor
+        .split(':')
+        .last()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|_| !cursor.is_empty());
+
+    let (start, reset) = match parsed_offset {
+        Some(off) if off <= total_len => (off, false),
+        Some(_) => (total_len.saturating_sub(MAX_RUNTIME_LOG_BYTES as u64), true),
+        None => (
+            total_len.saturating_sub(MAX_RUNTIME_LOG_BYTES as u64),
+            !cursor.is_empty(),
+        ),
+    };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return json!({ "text": "", "cursor": "", "has_more": false, "reset": true });
+    }
+    let mut buf = vec![0u8; MAX_RUNTIME_LOG_BYTES];
+    let n = file.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+    let next_offset = start + n as u64;
+    json!({
+        "text": String::from_utf8_lossy(&buf),
+        "cursor": format!("0:0:{next_offset}"),
+        "has_more": next_offset < total_len,
+        "reset": reset,
+    })
+}
+
+fn read_installed_dist_info_packages(site_packages: &Path) -> Vec<(String, String, u64)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(site_packages) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if !p.is_dir() || !fname.ends_with(".dist-info") {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(p.join("METADATA")) else {
+            continue;
+        };
+        let (mut name, mut version) = (None, None);
+        for line in content.lines() {
+            if line.is_empty() {
+                break;
+            }
+            if let Some(v) = line.strip_prefix("Name:") {
+                name = Some(v.trim().to_string());
+            } else if let Some(v) = line.strip_prefix("Version:") {
+                version = Some(v.trim().to_string());
+            }
+            if name.is_some() && version.is_some() {
+                break;
+            }
+        }
+        if let (Some(n), Some(v)) = (name, version) {
+            out.push((n, v, dir_size_bytes(&p)));
+        }
+    }
+    out
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total += dir_size_bytes(&p);
+            } else if let Ok(m) = entry.metadata() {
+                total += m.len();
+            }
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn readonly_production_assets_cannot_be_deleted_while_writable_assets_can() {
+        let tmp = tempdir().unwrap();
+        let ro_venv = tmp.path().join("ro_v4");
+        let w_venv = tmp.path().join("w_v4");
+        let ro_cache = tmp.path().join("ro_cache");
+        let w_cache = tmp.path().join("w_cache");
+
+        fs::create_dir_all(ro_venv.join("prod-m").join("default").join("3.12.5")).unwrap();
+        fs::write(ro_venv.join("prod-m").join("default").join("3.12.5").join("pyvenv.cfg"), "version = 3.12.5\n").unwrap();
+        fs::create_dir_all(w_venv.join("test-m").join("default").join("3.12.5")).unwrap();
+        fs::write(w_venv.join("test-m").join("default").join("3.12.5").join("pyvenv.cfg"), "version = 3.12.5\n").unwrap();
+        fs::create_dir_all(ro_cache.join("prod-weights")).unwrap();
+        fs::create_dir_all(w_cache.join("test-weights")).unwrap();
+
+        let svc = MaintenanceService::new(
+            w_venv.clone(),
+            Some(ro_venv.clone()),
+            w_cache.clone(),
+            Some(ro_cache.clone()),
+            tmp.path().to_path_buf(),
+            "127.0.0.1:19997".into(),
+        );
+
+        // Read-only shared assets MUST be protected with Forbidden!
+        assert!(matches!(
+            svc.remove_virtual_env("prod-m", None, None),
+            Err(MaintenanceError::Forbidden(_))
+        ));
+        assert!(ro_venv.join("prod-m").exists());
+        assert!(matches!(
+            svc.remove_cached_model("prod-weights"),
+            Err(MaintenanceError::Forbidden(_))
+        ));
+        assert!(ro_cache.join("prod-weights").exists());
+
+        // Instance-owned writable assets CAN be deleted cleanly!
+        assert_eq!(svc.remove_virtual_env("test-m", None, None).unwrap(), true);
+        assert!(!w_venv.join("test-m").exists());
+        assert_eq!(svc.remove_cached_model("test-weights").unwrap(), true);
+        assert!(!w_cache.join("test-weights").exists());
+    }
+}

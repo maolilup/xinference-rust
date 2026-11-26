@@ -1,0 +1,16 @@
+[package]
+name = "xf-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+xf-config = { path = "../xf-config" }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,274 @@
+"""Server-owned ephemeral download worker (`python -S -B -u -m xf_adapter.download_worker`).
+
+Spawned exclusively by Rust `DownloadManager` inside a Win32 Job Object so pause/cancel/shutdown
+or crash leaves zero orphan processes. Never executes client-supplied commands or arbitrary paths.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List
+
+from .bootstrap_env import initialize_venv_and_abi
+
+
+def _update_db(
+    db_path: str,
+    cache_uid: str,
+    *,
+    status: str | None = None,
+    progress: float | None = None,
+    download_files: List[Dict[str, Any]] | None = None,
+    error: str | None = None,
+) -> None:
+    if not db_path:
+        return
+    conn = sqlite3.connect(db_path, timeout=10.0)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        sets = ["updated_at = ?"]
+        vals: List[Any] = [time.time()]
+        if status is not None:
+            sets.append("status = ?")
+            vals.append(status)
+        if progress is not None:
+            sets.append("progress = ?")
+            vals.append(float(progress))
+        if download_files is not None:
+            sets.append("download_files = ?")
+            vals.append(json.dumps(download_files, ensure_ascii=False))
+        if error is not None:
+            sets.append("error = ?")
+            vals.append(error)
+        vals.append(cache_uid)
+        conn.execute(
+            f"UPDATE download_tasks SET {', '.join(sets)} WHERE cache_uid = ?",
+            vals,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _run_local_mirror_transfer(
+    task: Dict[str, Any],
+    mirror_dir: Path,
+    cache_root: Path,
+    db_path: str,
+) -> None:
+    """Resumable chunked transfer from a strictly server-configured local mirror directory."""
+    cache_uid = str(task["cache_uid"])
+    model_version = str(task.get("model_version") or task["model_name"].replace(".", "_"))
+    model_name = str(task["model_name"])
+    chunk_bytes = max(1024, int(os.environ.get("XF_DOWNLOAD_CHUNK_BYTES", "65536")))
+    chunk_delay_ms = max(0, int(os.environ.get("XF_DOWNLOAD_CHUNK_DELAY_MS", "20")))
+
+    # Resolve model directory inside server-trusted mirror root (no path traversal)
+    candidates = [
+        mirror_dir / model_version,
+        mirror_dir / model_name.replace(".", "_"),
+        mirror_dir / model_name,
+    ]
+    src_root = next((p for p in candidates if p.is_dir()), None)
+    if src_root is None:
+        raise FileNotFoundError(
+            f"Model `{model_name}` (version `{model_version}`) not found in server local mirror"
+        )
+
+    files = sorted(p for p in src_root.rglob("*") if p.is_file())
+    if not files:
+        raise FileNotFoundError(f"Mirror directory for `{model_name}` contains no files")
+
+    target_dir = cache_root / model_version
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    total_bytes = sum(p.stat().st_size for p in files)
+    completed_bytes = 0
+    file_entries: List[Dict[str, Any]] = []
+    for f in files:
+        rel = f.relative_to(src_root).as_posix()
+        size = f.stat().st_size
+        dst = target_dir / rel
+        part = target_dir / f"{rel}.part"
+        done_sz = 0
+        if dst.is_file() and dst.stat().st_size == size:
+            done_sz = size
+        elif part.is_file():
+            done_sz = min(part.stat().st_size, size)
+        completed_bytes += done_sz
+        file_entries.append(
+            {
+                "path": rel,
+                "downloaded_bytes": done_sz,
+                "total_bytes": size,
+                "status": "completed" if done_sz == size else "downloading",
+            }
+        )
+
+    for idx, src_file in enumerate(files):
+        rel = src_file.relative_to(src_root).as_posix()
+        file_size = src_file.stat().st_size
+        dst = target_dir / rel
+        part = target_dir / f"{rel}.part"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+
+        if dst.is_file() and dst.stat().st_size == file_size:
+            continue
+
+        offset = part.stat().st_size if part.is_file() else 0
+        if offset > file_size:
+            offset = 0
+            part.unlink(missing_ok=True)
+
+        with open(src_file, "rb") as fin, open(part, "ab" if offset > 0 else "wb") as fout:
+            fin.seek(offset)
+            written = offset
+            while written < file_size:
+                buf = fin.read(chunk_bytes)
+                if not buf:
+                    break
+                fout.write(buf)
+                fout.flush()
+                written += len(buf)
+                completed_bytes += len(buf)
+                file_entries[idx]["downloaded_bytes"] = written
+                file_entries[idx]["status"] = (
+                    "completed" if written >= file_size else "downloading"
+                )
+                frac = (completed_bytes / total_bytes) if total_bytes > 0 else 1.0
+                _update_db(
+                    db_path,
+                    cache_uid,
+                    progress=min(0.99, frac) if completed_bytes < total_bytes else 1.0,
+                    download_files=file_entries,
+                )
+                if chunk_delay_ms > 0:
+                    time.sleep(chunk_delay_ms / 1000.0)
+
+        os.replace(part, dst)
+
+    _update_db(
+        db_path,
+        cache_uid,
+        progress=1.0,
+        download_files=file_entries,
+    )
+
+
+def resolve_v420_cache_manager(task: Dict[str, Any]):
+    """Resolve the exact upstream `v4.2.0` modality CacheManager without downloading yet."""
+    from .model_engine import _ensure_builtin_registered, _install_lazy_model_pkg_shim
+
+    _install_lazy_model_pkg_shim()
+    model_type = str(task.get("model_type") or "LLM")
+    model_name = str(task["model_name"])
+    model_engine = task.get("model_engine")
+    model_format = task.get("model_format")
+    model_size = task.get("model_size_in_billions")
+    quantization = task.get("quantization")
+    download_hub = task.get("download_hub")
+
+    _ensure_builtin_registered(model_type)
+
+    if model_type == "LLM":
+        from xinference.model.llm.cache_manager import LLMCacheManager  # type: ignore
+        from xinference.model.llm.llm_family import match_llm  # type: ignore
+
+        family = match_llm(
+            model_name,
+            model_format,
+            model_size,
+            quantization,
+            download_hub=download_hub,
+        )
+        if family is None:
+            raise ValueError(f"LLM model not found in v4.2.0 catalog: {model_name}")
+        return LLMCacheManager(family)
+    if model_type == "audio":
+        from xinference.model.audio.core import match_audio  # type: ignore
+        from xinference.model.cache_manager import CacheManager  # type: ignore
+
+        family = match_audio(
+            model_name,
+            download_hub=download_hub,
+            model_engine=model_engine,
+            quantization=quantization,
+        )
+        return CacheManager(family)
+    if model_type == "embedding":
+        from xinference.model.embedding.cache_manager import EmbeddingCacheManager  # type: ignore
+        from xinference.model.embedding.core import match_embedding  # type: ignore
+
+        family = match_embedding(model_name, model_format, quantization, download_hub)
+        return EmbeddingCacheManager(family)
+    if model_type == "rerank":
+        from xinference.model.rerank.cache_manager import RerankCacheManager  # type: ignore
+        from xinference.model.rerank.core import match_rerank  # type: ignore
+
+        family = match_rerank(model_name, model_format, quantization, download_hub)
+        return RerankCacheManager(family)
+    if model_type == "image":
+        from xinference.model.image.cache_manager import ImageCacheManager  # type: ignore
+        from xinference.model.image.core import match_diffusion  # type: ignore
+
+        family = match_diffusion(model_name, download_hub=download_hub)
+        return ImageCacheManager(family)
+    raise ValueError(f"Unsupported download model_type: {model_type}")
+
+
+def _run_v420_real_download(
+    task: Dict[str, Any],
+    cache_root: Path,
+    db_path: str,
+) -> None:
+    """Invoke real upstream `v4.2.0` modality CacheManager to download model weights."""
+    cache_parent = cache_root.parent if cache_root.name == "v2" else cache_root
+    os.environ["XINFERENCE_CACHE_DIR"] = str(cache_parent)
+
+    cm = resolve_v420_cache_manager(task)
+    cm.cache()
+    _update_db(db_path, str(task["cache_uid"]), progress=1.0)
+
+
+def main() -> int:
+    initialize_venv_and_abi()
+    task_path = os.environ.get("XF_DOWNLOAD_TASK_JSON", "").strip()
+    db_path = os.environ.get("XF_DOWNLOAD_DB_PATH", "").strip()
+    cache_root_str = os.environ.get("XF_DOWNLOAD_CACHE_ROOT", "").strip()
+    mirror_dir_str = os.environ.get("XF_DOWNLOAD_MIRROR_DIR", "").strip()
+    is_resume = os.environ.get("XF_DOWNLOAD_IS_RESUME", "0") == "1"
+    resuming_hold_ms = max(0, int(os.environ.get("XF_DOWNLOAD_RESUMING_HOLD_MS", "0")))
+
+    if not task_path or not cache_root_str:
+        sys.stderr.write("Missing XF_DOWNLOAD_TASK_JSON or XF_DOWNLOAD_CACHE_ROOT\n")
+        return 2
+
+    with open(task_path, "r", encoding="utf-8") as f:
+        task = json.load(f)
+
+    cache_uid = str(task["cache_uid"])
+    if is_resume and resuming_hold_ms > 0:
+        time.sleep(resuming_hold_ms / 1000.0)
+
+    _update_db(db_path, cache_uid, status="downloading")
+
+    cache_root = Path(cache_root_str)
+    try:
+        if mirror_dir_str:
+            _run_local_mirror_transfer(task, Path(mirror_dir_str), cache_root, db_path)
+        else:
+            _run_v420_real_download(task, cache_root, db_path)
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"download_worker failed: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

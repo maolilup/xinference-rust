@@ -1,0 +1,15 @@
+pub mod audio_routes;
+pub mod auth_routes;
+pub mod autostart_routes;
+pub mod cache_download_routes;
+pub mod cluster_routes;
+pub mod embedding_rerank_routes;
+pub mod image_routes;
+pub mod llm_routes;
+pub mod metrics_routes;
+pub mod model_lifecycle_routes;
+pub mod model_routes;
+pub mod runtime_log_routes;
+pub mod security_routes;
+pub mod settings_routes;
+pub mod virtualenv_routes;

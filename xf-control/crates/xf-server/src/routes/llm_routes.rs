@@ -1,0 +1,455 @@
+use std::convert::Infallible;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use futures_util::stream;
+use rand::RngCore;
+use serde_json::{json, Value};
+use xf_runtime::{MultiplexedStream, StreamEvent};
+
+use crate::app_state::SharedState;
+use crate::auth_guard::{require_auth, MaybePeerAddr};
+use crate::routes::model_lifecycle_routes::supervisor_error_to_response;
+
+const ANTHROPIC_SUPPORTED_VERSION: &str = "2023-06-01";
+const INFERENCE_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn gen_request_id(headers: &HeaderMap) -> String {
+    if let Some(v) = headers
+        .get("request-id")
+        .or_else(|| headers.get("x-request-id"))
+        .and_then(|h| h.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return v.trim().to_string();
+    }
+    let mut b = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut b);
+    format!("req_{}", hex::encode(b))
+}
+
+fn anthropic_error(status: StatusCode, err_type: &str, message: impl Into<String>, req_id: &str) -> Response {
+    let mut resp = (
+        status,
+        Json(json!({
+            "type": "error",
+            "error": { "type": err_type, "message": message.into() },
+            "request_id": req_id,
+        })),
+    )
+        .into_response();
+    if let Ok(hv) = HeaderValue::from_str(req_id) {
+        resp.headers_mut().insert("request-id", hv);
+    }
+    resp
+}
+
+fn responses_error(status: StatusCode, code: &str, err_type: &str, param: Option<&str>, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "message": message.into(),
+                "type": err_type,
+                "param": param,
+                "code": code,
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn sse_from_multiplexed_stream(
+    ipc_stream: MultiplexedStream,
+    emit_done: bool,
+    extra_request_id: Option<String>,
+) -> Response {
+    let s = stream::unfold((ipc_stream, false, emit_done), |(mut st, done_sent, send_done)| async move {
+        if done_sent {
+            return None;
+        }
+        match st.next_event().await {
+            Some(StreamEvent::ChunkJson(v)) => {
+                let ev = if let Some(ev_name) = v.get("sse_event").and_then(|x| x.as_str()) {
+                    let data = v
+                        .get("sse_data_raw")
+                        .and_then(|x| x.as_str())
+                        .map(String::from)
+                        .unwrap_or_else(|| {
+                            serde_json::to_string(v.get("sse_data").unwrap_or(&Value::Null))
+                                .unwrap_or_default()
+                        });
+                    Event::default().event(ev_name).data(data)
+                } else {
+                    let payload = v.get("sse_data").unwrap_or(&v);
+                    Event::default().data(serde_json::to_string(payload).unwrap_or_default())
+                };
+                Some((Ok::<Event, Infallible>(ev), (st, false, send_done)))
+            }
+            Some(StreamEvent::End(_)) => {
+                if send_done {
+                    Some((Ok(Event::default().data("[DONE]")), (st, true, false)))
+                } else {
+                    None
+                }
+            }
+            Some(StreamEvent::Error { message, .. }) => {
+                let ev = Event::default().data(json!({ "error": message }).to_string());
+                Some((Ok(ev), (st, true, false)))
+            }
+            Some(StreamEvent::GenerationInvalidated(reason)) => {
+                let ev = Event::default().data(json!({ "error": reason }).to_string());
+                Some((Ok(ev), (st, true, false)))
+            }
+            Some(StreamEvent::ChunkBinary(_)) => Some((Ok(Event::default().comment("bin")), (st, false, send_done))),
+            None => None,
+        }
+    });
+
+    let mut resp = Sse::new(s)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response();
+    if let Some(req_id) = extra_request_id {
+        if let Ok(hv) = HeaderValue::from_str(&req_id) {
+            resp.headers_mut().insert("request-id", hv);
+        }
+    }
+    resp
+}
+
+pub async fn create_chat_completion(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_auth(&state, "POST", "/v1/chat/completions", &headers, peer.0, &["models:read"]) {
+        return resp;
+    }
+    let Some(obj) = body.as_object() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Expected JSON object" }))).into_response();
+    };
+    let Some(model_uid) = obj.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Missing required field `model`" }))).into_response();
+    };
+    let Some(messages) = obj.get("messages").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "`messages` must be a non-empty list" }))).into_response();
+    };
+    if obj.get("logit_bias").is_some() {
+        return (StatusCode::NOT_IMPLEMENTED, Json(json!({ "detail": "logit_bias is not supported" }))).into_response();
+    }
+    let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let n = obj.get("n").and_then(|v| v.as_i64()).unwrap_or(1);
+    if n < 1 || (n > 1 && stream) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Invalid `n` parameter" }))).into_response();
+    }
+
+    let (session, _) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
+        Ok(s) => s,
+        Err(e) => return supervisor_error_to_response(e),
+    };
+
+    let mut gen_cfg = serde_json::Map::new();
+    for (k, v) in obj {
+        if k != "model" && k != "messages" {
+            gen_cfg.insert(k.clone(), v.clone());
+        }
+    }
+    let params = json!({
+        "model": model_uid,
+        "messages": messages,
+        "generate_config": Value::Object(gen_cfg),
+    });
+
+    if stream {
+        match session.invoke_stream("llm_chat", params).await {
+            Ok(st) => sse_from_multiplexed_stream(st, true, None),
+            Err(e) => supervisor_error_to_response(e.into()),
+        }
+    } else {
+        match session.invoke_unary("llm_chat", params, INFERENCE_TIMEOUT).await {
+            Ok(res) => Json(res).into_response(),
+            Err(e) => supervisor_error_to_response(e.into()),
+        }
+    }
+}
+
+pub async fn create_completion(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_auth(&state, "POST", "/v1/completions", &headers, peer.0, &["models:read"]) {
+        return resp;
+    }
+    let Some(obj) = body.as_object() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Expected JSON object" }))).into_response();
+    };
+    let Some(model_uid) = obj.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Missing required field `model`" }))).into_response();
+    };
+    let Some(prompt) = obj.get("prompt") else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Missing required field `prompt`" }))).into_response();
+    };
+    if obj.get("logit_bias").is_some() {
+        return (StatusCode::NOT_IMPLEMENTED, Json(json!({ "detail": "logit_bias is not supported" }))).into_response();
+    }
+    let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let (session, _) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
+        Ok(s) => s,
+        Err(e) => return supervisor_error_to_response(e),
+    };
+
+    let mut gen_cfg = serde_json::Map::new();
+    for (k, v) in obj {
+        if k != "model" && k != "prompt" {
+            gen_cfg.insert(k.clone(), v.clone());
+        }
+    }
+    let params = json!({
+        "model": model_uid,
+        "prompt": prompt,
+        "generate_config": Value::Object(gen_cfg),
+    });
+
+    if stream {
+        match session.invoke_stream("llm_completions", params).await {
+            Ok(st) => sse_from_multiplexed_stream(st, false, None),
+            Err(e) => supervisor_error_to_response(e.into()),
+        }
+    } else {
+        match session.invoke_unary("llm_completions", params, INFERENCE_TIMEOUT).await {
+            Ok(res) => Json(res).into_response(),
+            Err(e) => supervisor_error_to_response(e.into()),
+        }
+    }
+}
+
+pub async fn create_response(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_auth(&state, "POST", "/v1/responses", &headers, peer.0, &["models:read"]) {
+        return resp;
+    }
+    let Some(obj) = body.as_object() else {
+        return responses_error(StatusCode::BAD_REQUEST, "invalid_request", "invalid_request_error", None, "Expected JSON object");
+    };
+    for forbidden in ["previous_response_id", "conversation", "prompt", "background"] {
+        if obj.get(forbidden).map(|v| !v.is_null()).unwrap_or(false) {
+            return responses_error(
+                StatusCode::BAD_REQUEST,
+                "unsupported_parameter",
+                "invalid_request_error",
+                Some(forbidden),
+                format!("Parameter `{forbidden}` is not supported"),
+            );
+        }
+    }
+    let Some(model_uid) = obj.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        return responses_error(StatusCode::BAD_REQUEST, "missing_required_parameter", "invalid_request_error", Some("model"), "Missing required parameter `model`");
+    };
+    let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let (session, _) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
+        Ok(s) => s,
+        Err(e) => {
+            let status = match e {
+                xf_runtime::SupervisorError::ModelNotFound(_) => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            return responses_error(status, "model_not_found", "invalid_request_error", Some("model"), e.to_string());
+        }
+    };
+
+    let params = json!({ "body": body });
+    if stream {
+        match session.invoke_stream("llm_responses", params).await {
+            Ok(st) => sse_from_multiplexed_stream(st, false, None),
+            Err(e) => responses_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "server_error", None, e.to_string()),
+        }
+    } else {
+        match session.invoke_unary("llm_responses", params, INFERENCE_TIMEOUT).await {
+            Ok(res) => Json(res).into_response(),
+            Err(xf_runtime::RuntimeError::RemoteError { code, message }) if code == "bad_request" => {
+                responses_error(StatusCode::BAD_REQUEST, "invalid_request", "invalid_request_error", None, message)
+            }
+            Err(e) => responses_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "server_error", None, e.to_string()),
+        }
+    }
+}
+
+pub async fn create_anthropic_message_v1(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    handle_anthropic_message(state, peer, headers, "/v1/messages", true, body).await
+}
+
+pub async fn create_anthropic_message_prefixed(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    handle_anthropic_message(state, peer, headers, "/anthropic/v1/messages", false, body).await
+}
+
+async fn handle_anthropic_message(
+    state: SharedState,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    route_path: &str,
+    require_version_header: bool,
+    body: Value,
+) -> Response {
+    let req_id = gen_request_id(&headers);
+    if let Err(resp) = require_auth(&state, "POST", route_path, &headers, peer.0, &["models:read"]) {
+        return resp;
+    }
+    match headers.get("anthropic-version").and_then(|v| v.to_str().ok()) {
+        Some(v) if v.trim() == ANTHROPIC_SUPPORTED_VERSION => {}
+        Some(v) => {
+            return anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("Unsupported anthropic-version: {v}. Expected {ANTHROPIC_SUPPORTED_VERSION}"),
+                &req_id,
+            );
+        }
+        None if require_version_header => {
+            return anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("Missing required header `anthropic-version` (expected {ANTHROPIC_SUPPORTED_VERSION})"),
+                &req_id,
+            );
+        }
+        None => {}
+    }
+
+    let Some(obj) = body.as_object() else {
+        return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", "Expected JSON object", &req_id);
+    };
+    let Some(model_uid) = obj.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", "Missing required field `model`", &req_id);
+    };
+    let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let (session, _) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
+        Ok(s) => s,
+        Err(e) => {
+            let status = match e {
+                xf_runtime::SupervisorError::ModelNotFound(_) => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            return anthropic_error(status, "not_found_error", e.to_string(), &req_id);
+        }
+    };
+
+    let params = json!({ "body": body, "request_id": req_id });
+    if stream {
+        match session.invoke_stream("anthropic_messages", params).await {
+            Ok(st) => sse_from_multiplexed_stream(st, false, Some(req_id)),
+            Err(e) => anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string(), &req_id),
+        }
+    } else {
+        match session.invoke_unary("anthropic_messages", params, INFERENCE_TIMEOUT).await {
+            Ok(res) => {
+                let mut resp = Json(res).into_response();
+                if let Ok(hv) = HeaderValue::from_str(&req_id) {
+                    resp.headers_mut().insert("request-id", hv);
+                }
+                resp
+            }
+            Err(xf_runtime::RuntimeError::RemoteError { code, message }) if code == "bad_request" => {
+                anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", message, &req_id)
+            }
+            Err(e) => anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string(), &req_id),
+        }
+    }
+}
+
+pub async fn count_anthropic_tokens_v1(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    handle_anthropic_count_tokens(state, peer, headers, "/v1/messages/count_tokens", true, body).await
+}
+
+pub async fn count_anthropic_tokens_prefixed(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    handle_anthropic_count_tokens(state, peer, headers, "/anthropic/v1/messages/count_tokens", false, body).await
+}
+
+async fn handle_anthropic_count_tokens(
+    state: SharedState,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    route_path: &str,
+    require_version_header: bool,
+    body: Value,
+) -> Response {
+    let req_id = gen_request_id(&headers);
+    if let Err(resp) = require_auth(&state, "POST", route_path, &headers, peer.0, &["models:read"]) {
+        return resp;
+    }
+    match headers.get("anthropic-version").and_then(|v| v.to_str().ok()) {
+        Some(v) if v.trim() == ANTHROPIC_SUPPORTED_VERSION => {}
+        Some(v) => {
+            return anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("Unsupported anthropic-version: {v}"),
+                &req_id,
+            );
+        }
+        None if require_version_header => {
+            return anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("Missing required header `anthropic-version` (expected {ANTHROPIC_SUPPORTED_VERSION})"),
+                &req_id,
+            );
+        }
+        None => {}
+    }
+
+    let Some(model_uid) = body.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", "Missing required field `model`", &req_id);
+    };
+    let (session, _) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
+        Ok(s) => s,
+        Err(e) => return anthropic_error(StatusCode::NOT_FOUND, "not_found_error", e.to_string(), &req_id),
+    };
+
+    match session
+        .invoke_unary("anthropic_count_tokens", json!({ "body": body }), INFERENCE_TIMEOUT)
+        .await
+    {
+        Ok(res) => {
+            let mut resp = Json(res).into_response();
+            if let Ok(hv) = HeaderValue::from_str(&req_id) {
+                resp.headers_mut().insert("request-id", hv);
+            }
+            resp
+        }
+        Err(e) => anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string(), &req_id),
+    }
+}

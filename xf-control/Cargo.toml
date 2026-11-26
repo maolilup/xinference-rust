@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xf-config",
+    "crates/xf-protocol",
+    "crates/xf-process",
+    "crates/xf-store",
+    "crates/xf-registry",
+    "crates/xf-runtime",
+    "crates/xf-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+axum = { version = "0.7", features = ["macros"] }
+base64 = "0.22"
+bcrypt = "0.15"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = { version = "0.3", features = ["sink"] }
+hex = "0.4"
+jsonwebtoken = "9"
+mime_guess = "2"
+nvml-wrapper = "0.10"
+rand = "0.8"
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+sysinfo = "0.32"
+thiserror = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "sync", "time", "io-util"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3"
+http-body-util = "0.1"
+windows = { version = "0.57", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_Threading"] }

@@ -178,3 +178,21 @@ xinference/_commit.py
 **/pnpm-lock.yaml
 # staged frontend static export served by the backend
 xinference/ui/web/dist/
+
+# Local benchmark data and upstream reference checkouts
+/audit/
+/xinference-rust/
+/xinference-v4.2.0/
+
+# Rust builds and local Python environments
+/xf-control/target/
+/xf-control/.abi-bases/
+/xf-control/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local environment overrides
+.env
+.env.*
+!.env.example

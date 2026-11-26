@@ -1,0 +1,26 @@
+[package]
+name = "xf-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+xf-config = { path = "../xf-config" }
+xf-process = { path = "../xf-process" }
+xf-protocol = { path = "../xf-protocol" }
+xf-store = { path = "../xf-store" }
+
+[dev-dependencies]
+base64.workspace = true
+sysinfo.workspace = true
+tempfile.workspace = true
+windows.workspace = true
