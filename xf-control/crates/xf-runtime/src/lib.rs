@@ -5,6 +5,7 @@ pub mod maintenance_service;
 pub mod multiplexed_session;
 pub mod replica_supervisor;
 pub mod resource_reservation;
+mod sdapi_requests;
 pub mod supervisor_facade;
 
 pub use download_manager::{DownloadManager, DownloadManagerError, DownloadWorkerConfig};

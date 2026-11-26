@@ -368,6 +368,8 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
                     json!({
                         "name": "admin-key-renamed",
                         "description": "sdapi only",
+                        "expires_at": "2099-01-01T00:00:00Z",
+                        "rate_limit_max_failures": 5,
                         "model_permissions": [{"permission_type": "model_type", "permission_value": "image"}]
                     })
                     .to_string(),
@@ -377,6 +379,28 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
         .await
         .unwrap();
     assert_eq!(upd_key.status(), StatusCode::OK);
+    for malformed in [
+        json!([]),
+        json!({"description": 3}),
+        json!({"enabled": "false"}),
+        json!({"expires_at": 3}),
+        json!({"rate_limit_max_failures": "invalid"}),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/v1/admin/keys/{admin_key_id}"))
+                    .header(header::AUTHORIZATION, &admin_bearer)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(malformed.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{malformed}");
+    }
     let key_detail = read_json(
         app.clone()
             .oneshot(
@@ -392,6 +416,7 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
     .await;
     assert_eq!(key_detail["name"], "admin-key-renamed");
     assert_eq!(key_detail["description"], "sdapi only");
+    assert_eq!(key_detail["expires_at"], "2099-01-01T00:00:00Z");
     let key_perms = read_json(
         app.clone()
             .oneshot(
@@ -498,6 +523,7 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
                             "model_uid": uid,
                             "model_name": mname,
                             "model_type": mtype,
+                            "replica": if uid == "mock-sd" { 2 } else { 1 },
                             "model_engine": "mock",
                             "adapter_mode": "mock",
                             "require_xinference_v420": false,
@@ -512,6 +538,29 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
     }
 
     // SDAPI static + runtime routes
+    for (path, body) in [
+        ("/v1/chat/completions", json!({"model": "core-llm", "messages": []})),
+        ("/v1/responses", json!({"model": "core-llm", "input": "hello"})),
+        ("/v1/audio/speech", json!({"model": "core-tts", "input": "hello"})),
+        ("/v1/embeddings", json!({"model": "core-emb", "input": "hello"})),
+        ("/v1/rerank", json!({"model": "core-rerank", "query": "hi", "documents": ["hi"]})),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_key_raw}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+
     let samplers = read_json(
         app.clone()
             .oneshot(
@@ -597,7 +646,7 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
                     .header(header::AUTHORIZATION, format!("Bearer {admin_key_raw}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        json!({"override_settings": {"sd_model_checkpoint": "mock-sd"}, "prompt": "a cat"}).to_string(),
+                        json!({"override_settings": {"sd_model_checkpoint": "mock-sd"}, "prompt": "a cat", "request_id": "req-1"}).to_string(),
                     ))
                     .unwrap(),
             )
@@ -637,7 +686,7 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
             .unwrap(),
     )
     .await;
-    assert!(prog["progress"].is_number());
+    assert_eq!(prog["progress"], 1.0);
 
     let intr = read_json(
         app.clone()
@@ -654,7 +703,77 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
             .unwrap(),
     )
     .await;
-    assert_eq!(intr["status"], "interrupted");
+    assert_eq!(intr["status"], "NO_OP");
+
+    let active = tokio::spawn(app.clone().oneshot(
+        Request::builder()
+            .method(Method::POST)
+            .uri("/sdapi/v1/txt2img")
+            .header(header::AUTHORIZATION, &admin_bearer)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "mock-sd",
+                    "prompt": "a cat",
+                    "request_id": "m4-sd-active",
+                    "steps": 100,
+                    "kwargs": "{\"mock_step_delay_ms\":25}",
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/sdapi/v1/progress?request_id=m4-sd-active")
+                        .header(header::AUTHORIZATION, &admin_bearer)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if response.status() == StatusCode::OK {
+                let progress = read_json(response).await["progress"].as_f64().unwrap();
+                assert!(progress < 1.0, "SDAPI request finished before interrupt");
+                if progress > 0.0 {
+                    break;
+                }
+            } else {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("inference progress must reach the gateway");
+    let interrupt = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sdapi/v1/interrupt")
+                    .header(header::AUTHORIZATION, &admin_bearer)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"model": "mock-sd", "request_id": "m4-sd-active"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(interrupt["status"], "DONE");
+    let aborted = tokio::time::timeout(std::time::Duration::from_secs(5), active)
+        .await
+        .expect("interrupt must stop the original inference")
+        .unwrap()
+        .unwrap();
+    assert_eq!(aborted.status(), StatusCode::CONFLICT);
 
     // ControlNet 4 routes
     let cn_models = read_json(
@@ -716,21 +835,84 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
     .await;
     assert_eq!(cn_det["images"][0], "b64img");
 
-    // Image-only API key MUST be rejected (403) when accessing video model!
-    let vid_forb = app
+    // Image-only API key MUST be allowed on core image route (200) and rejected (403) on
+    // non-image core routes (Chat, Responses, Audio, Embeddings, Rerank) as well as Video!
+    let core_img_ok = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/v1/video/generations")
+                .uri("/v1/images/generations")
                 .header(header::AUTHORIZATION, format!("Bearer {admin_key_raw}"))
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({"model": "mock-vid", "prompt": "waves"}).to_string()))
+                .body(Body::from(json!({"model": "mock-sd", "prompt": "sun"}).to_string()))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(vid_forb.status(), StatusCode::FORBIDDEN);
+    assert_eq!(core_img_ok.status(), StatusCode::OK);
+
+    for (uri, payload) in [
+        ("/v1/chat/completions", json!({"model": "any-llm", "messages": [{"role": "user", "content": "hi"}]})),
+        ("/v1/responses", json!({"model": "any-llm", "input": "hi"})),
+        ("/v1/audio/speech", json!({"model": "any-audio", "input": "hi"})),
+        ("/v1/embeddings", json!({"model": "any-emb", "input": "hi"})),
+        ("/v1/rerank", json!({"model": "any-rerank", "query": "q", "documents": ["d"]})),
+        ("/v1/video/generations", json!({"model": "mock-vid", "prompt": "waves"})),
+    ] {
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_key_raw}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            denied.status(),
+            StatusCode::FORBIDDEN,
+            "image-only API key MUST be rejected with 403 on {uri}"
+        );
+    }
+
+    for (permissions, expected) in [
+        (json!([{"permission_type": "model_id", "permission_value": "mock-sd"}]), StatusCode::OK),
+        (json!([]), StatusCode::FORBIDDEN),
+    ] {
+        let changed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/v1/admin/keys/{admin_key_id}/permissions"))
+                    .header(header::AUTHORIZATION, &admin_bearer)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"model_permissions": permissions}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/generations")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_key_raw}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"model": "mock-sd", "prompt": "waves"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
 
     // Video 3 routes
     let vid1 = read_json(
@@ -792,6 +974,28 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
     )
     .await;
     assert_eq!(vid3["data"][0]["url"], "mock://video_flf_to_video.mp4");
+
+    for invalid in [
+        json!({"model": "mock-world"}),
+        json!({"model": "mock-world", "prompt": "forest", "image": 42}),
+        json!({"model": "mock-world", "prompt": "forest", "request_id": "wrong-level"}),
+        json!({"model": "mock-world", "prompt": "forest", "generation_config": []}),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/worlds/generations")
+                    .header(header::AUTHORIZATION, &admin_bearer)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(invalid.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{invalid}");
+    }
 
     // Worlds route (both image+video -> 400; valid -> 200)
     let w_bad = app

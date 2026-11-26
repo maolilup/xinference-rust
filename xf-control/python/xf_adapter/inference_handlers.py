@@ -12,6 +12,7 @@ import base64
 import inspect
 import io
 import json
+import logging
 import struct
 import threading
 import time
@@ -26,9 +27,12 @@ from .cancel_hooks import (
     iter_cancellable,
 )
 from .framing import HARD_MAX_DATA_CHUNK_BYTES
+from .sdapi_progressor import SdapiProgressor
 
 EmitJsonFn = Callable[[Dict[str, Any]], None]
 EmitBinaryFn = Callable[[bytes], None]
+logger = logging.getLogger(__name__)
+_CANCEL_POLL_SECONDS = 0.025
 
 
 def _emit_bytes_in_chunks(
@@ -139,6 +143,80 @@ def _call_llm_chat(
             if "pytorch" in cls_name or "transformers" in cls_name:
                 cfg["stopping_criteria"] = sc
     return _resolve_awaitable(model.chat(messages=messages, generate_config=cfg))
+
+
+def _call_world_generation(
+    model: Any, params: Dict[str, Any], cancel_event: threading.Event
+) -> Any:
+    generation_config = dict(params.get("generation_config", {}))
+    model_kwargs = dict(params.get("extra_body", {}))
+    kwargs_request_id = model_kwargs.pop("request_id", None)
+    config_request_id = generation_config.pop("request_id", None)
+    request_id = kwargs_request_id or config_request_id or uuid.uuid4().hex
+
+    finished = threading.Event()
+    abort_request = getattr(model, "abort_request", None)
+
+    def relay_cancel() -> None:
+        # World's synchronous engine waits on a subprocess. Its raw abort method
+        # marks a registered request and terminates its process if already started.
+        while not finished.wait(_CANCEL_POLL_SECONDS):
+            if cancel_event.is_set():
+                try:
+                    _resolve_awaitable(abort_request(request_id))
+                except Exception:
+                    logger.exception("Failed to abort World request %s", request_id)
+                return
+
+    register_request = getattr(model, "register_request", None)
+    unregister_request = getattr(model, "unregister_request", None)
+    watcher = None
+    if callable(register_request):
+        register_request(request_id)
+    try:
+        if callable(abort_request):
+            watcher = threading.Thread(target=relay_cancel, name="world-cancel")
+            watcher.start()
+        result = _resolve_awaitable(
+            model.world_generate(
+                params["prompt"],
+                params.get("image"),
+                params.get("video"),
+                generation_config,
+                model_kwargs,
+                request_id=request_id,
+            )
+        )
+    except (Exception, asyncio.CancelledError) as exc:
+        if isinstance(exc, asyncio.CancelledError) or cancel_event.is_set():
+            raise RequestCancelledError(
+                f"World request {request_id} was cancelled"
+            ) from exc
+        raise
+    finally:
+        finished.set()
+        if watcher is not None and watcher.ident is not None:
+            watcher.join()
+        if callable(unregister_request):
+            unregister_request(request_id)
+    if cancel_event.is_set():
+        raise RequestCancelledError(f"World request {request_id} was cancelled")
+    return result
+
+
+async def _await_sdapi_generation(operation: Any, cancel_event: threading.Event) -> Any:
+    task = asyncio.ensure_future(operation)
+    while not task.done():
+        if cancel_event.is_set():
+            # The raw SDAPI coroutine handles task cancellation by signalling its
+            # per-step engine event and waiting for the offloaded work to stop.
+            task.cancel()
+            break
+        await asyncio.wait((task,), timeout=_CANCEL_POLL_SECONDS)
+    try:
+        return await task
+    except asyncio.CancelledError as exc:
+        raise RequestCancelledError("SDAPI generation cancelled") from exc
 
 
 def dispatch_real_inference(
@@ -466,21 +544,17 @@ def dispatch_real_inference(
             return model.docanalyze(file_bytes=raw_bytes, filename=filename, **kwargs)
 
     # ---------------- Extended Modalities (M4): SDAPI / ControlNet / Video / World / Flexible ----------------
-    if method == "sdapi_txt2img":
-        with TorchCancelGuard(model, cancel_event):
-            res = _resolve_awaitable(model.txt2img(**params))
-            return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
-
-    if method == "sdapi_img2img":
-        with TorchCancelGuard(model, cancel_event):
-            res = _resolve_awaitable(model.img2img(**params))
-            return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
-
-    if method == "sdapi_interrupt":
-        req_id = params.get("request_id", "")
-        abort_fn = getattr(model, "abort_request", None)
-        status = _resolve_awaitable(abort_fn(req_id)) if callable(abort_fn) else "interrupted"
-        return {"status": status}
+    if method in ("sdapi_txt2img", "sdapi_img2img"):
+        generate = model.txt2img if method == "sdapi_txt2img" else model.img2img
+        with SdapiProgressor(
+            params.get("request_id"), cancel_event, emit_json
+        ) as progressor:
+            res = generate(**{**params, "progressor": progressor})
+            if inspect.isawaitable(res):
+                res = asyncio.run(_await_sdapi_generation(res, cancel_event))
+            if cancel_event.is_set():
+                raise RequestCancelledError("SDAPI generation cancelled")
+        return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
 
     if method == "controlnet_model_list":
         res = _resolve_awaitable(model.controlnet_model_list())
@@ -496,16 +570,29 @@ def dispatch_real_inference(
 
     if method == "controlnet_detect":
         with TorchCancelGuard(model, cancel_event):
-            res = _resolve_awaitable(model.controlnet_detect(**params))
+            res = _resolve_awaitable(
+                model.controlnet_detect(
+                    controlnet_module=params.get("controlnet_module", "none"),
+                    controlnet_input_images=params.get("controlnet_input_images")
+                    or params.get("controlnet_images")
+                    or [],
+                    controlnet_processor_res=params.get("controlnet_processor_res", 512),
+                    controlnet_threshold_a=params.get("controlnet_threshold_a", 64),
+                    controlnet_threshold_b=params.get("controlnet_threshold_b", 64),
+                    controlnet_masks=params.get("controlnet_masks", []),
+                    low_vram=params.get("low_vram", False),
+                )
+            )
             return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
 
     if method == "video_text_to_video":
         kwargs = dict(params.get("kwargs") or {})
+        kwargs.pop("request_id", None)
         with TorchCancelGuard(model, cancel_event):
             res = _resolve_awaitable(
                 model.text_to_video(
-                    prompt=params["prompt"],
-                    n=int(params.get("n", 1)),
+                    params["prompt"],
+                    int(params.get("n", 1)),
                     **kwargs,
                 )
             )
@@ -516,15 +603,16 @@ def dispatch_real_inference(
 
         img = Image.open(io.BytesIO(base64.b64decode(params["image_base64"])))
         kwargs = dict(params.get("kwargs") or {})
-        if params.get("video_base64"):
-            kwargs["video"] = base64.b64decode(params["video_base64"])
+        kwargs.pop("request_id", None)
+        if (video_base64 := params.get("video_base64")) is not None:
+            kwargs["video"] = base64.b64decode(video_base64)
         with TorchCancelGuard(model, cancel_event):
             res = _resolve_awaitable(
                 model.image_to_video(
-                    image=img,
-                    prompt=params.get("prompt"),
+                    img,
+                    params.get("prompt"),
+                    int(params.get("n", 1)),
                     negative_prompt=params.get("negative_prompt"),
-                    n=int(params.get("n", 1)),
                     **kwargs,
                 )
             )
@@ -536,28 +624,28 @@ def dispatch_real_inference(
         first_img = Image.open(io.BytesIO(base64.b64decode(params["first_frame_base64"])))
         last_img = Image.open(io.BytesIO(base64.b64decode(params["last_frame_base64"])))
         kwargs = dict(params.get("kwargs") or {})
+        kwargs.pop("request_id", None)
         with TorchCancelGuard(model, cancel_event):
             res = _resolve_awaitable(
-                model.flf_to_video(
-                    first_frame=first_img,
-                    last_frame=last_img,
-                    prompt=params.get("prompt"),
+                model.firstlastframe_to_video(
+                    first_img,
+                    last_img,
+                    params.get("prompt"),
+                    int(params.get("n", 1)),
                     negative_prompt=params.get("negative_prompt"),
-                    n=int(params.get("n", 1)),
                     **kwargs,
                 )
             )
             return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
 
     if method == "world_generations":
-        kwargs = {k: v for k, v in params.items() if k != "model"}
-        with TorchCancelGuard(model, cancel_event):
-            res = _resolve_awaitable(model.generate(**kwargs))
-            return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
+        res = _call_world_generation(model, params, cancel_event)
+        return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
 
     if method == "flexible_infer":
         args = params.get("args") or []
         kwargs = dict(params.get("kwargs") or {})
+        kwargs.pop("request_id", None)
         if not isinstance(args, list):
             args = [args]
         with TorchCancelGuard(model, cancel_event):
@@ -792,14 +880,20 @@ def dispatch_mock_inference(
         return {"filename": params.get("filename", "doc.pdf"), "pages": [{"page": 1, "text": "mock-doc"}]}
 
     if method in ("sdapi_txt2img", "sdapi_img2img"):
+        step_delay_ms = min(max(int(params.get("mock_step_delay_ms") or 0), 0), 1000)
+        if step_delay_ms:
+            steps = min(max(int(params.get("steps") or 4), 1), 100)
+            for step in range(1, steps + 1):
+                if cancel_event.wait(step_delay_ms / 1000):
+                    raise RequestCancelledError("Cancelled mock SDAPI generation")
+                emit_json({"progress": step / steps})
+        if cancel_event.is_set():
+            raise RequestCancelledError("Cancelled mock SDAPI generation")
         return {
             "images": [base64.b64encode(b"\x89PNG\r\n\x1a\nsdapi").decode("ascii")],
             "parameters": {"prompt": params.get("prompt", "")},
             "info": "{}",
         }
-
-    if method == "sdapi_interrupt":
-        return {"status": "interrupted", "request_id": params.get("request_id", "")}
 
     if method == "controlnet_model_list":
         return {"model_list": ["mock-canny-v1"]}

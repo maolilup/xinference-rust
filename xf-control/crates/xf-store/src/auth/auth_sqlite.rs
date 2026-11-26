@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -199,23 +199,29 @@ impl AuthSqlite {
         Ok(())
     }
 
-    fn with_immediate_tx<T, F>(&self, op: F) -> Result<T, AuthDbError>
+    fn with_immediate_tx<T, E>(&self, op: impl FnOnce(&Connection) -> Result<T, E>) -> Result<T, E>
     where
-        F: FnOnce(&Connection) -> Result<T, AuthDbError>,
+        E: From<AuthDbError>,
     {
         let _g = self.lock.lock().unwrap();
-        let conn = self.connect()?;
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        match op(&conn) {
-            Ok(v) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(v)
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
-        }
+        self.with_transaction(TransactionBehavior::Immediate, op)
+    }
+
+    fn with_transaction<T, E>(
+        &self,
+        behavior: TransactionBehavior,
+        op: impl FnOnce(&Connection) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<AuthDbError>,
+    {
+        let mut conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(behavior)
+            .map_err(AuthDbError::from)?;
+        let result = op(&tx)?;
+        tx.commit().map_err(AuthDbError::from)?;
+        Ok(result)
     }
 
     pub(crate) fn user_count(&self) -> Result<i64, AuthDbError> {
@@ -314,21 +320,9 @@ impl AuthSqlite {
     }
 
     pub(crate) fn get_user_by_id(&self, user_id: i64) -> Result<Option<UserRecord>, AuthDbError> {
-        let conn = self.connect()?;
-        let row = conn
-            .query_row(
-                "SELECT id, username, password_hash, source, oidc_sub, enabled, must_change_password, token_version, created_at FROM users WHERE id = ?1",
-                params![user_id],
-                row_to_user_base,
-            )
-            .optional()?;
-        match row {
-            Some(mut u) => {
-                u.permissions = load_user_permissions(&conn, u.id)?;
-                Ok(Some(u))
-            }
-            None => Ok(None),
-        }
+        self.with_transaction(TransactionBehavior::Deferred, |conn| {
+            load_user_by_id(conn, user_id)
+        })
     }
 
     pub(crate) fn get_user_by_username(
@@ -336,21 +330,19 @@ impl AuthSqlite {
         username: &str,
         source: &str,
     ) -> Result<Option<UserRecord>, AuthDbError> {
-        let conn = self.connect()?;
-        let row = conn
-            .query_row(
-                "SELECT id, username, password_hash, source, oidc_sub, enabled, must_change_password, token_version, created_at FROM users WHERE username = ?1 AND source = ?2",
-                params![username, source],
-                row_to_user_base,
-            )
-            .optional()?;
-        match row {
-            Some(mut u) => {
-                u.permissions = load_user_permissions(&conn, u.id)?;
-                Ok(Some(u))
+        self.with_transaction(TransactionBehavior::Deferred, |conn| {
+            let mut user = conn
+                .query_row(
+                    "SELECT id, username, password_hash, source, oidc_sub, enabled, must_change_password, token_version, created_at FROM users WHERE username = ?1 AND source = ?2",
+                    params![username, source],
+                    row_to_user_base,
+                )
+                .optional()?;
+            if let Some(user) = &mut user {
+                user.permissions = load_user_permissions(conn, user.id)?;
             }
-            None => Ok(None),
-        }
+            Ok(user)
+        })
     }
 
     pub(crate) fn list_users(&self) -> Result<Vec<UserRecord>, AuthDbError> {
@@ -385,50 +377,61 @@ impl AuthSqlite {
         Ok(out)
     }
 
-    pub(crate) fn set_user_enabled(&self, user_id: i64, enabled: bool) -> Result<bool, AuthDbError> {
-        self.with_immediate_tx(|conn| {
-            let updated = if enabled {
-                conn.execute(
-                    "UPDATE users SET enabled = 1 WHERE id = ?1",
-                    params![user_id],
-                )?
-            } else {
-                let n = conn.execute(
-                    "UPDATE users SET enabled = 0, token_version = token_version + 1 WHERE id = ?1",
-                    params![user_id],
-                )?;
-                conn.execute(
-                    "DELETE FROM refresh_tokens WHERE user_id = ?1",
-                    params![user_id],
-                )?;
-                n
-            };
-            Ok(updated > 0)
-        })
-    }
-
-    pub(crate) fn set_user_permissions(
+    pub(crate) fn update_user<E>(
         &self,
         user_id: i64,
-        permissions: &[String],
-    ) -> Result<(), AuthDbError> {
-        self.with_immediate_tx(|conn| {
-            conn.execute(
-                "DELETE FROM user_permissions WHERE user_id = ?1",
-                params![user_id],
-            )?;
-            for p in permissions {
+        enabled: Option<bool>,
+        permissions: Option<&[String]>,
+        authorize: impl FnOnce(&UserRecord) -> Result<(), E>,
+    ) -> Result<bool, E>
+    where
+        E: From<AuthDbError>,
+    {
+        self.with_user_write(user_id, authorize, |conn| {
+            match enabled {
+                Some(true) => {
+                    conn.execute(
+                        "UPDATE users SET enabled = 1 WHERE id = ?1",
+                        params![user_id],
+                    )?;
+                }
+                Some(false) => {
+                    conn.execute(
+                        "UPDATE users SET enabled = 0, token_version = token_version + 1 WHERE id = ?1",
+                        params![user_id],
+                    )?;
+                    conn.execute(
+                        "DELETE FROM refresh_tokens WHERE user_id = ?1",
+                        params![user_id],
+                    )?;
+                }
+                None => {}
+            }
+            if let Some(permissions) = permissions {
                 conn.execute(
-                    "INSERT OR IGNORE INTO user_permissions (user_id, permission) VALUES (?1, ?2)",
-                    params![user_id, p],
+                    "DELETE FROM user_permissions WHERE user_id = ?1",
+                    params![user_id],
                 )?;
+                for permission in permissions {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO user_permissions (user_id, permission) VALUES (?1, ?2)",
+                        params![user_id, permission],
+                    )?;
+                }
             }
             Ok(())
         })
     }
 
-    pub(crate) fn delete_user(&self, user_id: i64) -> Result<bool, AuthDbError> {
-        self.with_immediate_tx(|conn| {
+    pub(crate) fn delete_user<E>(
+        &self,
+        user_id: i64,
+        authorize: impl FnOnce(&UserRecord) -> Result<(), E>,
+    ) -> Result<bool, E>
+    where
+        E: From<AuthDbError>,
+    {
+        self.with_user_write(user_id, authorize, |conn| {
             conn.execute(
                 "DELETE FROM refresh_tokens WHERE user_id = ?1",
                 params![user_id],
@@ -437,11 +440,29 @@ impl AuthSqlite {
                 "DELETE FROM user_permissions WHERE user_id = ?1",
                 params![user_id],
             )?;
-            conn.execute(
-                "DELETE FROM api_keys WHERE user_id = ?1",
-                params![user_id],
-            )?;
-            Ok(conn.execute("DELETE FROM users WHERE id = ?1", params![user_id])? > 0)
+            conn.execute("DELETE FROM api_keys WHERE user_id = ?1", params![user_id])?;
+            conn.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
+            Ok(())
+        })
+    }
+
+    fn with_user_write<E>(
+        &self,
+        user_id: i64,
+        authorize: impl FnOnce(&UserRecord) -> Result<(), E>,
+        write: impl FnOnce(&Connection) -> Result<(), AuthDbError>,
+    ) -> Result<bool, E>
+    where
+        E: From<AuthDbError>,
+    {
+        self.with_immediate_tx(|conn| {
+            // A concurrent permission grant must wait until authorization and the write finish.
+            let Some(target) = load_user_by_id(conn, user_id)? else {
+                return Ok(false);
+            };
+            authorize(&target)?;
+            write(conn)?;
+            Ok(true)
         })
     }
 
@@ -532,43 +553,42 @@ impl AuthSqlite {
         })
     }
 
-    pub(crate) fn get_api_key_by_id(&self, key_id: i64) -> Result<Option<ApiKeyRecord>, AuthDbError> {
-        let conn = self.connect()?;
-        let row = conn
-            .query_row(
-                "SELECT id, user_id, key_hash, key_encrypted, key_prefix, name, description, enabled, expires_at, encryption_version, rate_limit_max_failures, rate_limit_window_seconds, rate_limit_ban_seconds, created_at FROM api_keys WHERE id = ?1",
-                params![key_id],
-                row_to_api_key_base,
-            )
-            .optional()?;
-        match row {
-            Some(mut k) => {
-                k.model_permissions = load_api_key_permissions(&conn, k.id)?;
-                Ok(Some(k))
+    pub(crate) fn get_api_key_by_id(
+        &self,
+        key_id: i64,
+    ) -> Result<Option<ApiKeyRecord>, AuthDbError> {
+        self.with_transaction(TransactionBehavior::Deferred, |conn| {
+            let mut key = conn
+                .query_row(
+                    "SELECT id, user_id, key_hash, key_encrypted, key_prefix, name, description, enabled, expires_at, encryption_version, rate_limit_max_failures, rate_limit_window_seconds, rate_limit_ban_seconds, created_at FROM api_keys WHERE id = ?1",
+                    params![key_id],
+                    row_to_api_key_base,
+                )
+                .optional()?;
+            if let Some(key) = &mut key {
+                key.model_permissions = load_api_key_permissions(conn, key.id)?;
             }
-            None => Ok(None),
-        }
+            Ok(key)
+        })
     }
 
     pub(crate) fn get_api_key_by_hash(
         &self,
         key_hash: &str,
     ) -> Result<Option<ApiKeyRecord>, AuthDbError> {
-        let conn = self.connect()?;
-        let row = conn
-            .query_row(
-                "SELECT id, user_id, key_hash, key_encrypted, key_prefix, name, description, enabled, expires_at, encryption_version, rate_limit_max_failures, rate_limit_window_seconds, rate_limit_ban_seconds, created_at FROM api_keys WHERE key_hash = ?1",
-                params![key_hash],
-                row_to_api_key_base,
-            )
-            .optional()?;
-        match row {
-            Some(mut k) => {
-                k.model_permissions = load_api_key_permissions(&conn, k.id)?;
-                Ok(Some(k))
+        self.with_transaction(TransactionBehavior::Deferred, |conn| {
+            let mut key = conn
+                .query_row(
+                    "SELECT id, user_id, key_hash, key_encrypted, key_prefix, name, description, enabled, expires_at, encryption_version, rate_limit_max_failures, rate_limit_window_seconds, rate_limit_ban_seconds, created_at FROM api_keys WHERE key_hash = ?1",
+                    params![key_hash],
+                    row_to_api_key_base,
+                )
+                .optional()?;
+            if let Some(key) = &mut key {
+                key.model_permissions = load_api_key_permissions(conn, key.id)?;
             }
-            None => Ok(None),
-        }
+            Ok(key)
+        })
     }
 
     pub(crate) fn list_api_keys(
@@ -613,6 +633,7 @@ impl AuthSqlite {
         &self,
         key_id: i64,
         patch: &ApiKeyUpdatePatch,
+        model_permissions: Option<&[ModelPermission]>,
     ) -> Result<bool, AuthDbError> {
         let trimmed_name = if let Some(ref raw_name) = patch.name {
             let t = raw_name.trim();
@@ -686,35 +707,17 @@ impl AuthSqlite {
                     params![val, key_id],
                 )?;
             }
-            Ok(true)
-        })
-    }
-
-    pub(crate) fn set_api_key_model_permissions(
-        &self,
-        key_id: i64,
-        permissions: &[ModelPermission],
-    ) -> Result<bool, AuthDbError> {
-        self.with_immediate_tx(|conn| {
-            let exists: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM api_keys WHERE id = ?1",
-                    params![key_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if exists.is_none() {
-                return Ok(false);
-            }
-            conn.execute(
-                "DELETE FROM api_key_model_permissions WHERE api_key_id = ?1",
-                params![key_id],
-            )?;
-            for perm in permissions {
+            if let Some(permissions) = model_permissions {
                 conn.execute(
-                    "INSERT OR IGNORE INTO api_key_model_permissions (api_key_id, permission_type, permission_value) VALUES (?1, ?2, ?3)",
-                    params![key_id, perm.permission_type, perm.permission_value],
+                    "DELETE FROM api_key_model_permissions WHERE api_key_id = ?1",
+                    params![key_id],
                 )?;
+                for permission in permissions {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO api_key_model_permissions (api_key_id, permission_type, permission_value) VALUES (?1, ?2, ?3)",
+                        params![key_id, permission.permission_type, permission.permission_value],
+                    )?;
+                }
             }
             Ok(true)
         })
@@ -898,6 +901,20 @@ fn row_to_user_base(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserRecord> {
         created_at: r.get(8)?,
         permissions: Vec::new(),
     })
+}
+
+fn load_user_by_id(conn: &Connection, user_id: i64) -> Result<Option<UserRecord>, AuthDbError> {
+    let mut user = conn
+        .query_row(
+            "SELECT id, username, password_hash, source, oidc_sub, enabled, must_change_password, token_version, created_at FROM users WHERE id = ?1",
+            params![user_id],
+            row_to_user_base,
+        )
+        .optional()?;
+    if let Some(user) = &mut user {
+        user.permissions = load_user_permissions(conn, user.id)?;
+    }
+    Ok(user)
 }
 
 fn load_user_permissions(conn: &Connection, user_id: i64) -> Result<Vec<String>, AuthDbError> {

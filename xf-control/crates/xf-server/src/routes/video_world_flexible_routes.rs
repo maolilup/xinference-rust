@@ -7,7 +7,8 @@ use axum::Json;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bytes::Bytes;
-use serde_json::{json, Value};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
 
 use crate::app_state::SharedState;
 use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
@@ -230,6 +231,21 @@ pub async fn create_videos_from_flf(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorldGenerationBody {
+    model: String,
+    prompt: String,
+    image: Option<String>,
+    video: Option<String>,
+    #[serde(default)]
+    generation_config: Map<String, Value>,
+    #[serde(default)]
+    extra_body: Map<String, Value>,
+    #[serde(rename = "user")]
+    _user: Option<String>,
+}
+
 /// `POST /v1/worlds/generations` (`models:read`, JSON).
 pub async fn create_world(
     State(state): State<SharedState>,
@@ -248,42 +264,65 @@ pub async fn create_world(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let Some(obj) = body.as_object() else {
+    if !body.is_object() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "detail": "Invalid request body: expected JSON object" })),
         )
             .into_response();
+    }
+    let input: WorldGenerationBody = match serde_json::from_value(body) {
+        Ok(input) => input,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "detail": format!("Invalid request body: {error}") })),
+            )
+                .into_response();
+        }
     };
-    let Some(model_uid) = obj
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "detail": "Missing required field `model`" })),
-        )
-            .into_response();
-    };
+    let model_uid = &input.model;
     if let Err(resp) = check_model_access(principal.as_ref(), model_uid, Some("world")) {
         return resp;
     }
-    let has_image = obj.get("image").map(|v| !v.is_null()).unwrap_or(false);
-    let has_video = obj.get("video").map(|v| !v.is_null()).unwrap_or(false);
-    if has_image && has_video {
+    if input.image.is_some() && input.video.is_some() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "detail": "Only one of image and video may be provided" })),
         )
             .into_response();
     }
+    for (media_type, reference) in [("image", input.image.as_deref()), ("video", input.video.as_deref())] {
+        if let Some(reference) = reference {
+            let valid = reference
+                .split_once(',')
+                .map(|(hdr, _)| hdr.starts_with(&format!("data:{media_type}/")) && hdr.contains(";base64"))
+                .unwrap_or(false);
+            if !valid {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "detail": format!("World generation {media_type} must be a base64 data URL. Use the Xinference client to encode local files.")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
     let (session, _) = match state.supervisor.pick_session(model_uid, Some("world")) {
         Ok(s) => s,
         Err(e) => return supervisor_error_to_response(e),
     };
+    let params = json!({
+        "model": input.model,
+        "prompt": input.prompt,
+        "image": input.image,
+        "video": input.video,
+        "generation_config": input.generation_config,
+        "extra_body": input.extra_body,
+    });
     match session
-        .invoke_unary("world_generations", Value::Object(obj.clone()), VIDEO_WORLD_TIMEOUT)
+        .invoke_unary("world_generations", params, VIDEO_WORLD_TIMEOUT)
         .await
     {
         Ok(res) => Json(res).into_response(),

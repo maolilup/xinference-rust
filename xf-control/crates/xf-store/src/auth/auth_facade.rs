@@ -360,23 +360,25 @@ impl AuthFacade {
         enabled: Option<bool>,
         permissions: Option<&[String]>,
     ) -> Result<(), AuthError> {
-        let target = self
-            .db
-            .get_user_by_id(user_id)?
-            .ok_or_else(|| AuthError::NotFound("User not found".into()))?;
-        if enabled.is_some() || permissions.is_some() {
-            Self::reject_admin_target_takeover(caller, &target)?;
-        }
-        if let Some(perms) = permissions {
-            Self::reject_permission_escalation(caller, perms)?;
-        }
-        if let Some(en) = enabled {
-            self.db.set_user_enabled(user_id, en)?;
-        }
-        if let Some(perms) = permissions {
-            self.db.set_user_permissions(user_id, perms)?;
-        }
-        Ok(())
+        let found = if enabled.is_none() && permissions.is_none() {
+            self.db.get_user_by_id(user_id)?.is_some()
+        } else {
+            self.db.update_user(
+                user_id,
+                enabled,
+                permissions,
+                |target| -> Result<(), AuthError> {
+                    Self::reject_admin_target_takeover(caller, target)?;
+                    if let Some(perms) = permissions {
+                        Self::reject_permission_escalation(caller, perms)?;
+                    }
+                    Ok(())
+                },
+            )?
+        };
+        found
+            .then_some(())
+            .ok_or_else(|| AuthError::NotFound("User not found".into()))
     }
 
     pub fn update_user_permissions_for_caller(
@@ -385,14 +387,7 @@ impl AuthFacade {
         user_id: i64,
         permissions: &[String],
     ) -> Result<(), AuthError> {
-        let target = self
-            .db
-            .get_user_by_id(user_id)?
-            .ok_or_else(|| AuthError::NotFound("User not found".into()))?;
-        Self::reject_admin_target_takeover(caller, &target)?;
-        Self::reject_permission_escalation(caller, permissions)?;
-        self.db.set_user_permissions(user_id, permissions)?;
-        Ok(())
+        self.update_user_for_caller(caller, user_id, None, Some(permissions))
     }
 
     pub fn delete_user_for_caller(
@@ -400,13 +395,12 @@ impl AuthFacade {
         caller: &UserRecord,
         user_id: i64,
     ) -> Result<(), AuthError> {
-        let target = self
-            .db
-            .get_user_by_id(user_id)?
-            .ok_or_else(|| AuthError::NotFound("User not found".into()))?;
-        Self::reject_admin_target_takeover(caller, &target)?;
-        self.db.delete_user(user_id)?;
-        Ok(())
+        let found = self.db.delete_user(user_id, |target| {
+            Self::reject_admin_target_takeover(caller, target)
+        })?;
+        found
+            .then_some(())
+            .ok_or_else(|| AuthError::NotFound("User not found".into()))
     }
 
     pub fn create_user(
@@ -503,14 +497,7 @@ impl AuthFacade {
         patch: &ApiKeyUpdatePatch,
         model_permissions: Option<&[ModelPermission]>,
     ) -> Result<bool, AuthError> {
-        let found = self.db.update_api_key(key_id, patch)?;
-        if !found {
-            return Ok(false);
-        }
-        if let Some(perms) = model_permissions {
-            self.db.set_api_key_model_permissions(key_id, perms)?;
-        }
-        Ok(true)
+        Ok(self.db.update_api_key(key_id, patch, model_permissions)?)
     }
 
     pub fn set_api_key_model_permissions(
@@ -518,7 +505,7 @@ impl AuthFacade {
         key_id: i64,
         permissions: &[ModelPermission],
     ) -> Result<bool, AuthError> {
-        Ok(self.db.set_api_key_model_permissions(key_id, permissions)?)
+        self.update_api_key(key_id, &ApiKeyUpdatePatch::default(), Some(permissions))
     }
 
     pub fn delete_api_key(&self, key_id: i64) -> Result<bool, AuthError> {
@@ -811,3 +798,6 @@ fn is_expired_iso(iso: &str) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod transaction_tests;

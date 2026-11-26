@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use xf_runtime::StreamEvent;
 
 use crate::app_state::SharedState;
-use crate::auth_guard::{require_auth, MaybePeerAddr};
+use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
 use crate::multipart_parser::{is_multipart_content_type, parse_multipart};
 use crate::routes::model_lifecycle_routes::supervisor_error_to_response;
 
@@ -40,7 +40,11 @@ pub async fn get_audio_capabilities(
     AxumPath(model_uid): AxumPath<String>,
 ) -> Response {
     let path = format!("/v1/models/{model_uid}/audio/capabilities");
-    if let Err(resp) = require_auth(&state, "GET", &path, &headers, peer.0, &["models:read"]) {
+    let principal = match require_auth(&state, "GET", &path, &headers, peer.0, &["models:read"]) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_model_access(principal.as_ref(), &model_uid, Some("audio")) {
         return resp;
     }
     let (session, _) = match state.supervisor.pick_session(&model_uid, Some("audio")) {
@@ -82,9 +86,10 @@ async fn handle_audio_asr(
     ipc_method: &str,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, "POST", route_path, &headers, peer.0, &["models:read"]) {
-        return resp;
-    }
+    let principal = match require_auth(&state, "POST", route_path, &headers, peer.0, &["models:read"]) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let form = match parse_multipart(&headers, &body) {
         Ok(f) => f,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
@@ -92,6 +97,9 @@ async fn handle_audio_asr(
     let Some(model_uid) = form.first_field("model").filter(|s| !s.is_empty()) else {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "detail": "Missing form field `model`" }))).into_response();
     };
+    if let Err(resp) = check_model_access(principal.as_ref(), model_uid, Some("audio")) {
+        return resp;
+    }
     let Some(file) = form.first_file("file") else {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "detail": "Missing file upload `file`" }))).into_response();
     };
@@ -147,9 +155,10 @@ pub async fn create_audio_embedding(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, "POST", "/v1/audio/embeddings", &headers, peer.0, &["models:read"]) {
-        return resp;
-    }
+    let principal = match require_auth(&state, "POST", "/v1/audio/embeddings", &headers, peer.0, &["models:read"]) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let form = match parse_multipart(&headers, &body) {
         Ok(f) => f,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
@@ -157,6 +166,9 @@ pub async fn create_audio_embedding(
     let Some(model_uid) = form.first_field("model").filter(|s| !s.is_empty()) else {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "detail": "Missing form field `model`" }))).into_response();
     };
+    if let Err(resp) = check_model_access(principal.as_ref(), model_uid, Some("audio")) {
+        return resp;
+    }
     let Some(file) = form.first_file("file") else {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "detail": "Missing file upload `file`" }))).into_response();
     };
@@ -180,9 +192,10 @@ pub async fn create_speech(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, "POST", "/v1/audio/speech", &headers, peer.0, &["models:read"]) {
-        return resp;
-    }
+    let principal = match require_auth(&state, "POST", "/v1/audio/speech", &headers, peer.0, &["models:read"]) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
 
     let (model_uid, text_input, voice, response_format, speed, stream_mode, kwargs, prompt_speech_b64, prompt_latent_b64, emo_prompt_b64) =
         if is_multipart_content_type(&headers) {
@@ -240,6 +253,9 @@ pub async fn create_speech(
             (m, inp, voice, rf, speed, st, kw, None, None, None)
         };
 
+    if let Err(resp) = check_model_access(principal.as_ref(), &model_uid, Some("audio")) {
+        return resp;
+    }
     let (session, _) = match state.supervisor.pick_session(&model_uid, Some("audio")) {
         Ok(s) => s,
         Err(e) => return supervisor_error_to_response(e),

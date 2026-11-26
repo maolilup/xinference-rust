@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use xf_runtime::{LaunchModelRequest, SupervisorError};
 
 use crate::app_state::SharedState;
-use crate::auth_guard::{require_auth, MaybePeerAddr};
+use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
 
 pub fn supervisor_error_to_response(err: SupervisorError) -> Response {
     let status = match &err {
@@ -424,12 +424,17 @@ pub async fn anthropic_list_models(
     peer: MaybePeerAddr,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, "GET", "/anthropic/v1/models", &headers, peer.0, &["models:list"]) {
-        return resp;
-    }
+    let principal = match require_auth(&state, "GET", "/anthropic/v1/models", &headers, peer.0, &["models:list"]) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let models = state.supervisor.list_models();
     let list: Vec<Value> = models
         .into_iter()
+        .filter(|(uid, info)| {
+            let mtype = info.get("model_type").and_then(|v| v.as_str());
+            check_model_access(principal.as_ref(), uid, mtype).is_ok()
+        })
         .map(|(uid, info)| {
             json!({
                 "id": uid,
@@ -452,11 +457,16 @@ pub async fn anthropic_get_model(
     AxumPath(model_id): AxumPath<String>,
 ) -> Response {
     let path = format!("/anthropic/v1/models/{model_id}");
-    if let Err(resp) = require_auth(&state, "GET", &path, &headers, peer.0, &["models:list"]) {
-        return resp;
-    }
+    let principal = match require_auth(&state, "GET", &path, &headers, peer.0, &["models:list"]) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     match state.supervisor.describe_model(&model_id) {
         Ok(info) => {
+            let mtype = info.get("model_type").and_then(|v| v.as_str());
+            if let Err(resp) = check_model_access(principal.as_ref(), &model_id, mtype) {
+                return resp;
+            }
             let mut obj = serde_json::Map::new();
             obj.insert("id".into(), Value::String(model_id.clone()));
             obj.insert("object".into(), Value::String("model".into()));

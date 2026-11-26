@@ -13,7 +13,7 @@ use futures_util::stream;
 use serde_json::{json, Value};
 
 use crate::app_state::SharedState;
-use crate::auth_guard::{require_auth, MaybePeerAddr};
+use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
 use crate::multipart_parser::parse_multipart;
 use crate::routes::model_lifecycle_routes::supervisor_error_to_response;
 
@@ -35,15 +35,19 @@ pub async fn create_images(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, "POST", "/v1/images/generations", &headers, peer.0, &["models:read"]) {
-        return resp;
-    }
+    let principal = match require_auth(&state, "POST", "/v1/images/generations", &headers, peer.0, &["models:read"]) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let Some(obj) = body.as_object() else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Expected JSON object" }))).into_response();
     };
     let Some(model_uid) = obj.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Missing required field `model`" }))).into_response();
     };
+    if let Err(resp) = check_model_access(principal.as_ref(), model_uid, Some("image")) {
+        return resp;
+    }
     let Some(prompt) = obj.get("prompt") else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Missing required field `prompt`" }))).into_response();
     };
@@ -80,9 +84,10 @@ pub async fn create_image_edits(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, "POST", "/v1/images/edits", &headers, peer.0, &["models:read"]) {
-        return resp;
-    }
+    let principal = match require_auth(&state, "POST", "/v1/images/edits", &headers, peer.0, &["models:read"]) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let form = match parse_multipart(&headers, &body) {
         Ok(f) => f,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
@@ -101,13 +106,14 @@ pub async fn create_image_edits(
     let model_uid = match form.first_field("model").filter(|s| !s.is_empty()) {
         Some(m) => m.to_string(),
         None => {
-            // Auto-pick first running image model matching v4.2.0 restful_api.py#L4646-L4670
+            // Auto-pick first running image model accessible to this caller matching v4.2.0
             let running = state.supervisor.list_models();
-            match running.into_iter().find(|(_, info)| {
+            match running.into_iter().find(|(uid, info)| {
                 info.get("model_type")
                     .and_then(|v| v.as_str())
                     .map(|t| t.eq_ignore_ascii_case("image"))
                     .unwrap_or(false)
+                    && check_model_access(principal.as_ref(), uid, Some("image")).is_ok()
             }) {
                 Some((uid, _)) => uid,
                 None => {
@@ -116,6 +122,9 @@ pub async fn create_image_edits(
             }
         }
     };
+    if let Err(resp) = check_model_access(principal.as_ref(), &model_uid, Some("image")) {
+        return resp;
+    }
     let size = form
         .first_field("size")
         .unwrap_or("original")
@@ -188,9 +197,10 @@ pub async fn create_variations(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, "POST", "/v1/images/variations", &headers, peer.0, &["models:read"]) {
-        return resp;
-    }
+    let principal = match require_auth(&state, "POST", "/v1/images/variations", &headers, peer.0, &["models:read"]) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let form = match parse_multipart(&headers, &body) {
         Ok(f) => f,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
@@ -198,6 +208,9 @@ pub async fn create_variations(
     let Some(model_uid) = form.first_field("model").filter(|s| !s.is_empty()) else {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "detail": "Missing `model`" }))).into_response();
     };
+    if let Err(resp) = check_model_access(principal.as_ref(), model_uid, Some("image")) {
+        return resp;
+    }
     let imgs = form.files_for_keys(&["image", "image[]"]);
     if imgs.is_empty() {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "detail": "Missing `image` file" }))).into_response();
@@ -232,9 +245,10 @@ pub async fn create_inpainting(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, "POST", "/v1/images/inpainting", &headers, peer.0, &["models:read"]) {
-        return resp;
-    }
+    let principal = match require_auth(&state, "POST", "/v1/images/inpainting", &headers, peer.0, &["models:read"]) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let form = match parse_multipart(&headers, &body) {
         Ok(f) => f,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
@@ -242,6 +256,9 @@ pub async fn create_inpainting(
     let Some(model_uid) = form.first_field("model").filter(|s| !s.is_empty()) else {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "detail": "Missing `model`" }))).into_response();
     };
+    if let Err(resp) = check_model_access(principal.as_ref(), model_uid, Some("image")) {
+        return resp;
+    }
     let Some(image) = form.first_file("image") else {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "detail": "Missing `image`" }))).into_response();
     };
@@ -279,9 +296,10 @@ pub async fn create_ocr(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, "POST", "/v1/images/ocr", &headers, peer.0, &["models:read"]) {
-        return resp;
-    }
+    let principal = match require_auth(&state, "POST", "/v1/images/ocr", &headers, peer.0, &["models:read"]) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let form = match parse_multipart(&headers, &body) {
         Ok(f) => f,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
@@ -289,6 +307,9 @@ pub async fn create_ocr(
     let Some(model_uid) = form.first_field("model").filter(|s| !s.is_empty()) else {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "detail": "Missing `model`" }))).into_response();
     };
+    if let Err(resp) = check_model_access(principal.as_ref(), model_uid, Some("image")) {
+        return resp;
+    }
     let Some(image) = form.first_file("image") else {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "detail": "Missing `image`" }))).into_response();
     };
@@ -317,9 +338,10 @@ pub async fn create_doc_analyze(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, "POST", "/v1/images/docanalyze", &headers, peer.0, &["models:read"]) {
-        return resp;
-    }
+    let principal = match require_auth(&state, "POST", "/v1/images/docanalyze", &headers, peer.0, &["models:read"]) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let form = match parse_multipart(&headers, &body) {
         Ok(f) => f,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
@@ -327,6 +349,9 @@ pub async fn create_doc_analyze(
     let Some(model_uid) = form.first_field("model").filter(|s| !s.is_empty()) else {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "detail": "Missing `model`" }))).into_response();
     };
+    if let Err(resp) = check_model_access(principal.as_ref(), model_uid, Some("image")) {
+        return resp;
+    }
     let Some(file) = form.first_file("file") else {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "detail": "Missing `file`" }))).into_response();
     };

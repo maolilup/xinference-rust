@@ -8,7 +8,7 @@ use tower_http::cors::CorsLayer;
 use crate::app_state::SharedState;
 use crate::frontend::ShellStaticRouter;
 use crate::routes::{
-    admin_user_routes, audio_routes, auth_routes, autostart_routes, cache_download_routes,
+    admin_user_routes, api_key_update_routes, audio_routes, auth_routes, autostart_routes, cache_download_routes,
     cluster_routes, embedding_rerank_routes, image_routes, llm_routes, metrics_routes,
     model_lifecycle_routes, model_routes, runtime_log_routes, sdapi_routes, security_routes,
     settings_routes, video_world_flexible_routes, virtualenv_routes,
@@ -37,7 +37,7 @@ pub fn build_router(state: SharedState) -> Router {
             "/v1/admin/keys/:key_id",
             get(admin_user_routes::get_api_key)
                 .delete(auth_routes::delete_api_key)
-                .put(auth_routes::update_api_key),
+                .put(api_key_update_routes::update_api_key),
         )
         .route(
             "/v1/admin/keys/:key_id/reveal",

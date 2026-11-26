@@ -144,9 +144,20 @@ pub async fn update_user(
         )
             .into_response();
     };
-    let enabled = obj
-        .get("enabled")
-        .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)));
+    let enabled = match obj.get("enabled") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::Number(n)) if matches!(n.as_i64(), Some(0 | 1)) => {
+            Some(n.as_i64() == Some(1))
+        }
+        Some(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "detail": "enabled must be a boolean" })),
+            )
+                .into_response()
+        }
+    };
     let permissions = match obj.get("permissions") {
         Some(v) => match parse_string_list(v) {
             Some(list) => Some(list),
@@ -327,6 +338,9 @@ pub async fn get_api_key(
         "description": key.description,
         "enabled": key.enabled,
         "expires_at": key.expires_at,
+        "rate_limit_max_failures": key.rate_limit_max_failures,
+        "rate_limit_window_seconds": key.rate_limit_window_seconds,
+        "rate_limit_ban_seconds": key.rate_limit_ban_seconds,
         "model_permissions": key.model_permissions,
         "created_at": key.created_at,
     }))

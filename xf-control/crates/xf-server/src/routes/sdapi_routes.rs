@@ -44,7 +44,9 @@ const LATENT_AND_CLASSIC_UPSCALERS: &[&str] = &[
     "Nearest",
 ];
 
-fn parse_sdapi_kwargs(obj: &serde_json::Map<String, Value>) -> Result<Value, String> {
+fn parse_sdapi_kwargs(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<serde_json::Map<String, Value>, String> {
     let mut merged = obj.clone();
     if let Some(raw_kw) = merged.remove("kwargs") {
         match raw_kw {
@@ -64,7 +66,7 @@ fn parse_sdapi_kwargs(obj: &serde_json::Map<String, Value>) -> Result<Value, Str
             _ => {}
         }
     }
-    Ok(Value::Object(merged))
+    Ok(merged)
 }
 
 fn find_running_sd_models(
@@ -92,6 +94,16 @@ fn find_running_sd_models(
         }
     }
     out
+}
+
+fn sdapi_lora_specs(state: &SharedState) -> Vec<Value> {
+    state
+        .registry
+        .list_model_registrations("image", true)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|spec| spec.get("model_family").and_then(Value::as_str) == Some("lora"))
+        .collect()
 }
 
 /// `POST /sdapi/v1/options` (`models:read`).
@@ -211,26 +223,21 @@ pub async fn sdapi_loras(
         return resp;
     }
     let mut loras = Vec::new();
-    if let Ok(specs) = state.registry.list_model_registrations("image", true) {
-        for spec in specs {
-            if spec.get("model_family").and_then(Value::as_str) != Some("lora") {
-                continue;
-            }
-            let Some(name) = spec.get("model_name").and_then(Value::as_str) else {
-                continue;
-            };
-            let metadata = spec.get("metadata").cloned().unwrap_or_else(|| json!({}));
-            let alias = metadata
-                .get("ss_output_name")
-                .and_then(Value::as_str)
-                .unwrap_or(name);
-            loras.push(json!({
-                "name": name,
-                "alias": alias,
-                "path": Value::Null,
-                "metadata": metadata,
-            }));
-        }
+    for spec in sdapi_lora_specs(&state) {
+        let Some(name) = spec.get("model_name").and_then(Value::as_str) else {
+            continue;
+        };
+        let metadata = spec.get("metadata").cloned().unwrap_or_else(|| json!({}));
+        let alias = metadata
+            .get("ss_output_name")
+            .and_then(Value::as_str)
+            .unwrap_or(name);
+        loras.push(json!({
+            "name": name,
+            "alias": alias,
+            "path": Value::Null,
+            "metadata": metadata,
+        }));
     }
     Json(loras).into_response()
 }
@@ -252,20 +259,21 @@ pub async fn sdapi_progress(
     {
         return resp;
     }
-    let Some(req_id) = q.request_id.filter(|s| !s.trim().is_empty()) else {
+    let Some(req_id) = q.request_id else {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({ "detail": "request_id query parameter is required" })),
         )
             .into_response();
     };
-    let progress = state
-        .supervisor
-        .coordinator()
-        .get_progress(&req_id)
-        .map(|s| s.progress)
-        .unwrap_or(0.0);
-    Json(json!({ "progress": progress })).into_response()
+    match state.supervisor.get_sdapi_progress(&req_id) {
+        Some(progress) => Json(json!({ "progress": progress })).into_response(),
+        None => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": format!("'{req_id}'") })),
+        )
+            .into_response(),
+    }
 }
 
 /// `POST /sdapi/v1/interrupt` (`models:read`).
@@ -297,27 +305,23 @@ pub async fn sdapi_interrupt(
         )
             .into_response();
     };
+    let Some(request_id) = body.get("request_id").and_then(Value::as_str) else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "detail": "Missing required field `request_id`" })),
+        )
+            .into_response();
+    };
     if let Err(resp) = check_model_access(principal.as_ref(), model_uid, Some("image")) {
         return resp;
     }
-    let request_id = body
-        .get("request_id")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("image")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
-    match session
-        .invoke_unary(
-            "sdapi_interrupt",
-            json!({ "model": model_uid, "request_id": request_id }),
-            Duration::from_secs(15),
-        )
+    match state
+        .supervisor
+        .interrupt_sdapi_generation(model_uid, request_id)
         .await
     {
-        Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Ok(status) => Json(json!({ "status": status })).into_response(),
+        Err(e) => supervisor_error_to_response(e),
     }
 }
 
@@ -360,17 +364,53 @@ async fn handle_sdapi_gen(
     if let Err(resp) = check_model_access(principal.as_ref(), model_uid, Some("image")) {
         return resp;
     }
-    let params = match parse_sdapi_kwargs(obj) {
+    let mut params = match parse_sdapi_kwargs(obj) {
         Ok(p) => p,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
     };
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("image")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
-    match session.invoke_unary(ipc_method, params, SDAPI_TIMEOUT).await {
+    let request_id = params
+        .get("request_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let forwards_lora = params
+        .get("prompt")
+        .and_then(Value::as_str)
+        .is_some_and(|prompt| prompt.contains("<lora:"));
+    params.remove("_sdapi_lora_specs");
+    if forwards_lora {
+        params.insert(
+            "_sdapi_lora_specs".to_string(),
+            json!(sdapi_lora_specs(&state)),
+        );
+    }
+    match state
+        .supervisor
+        .invoke_sdapi_generation(
+            model_uid,
+            request_id.as_deref(),
+            ipc_method,
+            Value::Object(params),
+            SDAPI_TIMEOUT,
+        )
+        .await
+    {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(xf_runtime::SupervisorError::Runtime(xf_runtime::RuntimeError::RemoteError {
+            code,
+            ..
+        })) if matches!(
+            code.as_str(),
+            "cancelled" | "already_cancelled" | "duplicate_or_late_request"
+        ) =>
+        {
+            let id = request_id.as_deref().unwrap_or("None");
+            (
+                StatusCode::CONFLICT,
+                Json(json!({ "detail": format!("The request has been cancelled: {id}") })),
+            )
+                .into_response()
+        }
+        Err(e) => supervisor_error_to_response(e),
     }
 }
 
@@ -516,7 +556,12 @@ pub async fn controlnet_detect(
         )
             .into_response();
     };
-    if obj.get("controlnet_input_images").is_none() {
+    let has_no_input_images = match obj.get("controlnet_input_images") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(images)) => images.is_empty(),
+        _ => false,
+    };
+    if has_no_input_images {
         if let Some(imgs) = obj.get("controlnet_images").cloned() {
             obj.insert("controlnet_input_images".to_string(), imgs);
         }

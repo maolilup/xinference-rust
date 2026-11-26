@@ -15,6 +15,7 @@ use crate::multiplexed_session::MultiplexedSession;
 use crate::resource_reservation::{
     LaunchProgressSnapshot, ModelEventRecord, ResourceCoordinator, ResourceReservationRequest,
 };
+use crate::sdapi_requests::SdapiRequests;
 
 #[derive(Debug, Error)]
 pub enum SupervisorError {
@@ -112,6 +113,7 @@ pub struct ReplicaSupervisor {
     fallback_python_venv: Option<PathBuf>,
     generation_counter: AtomicU64,
     coordinator: ResourceCoordinator,
+    sdapi_requests: SdapiRequests,
     models: RwLock<HashMap<String, Arc<RwLock<ActiveModelRecord>>>>,
     launch_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     reload_status: Mutex<HashMap<String, Value>>,
@@ -137,6 +139,7 @@ impl ReplicaSupervisor {
             fallback_python_venv,
             generation_counter: AtomicU64::new(1),
             coordinator: ResourceCoordinator::new(),
+            sdapi_requests: SdapiRequests::new(),
             models: RwLock::new(HashMap::new()),
             launch_cancels: Mutex::new(HashMap::new()),
             reload_status: Mutex::new(HashMap::new()),
@@ -610,6 +613,40 @@ impl ReplicaSupervisor {
         self.coordinator
             .get_progress(model_uid)
             .ok_or_else(|| SupervisorError::ModelNotFound(model_uid.to_string()))
+    }
+
+    pub fn get_sdapi_progress(&self, request_id: &str) -> Option<f64> {
+        self.sdapi_requests.progress(request_id)
+    }
+
+    pub async fn invoke_sdapi_generation(
+        &self,
+        model_uid: &str,
+        request_id: Option<&str>,
+        method: &str,
+        params: Value,
+        wait: Duration,
+    ) -> Result<Value, SupervisorError> {
+        let (session, _) = self.pick_session(model_uid, Some("image"))?;
+        self.sdapi_requests
+            .invoke(session, model_uid, request_id, method, params, wait)
+            .await
+    }
+
+    pub async fn interrupt_sdapi_generation(
+        &self,
+        model_uid: &str,
+        request_id: &str,
+    ) -> Result<&'static str, SupervisorError> {
+        let model = self.describe_model(model_uid)?;
+        if let Some(model_type) = model.get("model_type").and_then(Value::as_str) {
+            if !model_type.eq_ignore_ascii_case("image") {
+                return Err(SupervisorError::BadRequest(format!(
+                    "Model `{model_uid}` is type `{model_type}`, expected `image`"
+                )));
+            }
+        }
+        Ok(self.sdapi_requests.interrupt(model_uid, request_id).await?)
     }
 
     pub fn get_events(&self, model_uid: &str) -> Vec<ModelEventRecord> {

@@ -30,15 +30,29 @@ struct StreamSlot {
     overflowed: Arc<AtomicBool>,
 }
 
+struct CancelWaiter {
+    sender: Option<oneshot::Sender<Result<CancelAckPayload, String>>>,
+}
+
 struct DemuxState {
     in_flight: HashMap<u64, StreamSlot>,
-    cancel_waiters: HashMap<u64, oneshot::Sender<Result<CancelAckPayload, String>>>,
+    cancel_waiters: HashMap<u64, CancelWaiter>,
     invalidated_reason: Option<String>,
 }
 
-/// Guaranteed-delivery priority cancel lane used by `MultiplexedStream::drop` and
-/// slow-consumer eviction. Deduplicated by `request_seq` so it is strictly bounded
-/// by live stream count and never silently drops a `CANCEL` even when `control_tx` is full.
+struct CancelWaitGuard<'a> {
+    demux: &'a Mutex<DemuxState>,
+    request_seq: u64,
+}
+
+impl Drop for CancelWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.demux.lock().unwrap().cancel_waiters.remove(&self.request_seq);
+    }
+}
+
+/// Guaranteed-delivery priority lane for explicit interrupts, stream drop and slow consumers.
+/// Deduplicate queued frames by `request_seq` so a full regular control queue cannot block cancellation.
 struct ControlCancelLane {
     queue: Mutex<VecDeque<(u64, FrameEnvelope)>>,
     enqueued_seqs: Mutex<HashSet<u64>>,
@@ -67,6 +81,11 @@ impl ControlCancelLane {
         ) else {
             return;
         };
+        self.enqueue_frame(frame);
+    }
+
+    fn enqueue_frame(&self, frame: FrameEnvelope) {
+        let request_seq = frame.request_seq;
         let newly_inserted = self.enqueued_seqs.lock().unwrap().insert(request_seq);
         if newly_inserted {
             self.queue.lock().unwrap().push_back((request_seq, frame));
@@ -278,7 +297,8 @@ impl MultiplexedSession {
                                     .lock()
                                     .unwrap()
                                     .cancel_waiters
-                                    .remove(&frame.request_seq);
+                                    .get_mut(&frame.request_seq)
+                                    .and_then(|waiter| waiter.sender.take());
                                 if let Some(tx) = waiter {
                                     let _ = tx.send(Ok(ack));
                                 }
@@ -617,14 +637,6 @@ impl MultiplexedSession {
         reason: &str,
     ) -> Result<(CancelAckPayload, Duration), RuntimeError> {
         let t0 = Instant::now();
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut st = self.demux.lock().unwrap();
-            if let Some(ref inv) = st.invalidated_reason {
-                return Err(RuntimeError::GenerationInvalidated(inv.clone()));
-            }
-            st.cancel_waiters.insert(request_seq, tx);
-        }
         let frame = FrameEnvelope::json(
             FrameType::Cancel,
             request_seq,
@@ -632,12 +644,29 @@ impl MultiplexedSession {
                 reason: reason.to_string(),
             },
         )?;
-        if self.control_tx.send(frame).await.is_err() {
-            self.demux.lock().unwrap().cancel_waiters.remove(&request_seq);
-            return Err(RuntimeError::GenerationInvalidated(
-                "control_channel_closed".into(),
-            ));
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut st = self.demux.lock().unwrap();
+            if let Some(ref inv) = st.invalidated_reason {
+                return Err(RuntimeError::GenerationInvalidated(inv.clone()));
+            }
+            match st.cancel_waiters.entry(request_seq) {
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    return Err(RuntimeError::RemoteError {
+                        code: "cancel_pending".into(),
+                        message: format!("Cancellation for request sequence {request_seq} is pending"),
+                    });
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(CancelWaiter { sender: Some(tx) });
+                }
+            }
         }
+        let _guard = CancelWaitGuard {
+            demux: &self.demux,
+            request_seq,
+        };
+        self.cancel_lane.enqueue_frame(frame);
 
         let res = timeout(Duration::from_secs(5), rx)
             .await
@@ -683,7 +712,7 @@ fn broadcast_invalidation(
             st.invalidated_reason = Some(reason.clone());
         }
         let s: Vec<_> = st.in_flight.drain().map(|(_, s)| s).collect();
-        let c: Vec<_> = st.cancel_waiters.drain().map(|(_, tx)| tx).collect();
+        let c: Vec<_> = st.cancel_waiters.drain().filter_map(|(_, waiter)| waiter.sender).collect();
         (s, c)
     };
     let _ = inv_tx.send(Some(reason.clone()));
@@ -746,17 +775,12 @@ mod tests {
         assert_eq!(req.reason, "client_stream_dropped");
     }
 
-    #[tokio::test]
-    async fn cancelled_unary_and_stream_permit_wait_leaves_zero_seq_gap() {
-        let (data_tx, _data_rx) = mpsc::channel::<FrameEnvelope>(1);
-        let (control_tx, _control_rx) = mpsc::channel::<FrameEnvelope>(1);
+    fn test_session(
+        data_tx: mpsc::Sender<FrameEnvelope>,
+        control_tx: mpsc::Sender<FrameEnvelope>,
+    ) -> MultiplexedSession {
         let (_inv_tx, inv_rx) = watch::channel::<Option<String>>(None);
-        // Saturate data_tx so `invoke_unary()` and `invoke_stream()` block in `reserve().await`
-        data_tx
-            .try_send(FrameEnvelope::json(FrameType::Invoke, 999, &json!({})).unwrap())
-            .unwrap();
-
-        let session = MultiplexedSession {
+        MultiplexedSession {
             runtime_id: "unit-permit-test".into(),
             generation: 1,
             child: Mutex::new(None),
@@ -796,7 +820,38 @@ mod tests {
                 invalidated_reason: None,
             })),
             invalidation_rx: inv_rx,
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_interrupt_waiter_uses_priority_lane_and_releases_ack_slot() {
+        let (data_tx, _data_rx) = mpsc::channel(1);
+        let (control_tx, _control_rx) = mpsc::channel(1);
+        control_tx
+            .try_send(FrameEnvelope::json(FrameType::Shutdown, 0, &json!({})).unwrap())
+            .unwrap();
+        let session = test_session(data_tx, control_tx);
+
+        let mut waiting_for_ack = Box::pin(session.cancel(42, "interrupt"));
+        let frame = tokio::select! {
+            frame = session.cancel_lane.next_cancel() => frame,
+            result = &mut waiting_for_ack => panic!("cancel did not wait for ACK: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => panic!("cancel blocked on regular control queue"),
         };
+        assert_eq!(frame.request_seq, 42);
+        drop(waiting_for_ack);
+        assert!(session.demux.lock().unwrap().cancel_waiters.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_unary_and_stream_permit_wait_leaves_zero_seq_gap() {
+        let (data_tx, _data_rx) = mpsc::channel::<FrameEnvelope>(1);
+        let (control_tx, _control_rx) = mpsc::channel::<FrameEnvelope>(1);
+        // Saturate data_tx so `invoke_unary()` and `invoke_stream()` block in `reserve().await`
+        data_tx
+            .try_send(FrameEnvelope::json(FrameType::Invoke, 999, &json!({})).unwrap())
+            .unwrap();
+        let session = test_session(data_tx, control_tx);
 
         // Cancel BOTH real `invoke_unary()` and real `invoke_stream()` while waiting for send permit!
         assert!(timeout(

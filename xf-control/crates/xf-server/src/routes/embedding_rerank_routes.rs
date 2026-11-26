@@ -7,7 +7,7 @@ use axum::Json;
 use serde_json::{json, Value};
 
 use crate::app_state::SharedState;
-use crate::auth_guard::{require_auth, MaybePeerAddr};
+use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
 use crate::routes::model_lifecycle_routes::supervisor_error_to_response;
 
 const EMBED_TIMEOUT: Duration = Duration::from_secs(120);
@@ -18,15 +18,19 @@ pub async fn create_embedding(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, "POST", "/v1/embeddings", &headers, peer.0, &["models:read"]) {
-        return resp;
-    }
+    let principal = match require_auth(&state, "POST", "/v1/embeddings", &headers, peer.0, &["models:read"]) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let Some(obj) = body.as_object() else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Expected JSON object" }))).into_response();
     };
     let Some(model_uid) = obj.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Missing required field `model`" }))).into_response();
     };
+    if let Err(resp) = check_model_access(principal.as_ref(), model_uid, Some("embedding")) {
+        return resp;
+    }
     let Some(input) = obj.get("input") else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Missing required field `input`" }))).into_response();
     };
@@ -60,7 +64,7 @@ pub async fn convert_ids_to_tokens(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = require_auth(
+    let principal = match require_auth(
         &state,
         "POST",
         "/v1/convert_ids_to_tokens",
@@ -68,14 +72,18 @@ pub async fn convert_ids_to_tokens(
         peer.0,
         &["models:read"],
     ) {
-        return resp;
-    }
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let Some(obj) = body.as_object() else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Expected JSON object" }))).into_response();
     };
     let Some(model_uid) = obj.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Missing required field `model`" }))).into_response();
     };
+    if let Err(resp) = check_model_access(principal.as_ref(), model_uid, Some("embedding")) {
+        return resp;
+    }
     let Some(input) = obj.get("input") else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Missing required field `input`" }))).into_response();
     };
@@ -110,15 +118,19 @@ pub async fn rerank(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, "POST", "/v1/rerank", &headers, peer.0, &["models:read"]) {
-        return resp;
-    }
+    let principal = match require_auth(&state, "POST", "/v1/rerank", &headers, peer.0, &["models:read"]) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let Some(obj) = body.as_object() else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Expected JSON object" }))).into_response();
     };
     let Some(model_uid) = obj.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Missing required field `model`" }))).into_response();
     };
+    if let Err(resp) = check_model_access(principal.as_ref(), model_uid, Some("rerank")) {
+        return resp;
+    }
     let Some(query) = obj.get("query") else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Missing required field `query`" }))).into_response();
     };
