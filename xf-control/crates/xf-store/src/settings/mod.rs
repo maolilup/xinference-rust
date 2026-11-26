@@ -1,3 +1,3 @@
 mod system_settings_file;
 
-pub use system_settings_file::SystemSettingsStore;
+pub use system_settings_file::{SystemSettings, SystemSettingsError, SystemSettingsStore};

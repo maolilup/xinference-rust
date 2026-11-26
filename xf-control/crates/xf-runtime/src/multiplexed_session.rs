@@ -203,10 +203,17 @@ pub struct MultiplexedSession {
 
 impl MultiplexedSession {
     pub async fn start(opts: ReplicaStartOptions) -> Result<Arc<Self>, RuntimeError> {
+        Self::start_with_settings(opts, None).await
+    }
+
+    pub async fn start_with_settings(
+        opts: ReplicaStartOptions,
+        system_settings: Option<&xf_store::SystemSettings>,
+    ) -> Result<Arc<Self>, RuntimeError> {
         let send_bound = opts.ipc.data_send_queue_bound.max(1);
         let recv_bound = opts.ipc.data_recv_queue_bound.max(1);
         let ctrl_bound = opts.ipc.control_queue_bound.max(1);
-        let raw = DualChannelSession::start(opts).await?;
+        let raw = DualChannelSession::start_with_settings(opts, system_settings).await?;
         Ok(Self::from_handshaked_with_bounds(
             raw, send_bound, recv_bound, ctrl_bound,
         ))

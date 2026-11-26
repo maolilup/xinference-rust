@@ -21,10 +21,11 @@ pub use history::{
     AutostartModelRecord, AutostartSummaryItem, LaunchHistoryEntry, LaunchHistoryError,
     LaunchHistoryStore, UpsertAutostartInput,
 };
-pub use settings::SystemSettingsStore;
+pub use settings::{SystemSettings, SystemSettingsError, SystemSettingsStore};
 pub use state_snapshot::{
-    capture_state_snapshot, checkpoint_sqlite_file, restore_state_snapshot, SnapshotEntry,
-    SnapshotError, StateSnapshotManifest,
+    backup_sqlite_file, capture_state_snapshot, checkpoint_sqlite_file, restore_state_snapshot,
+    verify_sqlite_integrity, verify_state_snapshot, SnapshotEntry, SnapshotError,
+    SnapshotFileDigest, StateSnapshotManifest,
 };
 
 #[cfg(test)]

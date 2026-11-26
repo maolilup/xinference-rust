@@ -166,20 +166,30 @@ def resolve_v420_cache_manager(task: Dict[str, Any]):
     from .model_engine import _ensure_builtin_registered, _install_lazy_model_pkg_shim
 
     _install_lazy_model_pkg_shim()
+    from xinference.model.utils import resolve_download_hub  # type: ignore
+
     model_type = str(task.get("model_type") or "LLM")
     model_name = str(task["model_name"])
     model_engine = task.get("model_engine")
     model_format = task.get("model_format")
     model_size = task.get("model_size_in_billions")
     quantization = task.get("quantization")
-    download_hub = task.get("download_hub")
-
-    _ensure_builtin_registered(model_type)
+    download_hub = resolve_download_hub(task.get("download_hub"), task.get("model_path"))
 
     if model_type == "LLM":
+        from xinference.model.llm import (  # type: ignore
+            BUILTIN_LLM_FAMILIES,
+            load_model_family_from_json,
+            register_custom_model,
+        )
         from xinference.model.llm.cache_manager import LLMCacheManager  # type: ignore
         from xinference.model.llm.llm_family import match_llm  # type: ignore
+        from .model_engine import _wrap_cache_method_two_tier
 
+        _wrap_cache_method_two_tier(LLMCacheManager)
+        if not BUILTIN_LLM_FAMILIES:
+            load_model_family_from_json("models", BUILTIN_LLM_FAMILIES)
+        register_custom_model()
         family = match_llm(
             model_name,
             model_format,
@@ -190,6 +200,8 @@ def resolve_v420_cache_manager(task: Dict[str, Any]):
         if family is None:
             raise ValueError(f"LLM model not found in v4.2.0 catalog: {model_name}")
         return LLMCacheManager(family)
+
+    _ensure_builtin_registered(model_type)
     if model_type == "audio":
         from xinference.model.audio.core import match_audio  # type: ignore
         from xinference.model.cache_manager import CacheManager  # type: ignore
@@ -266,7 +278,9 @@ def main() -> int:
             _run_v420_real_download(task, cache_root, db_path)
         return 0
     except Exception as exc:
-        sys.stderr.write(f"download_worker failed: {exc}\n")
+        err_msg = f"{type(exc).__name__}: {exc}"
+        _update_db(db_path, cache_uid, error=err_msg)
+        sys.stderr.write(f"download_worker failed: {err_msg}\n")
         return 1
 
 

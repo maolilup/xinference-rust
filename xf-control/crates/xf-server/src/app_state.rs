@@ -11,7 +11,7 @@ pub struct AppState {
     pub auth: AuthFacade,
     pub favorites: FavoritesStore,
     pub history: LaunchHistoryStore,
-    pub settings: SystemSettingsStore,
+    pub settings: Arc<SystemSettingsStore>,
     pub registry: RegistryFacade,
     pub supervisor: Arc<ReplicaSupervisor>,
     pub downloads: Arc<DownloadManager>,

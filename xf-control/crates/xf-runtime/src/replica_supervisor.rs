@@ -111,6 +111,7 @@ pub struct ReplicaSupervisor {
     /// Instance-owned writable virtualenv directory (server-trusted root).
     writable_virtualenv_dir: PathBuf,
     fallback_python_venv: Option<PathBuf>,
+    system_settings: Option<Arc<xf_store::SystemSettingsStore>>,
     generation_counter: AtomicU64,
     coordinator: ResourceCoordinator,
     sdapi_requests: SdapiRequests,
@@ -137,6 +138,7 @@ impl ReplicaSupervisor {
             writable_cache_dir,
             writable_virtualenv_dir,
             fallback_python_venv,
+            system_settings: None,
             generation_counter: AtomicU64::new(1),
             coordinator: ResourceCoordinator::new(),
             sdapi_requests: SdapiRequests::new(),
@@ -144,6 +146,11 @@ impl ReplicaSupervisor {
             launch_cancels: Mutex::new(HashMap::new()),
             reload_status: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_system_settings(mut self, settings: Arc<xf_store::SystemSettingsStore>) -> Self {
+        self.system_settings = Some(settings);
+        self
     }
 
     pub fn next_generation(&self) -> u64 {
@@ -297,17 +304,21 @@ impl ReplicaSupervisor {
             }
             abi_for_session.writable_cache_dir = Some(self.writable_cache_dir.clone());
 
-            let session = MultiplexedSession::start(ReplicaStartOptions {
-                runtime_id: format!("{model_uid}-r{idx}"),
-                generation: self.next_generation(),
-                venv: resolved_venv.clone(),
-                abi_config: abi_for_session,
-                xinference_home: self.xinference_home.clone(),
-                cuda_visible_devices: cuda_dev,
-                adapter_mode: adapter_mode.clone(),
-                require_xinference_v420: require_v420,
-                ipc,
-            })
+            let current_settings = self.system_settings.as_ref().map(|s| s.current());
+            let session = MultiplexedSession::start_with_settings(
+                ReplicaStartOptions {
+                    runtime_id: format!("{model_uid}-r{idx}"),
+                    generation: self.next_generation(),
+                    venv: resolved_venv.clone(),
+                    abi_config: abi_for_session,
+                    xinference_home: self.xinference_home.clone(),
+                    cuda_visible_devices: cuda_dev,
+                    adapter_mode: adapter_mode.clone(),
+                    require_xinference_v420: require_v420,
+                    ipc,
+                },
+                current_settings.as_ref(),
+            )
             .await;
 
             let session = match session {

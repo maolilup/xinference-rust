@@ -1,6 +1,50 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+/// All environment variables that can override writable state or download settings paths.
+/// Isolated tests and rollback drills MUST strip or explicitly override every variable here
+/// so they never silently inherit production shell settings.
+pub const ISOLATED_STATE_ENV_VARS: &[&str] = &[
+    "XINFERENCE_HOME",
+    "XINFERENCE_AUTH_DB_PATH",
+    "XINFERENCE_LAUNCH_HISTORY_DB_PATH",
+    "XINFERENCE_DOWNLOAD_TASK_DB_PATH",
+    "XINFERENCE_MONITOR_CONFIG_DB_PATH",
+    "XINFERENCE_SYSTEM_SETTINGS_PATH",
+    "XINFERENCE_MODEL_DIR",
+    "XINFERENCE_CACHE_DIR",
+    "XINFERENCE_WRITABLE_CACHE_DIR",
+    "XINFERENCE_WRITABLE_VIRTUALENV_DIR",
+    "XINFERENCE_LOG_DIR",
+    "XINFERENCE_AUTH_JWT_SECRET_KEY",
+    "XINFERENCE_AUTH_ENCRYPTION_KEY",
+    "XINFERENCE_MODEL_SRC",
+    "HF_ENDPOINT",
+    "HUGGING_FACE_HUB_TOKEN",
+    "HF_TOKEN",
+    "PIP_INDEX_URL",
+    "XINFERENCE_DOWNLOAD_MAX_ATTEMPTS",
+    "XINFERENCE_HUB_DETECT_TIMEOUT",
+    "XINFERENCE_MODEL_DOWNLOAD_WORKERS",
+];
+
+/// Semantic state classification so snapshot/restore never guesses SQLite DBs by filename suffix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatePathKind {
+    SqliteDb,
+    File,
+    Directory,
+}
+
+/// Typed entry in the runtime-resolved state snapshot manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatePathSpec {
+    pub key: String,
+    pub path: PathBuf,
+    pub kind: StatePathKind,
+}
 
 /// All runtime-resolved writable and read-only state paths matching `v4.2.0` (`constants.py`).
 /// Snapshot and rollback manifests MUST be generated from this struct rather than hardcoded paths.
@@ -37,28 +81,56 @@ impl ResolvedStatePaths {
         cache_dir: Option<PathBuf>,
         frontend_dist: Option<PathBuf>,
     ) -> Self {
+        Self::resolve_with_lookup(
+            xinference_home,
+            builtin_catalog_dir,
+            cache_dir,
+            frontend_dist,
+            |name| std::env::var(name).ok(),
+        )
+    }
+
+    /// Resolve all paths using an explicit environment lookup function (avoids ambient shell
+    /// leakage in isolated tests and rollback drills).
+    pub fn resolve_with_lookup<F>(
+        xinference_home: &Path,
+        builtin_catalog_dir: &Path,
+        cache_dir: Option<PathBuf>,
+        frontend_dist: Option<PathBuf>,
+        mut env_lookup: F,
+    ) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let mut lookup = |name: &str| -> Option<PathBuf> {
+            env_lookup(name)
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+        };
+
         let auth_dir = xinference_home.join("auth");
-        let auth_db = env_path("XINFERENCE_AUTH_DB_PATH")
+        let auth_db = lookup("XINFERENCE_AUTH_DB_PATH")
             .unwrap_or_else(|| auth_dir.join("auth.db"));
-        let launch_history_db = env_path("XINFERENCE_LAUNCH_HISTORY_DB_PATH")
+        let launch_history_db = lookup("XINFERENCE_LAUNCH_HISTORY_DB_PATH")
             .unwrap_or_else(|| xinference_home.join("launch_history.db"));
-        let download_tasks_db = env_path("XINFERENCE_DOWNLOAD_TASK_DB_PATH")
+        let download_tasks_db = lookup("XINFERENCE_DOWNLOAD_TASK_DB_PATH")
             .unwrap_or_else(|| xinference_home.join("download_tasks.db"));
-        let monitor_config_db = env_path("XINFERENCE_MONITOR_CONFIG_DB_PATH")
+        let monitor_config_db = lookup("XINFERENCE_MONITOR_CONFIG_DB_PATH")
             .unwrap_or_else(|| xinference_home.join("monitor_config.db"));
-        let system_settings_file = env_path("XINFERENCE_SYSTEM_SETTINGS_PATH")
+        let system_settings_file = lookup("XINFERENCE_SYSTEM_SETTINGS_PATH")
             .unwrap_or_else(|| xinference_home.join("system-settings.json"));
-        let custom_model_dir = env_path("XINFERENCE_MODEL_DIR")
+        let custom_model_dir = lookup("XINFERENCE_MODEL_DIR")
             .unwrap_or_else(|| xinference_home.join("model"));
         let custom_model_v2_dir = custom_model_dir.join("v2");
-        let raw_writable_cache = env_path("XINFERENCE_WRITABLE_CACHE_DIR")
+        let raw_writable_cache = lookup("XINFERENCE_WRITABLE_CACHE_DIR")
             .unwrap_or_else(|| xinference_home.join("cache").join("v2"));
-        let writable_cache_dir = if raw_writable_cache.file_name().and_then(|n| n.to_str()) == Some("v2") {
-            raw_writable_cache
-        } else {
-            raw_writable_cache.join("v2")
-        };
-        let writable_virtualenv_dir = env_path("XINFERENCE_WRITABLE_VIRTUALENV_DIR")
+        let writable_cache_dir =
+            if raw_writable_cache.file_name().and_then(|n| n.to_str()) == Some("v2") {
+                raw_writable_cache
+            } else {
+                raw_writable_cache.join("v2")
+            };
+        let writable_virtualenv_dir = lookup("XINFERENCE_WRITABLE_VIRTUALENV_DIR")
             .unwrap_or_else(|| xinference_home.join("virtualenv").join("v4"));
 
         Self {
@@ -81,28 +153,213 @@ impl ResolvedStatePaths {
         }
     }
 
-    /// Dynamic list of writable state paths required for consistent backup / rollback snapshots
-    /// (SQLite DBs including `auth.db` favorites, persisted secrets, settings, v2 + legacy custom
-    /// registrations, and instance writable cache containing partial downloads & lock files).
-    pub fn snapshot_manifest(&self) -> Vec<PathBuf> {
+    /// Typed dynamic list of writable state paths required for consistent backup / rollback snapshots
+    /// (SQLite DBs including `auth.db` favorites & `monitor_config.db`, persisted secrets, settings,
+    /// v2 + legacy custom registrations, and instance writable cache containing partial downloads).
+    pub fn snapshot_specs(&self) -> Vec<StatePathSpec> {
         vec![
-            self.auth_db.clone(),
-            self.jwt_secret_file.clone(),
-            self.encryption_key_file.clone(),
-            self.launch_history_db.clone(),
-            self.download_tasks_db.clone(),
-            self.monitor_config_db.clone(),
-            self.system_settings_file.clone(),
-            self.custom_model_v2_dir.clone(),
-            self.custom_model_dir.clone(),
-            self.writable_cache_dir.clone(),
+            StatePathSpec {
+                key: "auth_db".to_string(),
+                path: self.auth_db.clone(),
+                kind: StatePathKind::SqliteDb,
+            },
+            StatePathSpec {
+                key: "jwt_secret_file".to_string(),
+                path: self.jwt_secret_file.clone(),
+                kind: StatePathKind::File,
+            },
+            StatePathSpec {
+                key: "encryption_key_file".to_string(),
+                path: self.encryption_key_file.clone(),
+                kind: StatePathKind::File,
+            },
+            StatePathSpec {
+                key: "launch_history_db".to_string(),
+                path: self.launch_history_db.clone(),
+                kind: StatePathKind::SqliteDb,
+            },
+            StatePathSpec {
+                key: "download_tasks_db".to_string(),
+                path: self.download_tasks_db.clone(),
+                kind: StatePathKind::SqliteDb,
+            },
+            StatePathSpec {
+                key: "monitor_config_db".to_string(),
+                path: self.monitor_config_db.clone(),
+                kind: StatePathKind::SqliteDb,
+            },
+            StatePathSpec {
+                key: "system_settings_file".to_string(),
+                path: self.system_settings_file.clone(),
+                kind: StatePathKind::File,
+            },
+            StatePathSpec {
+                key: "custom_model_v2_dir".to_string(),
+                path: self.custom_model_v2_dir.clone(),
+                kind: StatePathKind::Directory,
+            },
+            StatePathSpec {
+                key: "custom_model_dir".to_string(),
+                path: self.custom_model_dir.clone(),
+                kind: StatePathKind::Directory,
+            },
+            StatePathSpec {
+                key: "writable_cache_dir".to_string(),
+                path: self.writable_cache_dir.clone(),
+                kind: StatePathKind::Directory,
+            },
+            StatePathSpec {
+                key: "huggingface_hub_cache".to_string(),
+                path: self.xinference_home.join("huggingface"),
+                kind: StatePathKind::Directory,
+            },
+            StatePathSpec {
+                key: "modelscope_cache".to_string(),
+                path: self.xinference_home.join("modelscope"),
+                kind: StatePathKind::Directory,
+            },
+            StatePathSpec {
+                key: "openmind_hub_cache".to_string(),
+                path: self.xinference_home.join("openmind_hub"),
+                kind: StatePathKind::Directory,
+            },
         ]
+    }
+
+    /// Flat path projection of `snapshot_specs()`.
+    pub fn snapshot_manifest(&self) -> Vec<PathBuf> {
+        self.snapshot_specs().into_iter().map(|s| s.path).collect()
+    }
+
+    /// Assert that EVERY writable path in this configuration resides strictly inside `allowed_root`.
+    /// Must be called before opening any writable file in isolated tests or rollback drills.
+    pub fn validate_writable_paths_within(&self, allowed_root: &Path) -> Result<(), String> {
+        let root_norm = normalize_path_for_containment(allowed_root)?;
+        let mut checks: Vec<(&str, &Path)> = vec![
+            ("xinference_home", &self.xinference_home),
+            ("auth_dir", &self.auth_dir),
+            ("writable_virtualenv_dir", &self.writable_virtualenv_dir),
+        ];
+        let specs = self.snapshot_specs();
+        for spec in &specs {
+            checks.push((&spec.key, &spec.path));
+        }
+        for (label, p) in checks {
+            let norm = normalize_path_for_containment(p)?;
+            if !path_is_within(&norm, &root_norm) {
+                return Err(format!(
+                    "Writable state path `{label}` ({}) escapes isolated root ({})",
+                    p.display(),
+                    allowed_root.display()
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
-fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var(name)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from)
+/// Normalize a path lexically (resolving `.` and `..`, and canonicalizing the deepest existing
+/// ancestor so Windows 8.3 short paths / symlinks match consistently).
+pub fn normalize_path_for_containment(path: &Path) -> Result<PathBuf, String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("Failed to resolve cwd: {e}"))?
+            .join(path)
+    };
+
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+
+    // Canonicalize the deepest existing prefix so `C:\Users\...` vs `\\?\C:\Users\...` and
+    // Windows 8.3 short names align consistently.
+    let mut existing = clean.as_path();
+    let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        suffix_parts.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+
+    let mut resolved = if existing.exists() {
+        std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf())
+    } else {
+        existing.to_path_buf()
+    };
+    for part in suffix_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+fn path_is_within(candidate: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let c = candidate.to_string_lossy().to_ascii_lowercase();
+        let r = root.to_string_lossy().to_ascii_lowercase();
+        let r_trimmed = r.trim_end_matches('\\');
+        c == r_trimmed || c.starts_with(&format!("{r_trimmed}\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        candidate.starts_with(root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::fs;
+
+    #[test]
+    fn rejects_external_override_without_touching_sentinel_file() {
+        let base = std::env::temp_dir().join(format!(
+            "xf-config-isolation-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let isolated_root = base.join("isolated");
+        let external_root = base.join("external_prod_sentinel");
+        fs::create_dir_all(&isolated_root).unwrap();
+        fs::create_dir_all(&external_root).unwrap();
+
+        let sentinel = external_root.join("auth.sqlite");
+        fs::write(&sentinel, b"DO_NOT_TOUCH_SENTINEL").unwrap();
+
+        let mut env_map = HashMap::new();
+        env_map.insert(
+            "XINFERENCE_AUTH_DB_PATH".to_string(),
+            sentinel.to_string_lossy().into_owned(),
+        );
+        let paths = ResolvedStatePaths::resolve_with_lookup(
+            &isolated_root.join("home"),
+            &isolated_root,
+            None,
+            None,
+            |k| env_map.get(k).cloned(),
+        );
+
+        let err = paths
+            .validate_writable_paths_within(&isolated_root)
+            .unwrap_err();
+        assert!(err.contains("auth_db"), "unexpected error: {err}");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"DO_NOT_TOUCH_SENTINEL");
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

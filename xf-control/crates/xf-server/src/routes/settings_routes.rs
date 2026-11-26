@@ -330,7 +330,7 @@ pub async fn get_system_settings(
     ) {
         return resp;
     }
-    Json(state.settings.load()).into_response()
+    Json(state.settings.get_public()).into_response()
 }
 
 pub async fn put_system_settings(
@@ -349,8 +349,38 @@ pub async fn put_system_settings(
     ) {
         return resp;
     }
-    match state.settings.save(&body) {
-        Ok(()) => Json(body).into_response(),
+    match state.settings.save_public(&body) {
+        Ok(public_settings) => Json(public_settings).into_response(),
+        Err(xf_store::SystemSettingsError::Validation(msg)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "detail": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "detail": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn reset_system_settings(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_auth(
+        &state,
+        "POST",
+        "/v1/cluster/system_settings/reset",
+        &headers,
+        peer.0,
+        &["settings:write"],
+    ) {
+        return resp;
+    }
+    match state.settings.reset() {
+        Ok(public_settings) => Json(public_settings).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "detail": e.to_string() })),

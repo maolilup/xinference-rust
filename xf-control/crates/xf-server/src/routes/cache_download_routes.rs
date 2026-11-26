@@ -26,15 +26,15 @@ const ALLOWED_CACHE_KEYS: &[&str] = &[
     "model_name",
     "model_type",
     "model_engine",
-    "model_version",
     "model_size_in_billions",
     "model_format",
     "quantization",
     "download_hub",
+    "model_path",
+    "enable_virtual_env",
+    "virtual_env_packages",
     "model_uri",
-    "wait_ready",
     "revision",
-    "n_gpu",
     "peft_model_config",
 ];
 
@@ -165,8 +165,28 @@ pub async fn cache_model(
             sanitized.insert((*key).to_string(), val.clone());
         }
     }
+    // Always populate upstream v4.2.0 `cache_builtin_model` required keyword parameters so
+    // `POST /v1/downloads/{cache_uid}/resume` after rolling back to Python v4.2.0 succeeds 1:1.
+    // Do NOT inject `model_version` into `payload` (it belongs in the dedicated DB column; passing
+    // it inside `**kwargs` breaks upstream model constructors).
+    sanitized.insert("cache_uid".to_string(), json!(cache_uid));
+    sanitized.insert("model_name".to_string(), json!(model_name));
     sanitized.insert("model_type".to_string(), json!(norm_type));
-    sanitized.insert("model_version".to_string(), json!(model_version));
+    sanitized
+        .entry("model_size_in_billions".to_string())
+        .or_insert(Value::Null);
+    sanitized
+        .entry("model_format".to_string())
+        .or_insert(Value::Null);
+    sanitized
+        .entry("quantization".to_string())
+        .or_insert(Value::Null);
+    sanitized
+        .entry("model_engine".to_string())
+        .or_insert_with(|| model_engine.clone().map(Value::String).unwrap_or(Value::Null));
+    sanitized
+        .entry("download_hub".to_string())
+        .or_insert(Value::Null);
 
     match state.downloads.start_download(
         cache_uid,

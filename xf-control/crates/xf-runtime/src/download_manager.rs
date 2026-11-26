@@ -93,6 +93,7 @@ pub struct DownloadManager {
     cache_root: PathBuf,
     worker_address: String,
     worker_config: DownloadWorkerConfig,
+    system_settings: Option<Arc<xf_store::SystemSettingsStore>>,
     /// Serializes per-task state transitions + `active` reservation + terminal worker commits atomically.
     transition_lock: Arc<Mutex<()>>,
     next_worker_token: AtomicU64,
@@ -127,6 +128,7 @@ impl DownloadManager {
             cache_root: cache_root.as_ref().to_path_buf(),
             worker_address: worker_address.into(),
             worker_config: DownloadWorkerConfig::default(),
+            system_settings: None,
             transition_lock: Arc::new(Mutex::new(())),
             next_worker_token: AtomicU64::new(1),
             next_op_id: AtomicU64::new(1),
@@ -138,6 +140,11 @@ impl DownloadManager {
 
     pub fn with_worker_config(mut self, cfg: DownloadWorkerConfig) -> Self {
         self.worker_config = cfg;
+        self
+    }
+
+    pub fn with_system_settings(mut self, settings: Arc<xf_store::SystemSettingsStore>) -> Self {
+        self.system_settings = Some(settings);
         self
     }
 
@@ -652,10 +659,12 @@ impl DownloadManager {
         let cache_uid = rec.cache_uid.clone();
         let worker_cfg = self.worker_config.clone();
 
+        let current_settings = self.system_settings.as_ref().map(|s| s.current());
         let spec = build_download_worker_spawn_spec(
             &venv,
             &abi_cfg,
             &worker_cfg,
+            current_settings.as_ref(),
             &task_path,
             &db_path,
             &cache_root,
@@ -742,12 +751,16 @@ fn build_download_worker_spawn_spec(
     venv: &ResolvedVenv,
     abi_cfg: &AbiBaseConfig,
     worker_cfg: &DownloadWorkerConfig,
+    system_settings: Option<&xf_store::SystemSettings>,
     task_path: &Path,
     db_path: &Path,
     cache_root: &Path,
     is_resume: bool,
 ) -> RawProcessSpawn {
     let mut env_map: BTreeMap<String, String> = std::env::vars().collect();
+    if let Some(ss) = system_settings {
+        ss.apply_to_env_map(&mut env_map);
+    }
     env_map.insert(
         "PYTHONPATH".to_string(),
         abi_cfg.adapter_python_dir.to_string_lossy().into_owned(),
@@ -889,11 +902,18 @@ fn finish_terminal_if_owned(
             );
         }
         Err(msg) => {
+            let existing_err = store
+                .get(cache_uid)
+                .ok()
+                .flatten()
+                .and_then(|r| r.error)
+                .filter(|s| !s.trim().is_empty());
+            let final_err = existing_err.unwrap_or(msg);
             let _ = store.update(
                 cache_uid,
                 DownloadTaskPatch {
                     status: Some("failed".to_string()),
-                    error: Some(Some(msg)),
+                    error: Some(Some(final_err)),
                     ..Default::default()
                 },
             );

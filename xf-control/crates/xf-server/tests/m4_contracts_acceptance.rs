@@ -78,7 +78,7 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
     let setup_tok = auth.setup_token().unwrap().unwrap();
     let favorites = FavoritesStore::open(&paths.auth_db).unwrap();
     let history = LaunchHistoryStore::open(&paths.launch_history_db).unwrap();
-    let settings = SystemSettingsStore::open(&paths.system_settings_file).unwrap();
+    let settings = Arc::new(SystemSettingsStore::open(&paths.system_settings_file).unwrap());
     let registry = RegistryFacade::load(&paths).unwrap();
 
     let whisper_venv = Path::new(V4_VENV_ROOT)

@@ -80,7 +80,7 @@ mod tests {
         let setup_tok = auth.setup_token().unwrap().unwrap();
         let favorites = FavoritesStore::open(&paths.auth_db).unwrap();
         let history = LaunchHistoryStore::open(&paths.launch_history_db).unwrap();
-        let settings = SystemSettingsStore::open(&paths.system_settings_file).unwrap();
+        let settings = Arc::new(SystemSettingsStore::open(&paths.system_settings_file).unwrap());
         let registry = RegistryFacade::load(&paths).unwrap();
         let supervisor = Arc::new(ReplicaSupervisor::new(
             AbiBaseConfig::from_env(tmp.path().join("py")),

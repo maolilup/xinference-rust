@@ -69,6 +69,13 @@ pub struct DualChannelSession {
 
 impl DualChannelSession {
     pub async fn start(opts: ReplicaStartOptions) -> Result<Self, RuntimeError> {
+        Self::start_with_settings(opts, None).await
+    }
+
+    pub async fn start_with_settings(
+        opts: ReplicaStartOptions,
+        system_settings: Option<&xf_store::SystemSettings>,
+    ) -> Result<Self, RuntimeError> {
         let control_listener = TcpListener::bind("127.0.0.1:0").await?;
         let data_listener = TcpListener::bind("127.0.0.1:0").await?;
         let control_addr: SocketAddr = control_listener.local_addr()?;
@@ -91,7 +98,10 @@ impl DualChannelSession {
             ipc: opts.ipc.clone(),
         };
         std::fs::create_dir_all(&opts.xinference_home)?;
-        let spawn_spec = build_adapter_spawn_spec(&opts.venv, &opts.abi_config, &launch_cfg);
+        let mut spawn_spec = build_adapter_spawn_spec(&opts.venv, &opts.abi_config, &launch_cfg);
+        if let Some(ss) = system_settings {
+            ss.apply_to_env_map(&mut spawn_spec.env);
+        }
         let child = JobBoundChild::spawn(&spawn_spec)?;
 
         let hello_deadline = Duration::from_millis(opts.ipc.hello_timeout_ms);

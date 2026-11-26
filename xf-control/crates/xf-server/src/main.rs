@@ -84,7 +84,7 @@ async fn main() -> anyhow::Result<()> {
 
     let favorites = FavoritesStore::open(&paths.auth_db)?;
     let history = LaunchHistoryStore::open(&paths.launch_history_db)?;
-    let settings = SystemSettingsStore::open(&paths.system_settings_file)?;
+    let settings = Arc::new(SystemSettingsStore::open(&paths.system_settings_file)?);
     let registry = RegistryFacade::load(&paths)?;
     let stats = registry.stats();
     tracing::info!(
@@ -104,15 +104,18 @@ async fn main() -> anyhow::Result<()> {
     let mut ipc_config = IpcRuntimeConfig::default();
     ipc_config.max_in_flight = args.max_in_flight.max(1);
 
-    let supervisor = Arc::new(ReplicaSupervisor::new(
-        abi_config.clone(),
-        ipc_config,
-        paths.xinference_home.clone(),
-        paths.cache_dir.clone(),
-        paths.writable_cache_dir.clone(),
-        paths.writable_virtualenv_dir.clone(),
-        args.fallback_venv.clone(),
-    ));
+    let supervisor = Arc::new(
+        ReplicaSupervisor::new(
+            abi_config.clone(),
+            ipc_config,
+            paths.xinference_home.clone(),
+            paths.cache_dir.clone(),
+            paths.writable_cache_dir.clone(),
+            paths.writable_virtualenv_dir.clone(),
+            args.fallback_venv.clone(),
+        )
+        .with_system_settings(settings.clone()),
+    );
 
     // Strictly separate writable instance directories (`paths.writable_*`) from
     // read-only shared production reuse directories (`paths.cache_dir`, `abi_config.virtualenv_root`).
@@ -128,7 +131,8 @@ async fn main() -> anyhow::Result<()> {
             &paths.writable_cache_dir,
             bind_addr.clone(),
         )?
-        .with_worker_config(worker_cfg),
+        .with_worker_config(worker_cfg)
+        .with_system_settings(settings.clone()),
     );
     let maintenance = Arc::new(MaintenanceService::new(
         paths.writable_virtualenv_dir.clone(),

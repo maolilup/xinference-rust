@@ -391,6 +391,10 @@ pub fn build_router(state: SharedState) -> Router {
             "/v1/cluster/system_settings",
             get(settings_routes::get_system_settings).put(settings_routes::put_system_settings),
         )
+        .route(
+            "/v1/cluster/system_settings/reset",
+            post(settings_routes::reset_system_settings),
+        )
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(CorsLayer::permissive());
 
