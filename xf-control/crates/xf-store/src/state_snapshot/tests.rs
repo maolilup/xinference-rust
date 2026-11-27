@@ -470,3 +470,344 @@ fn process_crash_mid_restore_recovers_to_original_and_allows_clean_retry() {
     }
     assert_no_leftover_temp_files(tmp.path());
 }
+
+fn isolated_custom_paths_with_auth_override(
+    root: &std::path::Path,
+    auth_db_override: &std::path::Path,
+) -> ResolvedStatePaths {
+    let home = root.join("home");
+    let custom = root.join("custom_stores");
+    let mut env_map = HashMap::new();
+    env_map.insert(
+        "XINFERENCE_AUTH_DB_PATH".to_string(),
+        auth_db_override.to_string_lossy().into_owned(),
+    );
+    env_map.insert(
+        "XINFERENCE_LAUNCH_HISTORY_DB_PATH".to_string(),
+        custom.join("launch.sqlite3").to_string_lossy().into_owned(),
+    );
+    env_map.insert(
+        "XINFERENCE_DOWNLOAD_TASK_DB_PATH".to_string(),
+        custom.join("downloads.sqlite").to_string_lossy().into_owned(),
+    );
+    env_map.insert(
+        "XINFERENCE_MONITOR_CONFIG_DB_PATH".to_string(),
+        custom.join("monitor_cfg.sqlite").to_string_lossy().into_owned(),
+    );
+    env_map.insert(
+        "XINFERENCE_SYSTEM_SETTINGS_PATH".to_string(),
+        custom.join("settings.json").to_string_lossy().into_owned(),
+    );
+    let paths = ResolvedStatePaths::resolve_with_lookup(&home, &home, None, None, |k| {
+        env_map.get(k).cloned()
+    });
+    paths.validate_writable_paths_within(root).unwrap();
+    paths
+}
+
+#[test]
+fn recover_and_restore_reject_config_drift_and_tampered_journal_without_mutating_files() {
+    let tmp = tempdir().unwrap();
+    let paths_a = isolated_custom_paths(tmp.path());
+    fs::create_dir_all(paths_a.auth_db.parent().unwrap()).unwrap();
+    fs::create_dir_all(&paths_a.auth_dir).unwrap();
+
+    for (db, tag) in [(&paths_a.auth_db, "auth_v1"), (&paths_a.launch_history_db, "lh_v1")] {
+        let c = Connection::open(db).unwrap();
+        c.execute_batch(&format!(
+            "CREATE TABLE t (v TEXT);
+             INSERT INTO t VALUES ('{tag}');"
+        ))
+        .unwrap();
+    }
+    fs::write(&paths_a.jwt_secret_file, b"jwt_v1").unwrap();
+
+    let snap_dir = tmp.path().join("snap");
+    capture_state_snapshot(&paths_a, &snap_dir).unwrap();
+
+    for (db, tag) in [(&paths_a.auth_db, "auth_v2"), (&paths_a.launch_history_db, "lh_v2")] {
+        let c = Connection::open(db).unwrap();
+        c.execute("UPDATE t SET v = ?1", [tag]).unwrap();
+    }
+    fs::write(&paths_a.jwt_secret_file, b"jwt_v2").unwrap();
+    let lh_wal = PathBuf::from(format!("{}-wal", paths_a.launch_history_db.display()));
+    fs::write(&lh_wal, b"live-v2-wal").unwrap();
+
+    // Crash a child mid-Phase 3 to produce a genuine interrupted Swapping journal on disk.
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    for var in xf_config::ISOLATED_STATE_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    let status = cmd
+        .args(["--exact", "state_snapshot::tests::crash_helper_mid_restore"])
+        .env("XF_SNAPSHOT_CRASH_ROOT_DIR", tmp.path())
+        .env("XF_SNAPSHOT_CRASH_SNAP_DIR", &snap_dir)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(99));
+
+    let jpath = journal_path(&paths_a);
+    let journal_before = fs::read(&jpath).unwrap();
+    let auth_a_before = fs::read(&paths_a.auth_db).unwrap();
+    let jwt_before = fs::read(&paths_a.jwt_secret_file).unwrap();
+
+    // Same XINFERENCE_HOME, but drifted XINFERENCE_AUTH_DB_PATH with its own live file!
+    let drifted_auth_db = tmp.path().join("custom_stores_b").join("auth_store.sqlite");
+    fs::create_dir_all(drifted_auth_db.parent().unwrap()).unwrap();
+    fs::write(&drifted_auth_db, b"DRIFTED_INSTANCE_AUTH_DB").unwrap();
+    let paths_b = isolated_custom_paths_with_auth_override(tmp.path(), &drifted_auth_db);
+    assert_eq!(paths_a.xinference_home, paths_b.xinference_home);
+
+    let err_rec = recover_interrupted_restore(&paths_b).unwrap_err();
+    assert!(
+        matches!(err_rec, SnapshotError::TargetPathMismatch(_)),
+        "expected TargetPathMismatch on recover, got {err_rec:?}"
+    );
+    let err_res = restore_state_snapshot(&snap_dir, &paths_b).unwrap_err();
+    assert!(
+        matches!(err_res, SnapshotError::TargetPathMismatch(_)),
+        "expected TargetPathMismatch on restore, got {err_res:?}"
+    );
+
+    // Neither old files, drifted DB, nor the journal was touched!
+    assert_eq!(fs::read(&jpath).unwrap(), journal_before);
+    assert_eq!(fs::read(&paths_a.auth_db).unwrap(), auth_a_before);
+    assert_eq!(fs::read(&paths_a.jwt_secret_file).unwrap(), jwt_before);
+    assert_eq!(fs::read(&drifted_auth_db).unwrap(), b"DRIFTED_INSTANCE_AUTH_DB");
+
+    // Case B: Tamper `backup_path` inside the journal while keeping `live_path` valid -> reject cleanly!
+    let sentinel = tmp.path().join("unrelated_sentinel.txt");
+    fs::write(&sentinel, b"SENTINEL_MUST_NOT_CHANGE").unwrap();
+    let mut jval: serde_json::Value = serde_json::from_slice(&journal_before).unwrap();
+    jval["entries"][0]["backup_path"] =
+        serde_json::Value::String(sentinel.to_string_lossy().into_owned());
+    fs::write(&jpath, serde_json::to_vec_pretty(&jval).unwrap()).unwrap();
+
+    let err_tamper = recover_interrupted_restore(&paths_a).unwrap_err();
+    assert!(
+        matches!(err_tamper, SnapshotError::TargetPathMismatch(_)),
+        "expected TargetPathMismatch on tampered backup_path, got {err_tamper:?}"
+    );
+    assert_eq!(fs::read(&sentinel).unwrap(), b"SENTINEL_MUST_NOT_CHANGE");
+
+    // Restore original journal bytes so cleanup / final recovery can still complete cleanly.
+    fs::write(&jpath, &journal_before).unwrap();
+    assert!(recover_interrupted_restore(&paths_a).unwrap());
+    assert_eq!(fs::read(&paths_a.jwt_secret_file).unwrap(), b"jwt_v2");
+    assert_eq!(fs::read(&lh_wal).unwrap(), b"live-v2-wal");
+}
+
+#[test]
+fn lock_holder_helper_mid_restore() {
+    let Some(root) = std::env::var_os("XF_SNAPSHOT_LOCK_HOLDER_ROOT") else {
+        return;
+    };
+    let snap = std::env::var_os("XF_SNAPSHOT_LOCK_HOLDER_SNAP").unwrap();
+    let ready_file = PathBuf::from(std::env::var_os("XF_SNAPSHOT_LOCK_READY_FILE").unwrap());
+    let release_file = PathBuf::from(std::env::var_os("XF_SNAPSHOT_LOCK_RELEASE_FILE").unwrap());
+
+    let paths = isolated_custom_paths(&PathBuf::from(root));
+    let _ = restore_state_snapshot_with_hook(&PathBuf::from(snap), &paths, |ev| {
+        if let Phase3Event::AfterSidecarMoved { key, sidecar, .. } = ev {
+            if *key == "launch_history_db" && sidecar.to_string_lossy().ends_with("-wal") {
+                fs::write(&ready_file, b"ready").unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !release_file.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                std::process::exit(99);
+            }
+        }
+    });
+    panic!("lock_holder_helper_mid_restore returned unexpectedly without exit(99)");
+}
+
+#[test]
+fn dual_process_restore_lock_rejects_concurrent_caller_and_allows_takeover_after_exit() {
+    let tmp = tempdir().unwrap();
+    let paths = isolated_custom_paths(tmp.path());
+    fs::create_dir_all(paths.auth_db.parent().unwrap()).unwrap();
+    fs::create_dir_all(&paths.auth_dir).unwrap();
+
+    for (db, tag) in [(&paths.auth_db, "auth_v1"), (&paths.launch_history_db, "lh_v1")] {
+        let c = Connection::open(db).unwrap();
+        c.execute_batch(&format!(
+            "CREATE TABLE t (v TEXT);
+             INSERT INTO t VALUES ('{tag}');"
+        ))
+        .unwrap();
+    }
+    fs::write(&paths.jwt_secret_file, b"jwt_v1").unwrap();
+
+    let snap_dir = tmp.path().join("snap");
+    capture_state_snapshot(&paths, &snap_dir).unwrap();
+
+    for (db, tag) in [(&paths.auth_db, "auth_v2"), (&paths.launch_history_db, "lh_v2")] {
+        let c = Connection::open(db).unwrap();
+        c.execute("UPDATE t SET v = ?1", [tag]).unwrap();
+    }
+    fs::write(&paths.jwt_secret_file, b"jwt_v2").unwrap();
+    let lh_wal = PathBuf::from(format!("{}-wal", paths.launch_history_db.display()));
+    fs::write(&lh_wal, b"v2-wal").unwrap();
+
+    let ready_file = tmp.path().join("child.ready");
+    let release_file = tmp.path().join("child.release");
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    for var in xf_config::ISOLATED_STATE_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    let mut child = cmd
+        .args(["--exact", "state_snapshot::tests::lock_holder_helper_mid_restore"])
+        .env("XF_SNAPSHOT_LOCK_HOLDER_ROOT", tmp.path())
+        .env("XF_SNAPSHOT_LOCK_HOLDER_SNAP", &snap_dir)
+        .env("XF_SNAPSHOT_LOCK_READY_FILE", &ready_file)
+        .env("XF_SNAPSHOT_LOCK_RELEASE_FILE", &release_file)
+        .spawn()
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ready_file.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for lock holder child to reach Phase 3"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // While child holds `.xf-restore.lock`, parent cannot recover, restore, or capture!
+    let jpath = journal_path(&paths);
+    let journal_before = fs::read(&jpath).unwrap();
+
+    let rec_err = recover_interrupted_restore(&paths).unwrap_err();
+    assert!(
+        matches!(rec_err, SnapshotError::OperationInProgress { .. }),
+        "expected OperationInProgress on concurrent recover, got {rec_err:?}"
+    );
+    let res_err = restore_state_snapshot(&snap_dir, &paths).unwrap_err();
+    assert!(
+        matches!(res_err, SnapshotError::OperationInProgress { .. }),
+        "expected OperationInProgress on concurrent restore, got {res_err:?}"
+    );
+    let snap_err = capture_state_snapshot(&paths, &tmp.path().join("blocked_snap")).unwrap_err();
+    assert!(
+        matches!(snap_err, SnapshotError::OperationInProgress { .. }),
+        "expected OperationInProgress on concurrent capture, got {snap_err:?}"
+    );
+    assert_eq!(fs::read(&jpath).unwrap(), journal_before);
+
+    // Signal child to exit abruptly (`exit(99)`); OS releases lock automatically on exit.
+    fs::write(&release_file, b"go").unwrap();
+    let child_status = child.wait().unwrap();
+    assert_eq!(child_status.code(), Some(99));
+
+    // Parent can now take over, undo interrupted journal in Phase 0, and restore cleanly to v1!
+    restore_state_snapshot(&snap_dir, &paths).unwrap();
+    assert_eq!(fs::read(&paths.jwt_secret_file).unwrap(), b"jwt_v1");
+    assert!(!lh_wal.exists());
+    assert!(!jpath.exists());
+    let auth_val: String = Connection::open(&paths.auth_db)
+        .unwrap()
+        .query_row("SELECT v FROM t", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(auth_val, "auth_v1");
+    assert_no_leftover_temp_files(tmp.path());
+}
+
+#[cfg(windows)]
+#[test]
+fn post_commit_cleanup_failure_retains_committed_journal_and_retries_cleanly() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = tempdir().unwrap();
+    let paths = isolated_custom_paths(tmp.path());
+    fs::create_dir_all(paths.auth_db.parent().unwrap()).unwrap();
+    fs::create_dir_all(&paths.auth_dir).unwrap();
+
+    let c = Connection::open(&paths.auth_db).unwrap();
+    c.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('auth_v1');")
+        .unwrap();
+    drop(c);
+    fs::write(&paths.jwt_secret_file, b"jwt_v1").unwrap();
+
+    let snap_dir = tmp.path().join("snap");
+    capture_state_snapshot(&paths, &snap_dir).unwrap();
+
+    let c2 = Connection::open(&paths.auth_db).unwrap();
+    c2.execute("UPDATE t SET v = 'auth_v2'", []).unwrap();
+    drop(c2);
+    fs::write(&paths.jwt_secret_file, b"jwt_v2").unwrap();
+
+    let mut lock_guard: Option<fs::File> = None;
+    let mut locked_backup: Option<PathBuf> = None;
+
+    let err = restore_state_snapshot_with_hook(&snap_dir, &paths, |ev| {
+        if let Phase3Event::AfterCommittedJournalWritten { journal_path: jp } = ev {
+            let raw: serde_json::Value =
+                serde_json::from_slice(&fs::read(jp).unwrap()).unwrap();
+            let jwt_entry = raw["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["key"] == "jwt_secret_file")
+                .unwrap();
+            let bpath = PathBuf::from(jwt_entry["backup_path"].as_str().unwrap());
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&bpath)
+                .unwrap();
+            locked_backup = Some(bpath);
+            lock_guard = Some(f);
+        }
+    })
+    .unwrap_err();
+
+    let parked_jwt_backup = locked_backup.expect("hook should have recorded backup_path");
+    match err {
+        SnapshotError::PostCommitCleanupFailed {
+            journal_path: jp,
+            pending_paths,
+            ..
+        } => {
+            assert_eq!(jp, journal_path(&paths));
+            assert!(
+                pending_paths.contains(&parked_jwt_backup),
+                "pending_paths={pending_paths:?} should list {parked_jwt_backup:?}"
+            );
+        }
+        other => panic!("expected PostCommitCleanupFailed, got {other:?}"),
+    }
+
+    // Live state ALREADY committed to v1, while parked backup and Committed journal are preserved!
+    assert_eq!(fs::read(&paths.jwt_secret_file).unwrap(), b"jwt_v1");
+    assert!(parked_jwt_backup.exists());
+    let jpath = journal_path(&paths);
+    assert!(jpath.is_file());
+    let jval: serde_json::Value = serde_json::from_slice(&fs::read(&jpath).unwrap()).unwrap();
+    assert_eq!(jval["phase"], "committed");
+
+    // Release exclusive lock and retry cleanup cleanly via `recover_interrupted_restore`.
+    drop(lock_guard);
+    assert!(recover_interrupted_restore(&paths).unwrap());
+    assert!(!parked_jwt_backup.exists());
+    assert!(!jpath.exists());
+    assert_eq!(fs::read(&paths.jwt_secret_file).unwrap(), b"jwt_v1");
+    assert_no_leftover_temp_files(tmp.path());
+    assert!(!recover_interrupted_restore(&paths).unwrap());
+}
+
+#[test]
+fn capture_state_snapshot_rejects_when_restore_journal_exists() {
+    let tmp = tempdir().unwrap();
+    let paths = isolated_custom_paths(tmp.path());
+    fs::create_dir_all(&paths.xinference_home).unwrap();
+    fs::write(journal_path(&paths), b"{}").unwrap();
+
+    let err = capture_state_snapshot(&paths, &tmp.path().join("blocked_snap")).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::IntegrityCheckFailed(_)),
+        "expected IntegrityCheckFailed when restore journal exists, got {err:?}"
+    );
+    assert!(!tmp.path().join("blocked_snap").join("manifest.json").exists());
+}

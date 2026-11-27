@@ -15,11 +15,15 @@ use xf_config::{
 };
 
 mod restore_journal;
+mod restore_lock;
 pub use restore_journal::recover_interrupted_restore;
+pub use restore_lock::{restore_lock_path, ExclusiveFileLock};
 use restore_journal::{
-    journal_path, remove_journal_file, write_journal_atomic, JournalEntry, JournalSidecar,
-    RestoreJournal, RestorePhase,
+    cleanup_committed_artifacts, journal_path, recover_interrupted_restore_locked,
+    remove_journal_file, write_journal_atomic, JournalEntry, JournalSidecar, RestoreJournal,
+    RestorePhase,
 };
+use restore_lock::acquire_restore_lock;
 
 static NONCE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -49,10 +53,18 @@ pub enum SnapshotError {
     TargetPathMismatch(String),
     #[error("snapshot bundle integrity check failed: {0}")]
     IntegrityCheckFailed(String),
+    #[error("state snapshot/restore operation already in progress (lock held at {lock_path})")]
+    OperationInProgress { lock_path: PathBuf },
     #[error("restore failed ({cause}); rollback also encountered error: {rollback_error}")]
     RollbackFailed {
         cause: String,
         rollback_error: String,
+    },
+    #[error("restore committed live state, but post-commit cleanup failed ({details}); journal retained at {journal_path}")]
+    PostCommitCleanupFailed {
+        journal_path: PathBuf,
+        pending_paths: Vec<PathBuf>,
+        details: String,
     },
     #[error("manifest serialization error: {0}")]
     Json(#[from] serde_json::Error),
@@ -315,6 +327,15 @@ pub fn capture_state_snapshot(
     paths: &ResolvedStatePaths,
     snapshot_dir: &Path,
 ) -> Result<StateSnapshotManifest, SnapshotError> {
+    let _lock = acquire_restore_lock(paths)?;
+    let jpath = journal_path(paths);
+    if jpath.exists() {
+        return Err(SnapshotError::IntegrityCheckFailed(format!(
+            "Cannot capture snapshot while restore journal exists at {}; run recover_interrupted_restore first",
+            jpath.display()
+        )));
+    }
+
     let items_dir = snapshot_dir.join("items");
     fs::create_dir_all(&items_dir).map_err(|e| io_err(&items_dir, e))?;
 
@@ -501,7 +522,6 @@ struct AppliedSwap {
     live_path: PathBuf,
     backup_path: Option<PathBuf>,
     placed_new: bool,
-    is_dir: bool,
     moved_sidecars: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -577,16 +597,19 @@ pub(super) enum Phase3Event<'a> {
     AfterEntrySwapped {
         key: &'a str,
     },
+    AfterCommittedJournalWritten {
+        journal_path: &'a Path,
+    },
 }
 
-/// Transactional 4-phase restore:
-/// 0. Recover any previously interrupted restore recorded in `.xf-restore-journal.json`.
+/// Transactional 4-phase restore protected by `.xf-restore.lock`:
+/// 0. Validate & recover any previously interrupted restore recorded in `.xf-restore-journal.json`.
 /// 1. Validate target paths against current runtime `expected_paths` & verify whole-bundle integrity.
 /// 2. Stage all replacement copies beside their targets before touching live state.
 /// 3. Persist crash-recovery journal, then park existing live targets and SQLite sidecars (never
 ///    ignoring sidecar or current-item rollback errors) and swap staged copies into place.
 ///    Any failure rolls back BOTH the current item's partial moves AND all prior items in reverse order.
-/// 4. Mark journal committed, clean up parked backups, and remove journal.
+/// 4. Mark journal committed, clean up parked backups (retaining `Committed` journal on error), and remove journal.
 pub fn restore_state_snapshot(
     snapshot_dir: &Path,
     expected_paths: &ResolvedStatePaths,
@@ -614,8 +637,11 @@ fn restore_state_snapshot_inner<F>(
 where
     F: FnMut(&Phase3Event<'_>),
 {
-    // Phase 0: Undo any half-finished restore left behind by a prior crash before reading/mutating live targets.
-    let _ = recover_interrupted_restore(expected_paths)?;
+    let _lock = acquire_restore_lock(expected_paths)?;
+
+    // Phase 0: Undo any half-finished restore left behind by a prior crash after validating
+    // journal ownership against current `expected_paths`.
+    let _ = recover_interrupted_restore_locked(expected_paths)?;
 
     // Phase 1: Full target + bundle verification (zero live mutations)
     let manifest = verify_state_snapshot(snapshot_dir, expected_paths)?;
@@ -675,11 +701,15 @@ where
             backup_path: sibling_temp_path(orig, &format!("xf-orig-{idx}"), &nonce),
             existed_live_before: orig.exists(),
             existed_in_snapshot: entry.existed,
-            is_dir: entry.state_kind == StatePathKind::Directory,
+            state_kind: entry.state_kind,
             sidecars,
         });
     }
-    let mut journal = RestoreJournal::new_swapping(nonce.clone(), journal_entries);
+    let mut journal = RestoreJournal::new_swapping(
+        nonce.clone(),
+        expected_paths.xinference_home.clone(),
+        journal_entries,
+    );
     if let Err(err) = write_journal_atomic(&jpath, &journal) {
         for s in staged_paths.into_iter().flatten() {
             let _ = remove_path_any(&s);
@@ -693,7 +723,6 @@ where
 
     for (idx, entry) in manifest.entries.iter().enumerate() {
         let orig = &entry.original_path;
-        let is_dir = entry.state_kind == StatePathKind::Directory;
         let jentry = &journal.entries[idx];
         let mut moved_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
 
@@ -717,7 +746,6 @@ where
                     live_path: orig.clone(),
                     backup_path: None,
                     placed_new: false,
-                    is_dir,
                     moved_sidecars,
                 });
             }
@@ -732,7 +760,6 @@ where
                         live_path: orig.clone(),
                         backup_path: None,
                         placed_new: false,
-                        is_dir,
                         moved_sidecars,
                     });
                 }
@@ -750,7 +777,6 @@ where
                     live_path: orig.clone(),
                     backup_path,
                     placed_new: false,
-                    is_dir,
                     moved_sidecars,
                 });
                 swap_error = Some(io_err(orig, e));
@@ -765,7 +791,6 @@ where
             live_path: orig.clone(),
             backup_path,
             placed_new,
-            is_dir,
             moved_sidecars,
         });
         on_event(&Phase3Event::AfterEntrySwapped { key: &entry.key });
@@ -790,21 +815,13 @@ where
 
     journal.phase = RestorePhase::Committed;
     write_journal_atomic(&jpath, &journal)?;
+    on_event(&Phase3Event::AfterCommittedJournalWritten {
+        journal_path: &jpath,
+    });
 
-    // Phase 4: Commit succeeded — clean up parked backups, unused staging paths, and journal.
-    for swap in applied {
-        if let Some(backup) = swap.backup_path {
-            let _ = remove_path_any(&backup);
-        }
-        for (_, parked_sidecar) in swap.moved_sidecars {
-            let _ = remove_path_any(&parked_sidecar);
-        }
-        let _ = swap.is_dir;
-    }
-    for s in staged_paths.into_iter().flatten() {
-        let _ = remove_path_any(&s);
-    }
-    remove_journal_file(&jpath)?;
+    // Phase 4: Commit succeeded — clean up parked backups/sidecars/stages and retain journal if
+    // any deletion fails so an operator can retry cleanup via `recover_interrupted_restore`.
+    cleanup_committed_artifacts(&journal, &jpath)?;
 
     Ok(manifest)
 }

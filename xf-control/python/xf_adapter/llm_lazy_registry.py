@@ -200,6 +200,16 @@ def register_single_llm_engine_and_family(
     if canonical_engine is None:
         return False
 
+    from xinference.engine_hooks import (  # type: ignore
+        MODEL_TYPE_LLM,
+        _ENGINE_REGISTRATION_HOOKS,
+    )
+
+    # Distribution-registered LLM engine hooks can alter engine class priority/tables;
+    # fall back to full `register_builtin_model()` when any LLM hook is registered.
+    if _ENGINE_REGISTRATION_HOOKS.get(MODEL_TYPE_LLM):
+        return False
+
     import xinference.model.llm as llm_pkg  # type: ignore
     from xinference.model.llm.llm_family import (  # type: ignore
         BUILTIN_LLM_FAMILIES,

@@ -31,6 +31,28 @@ import sys
 mode = sys.argv[1]
 queries = json.loads(sys.argv[2])
 
+if os.environ.get("XF_TEST_ENABLE_LLM_HOOK") == "1":
+    from xinference.engine_hooks import MODEL_TYPE_LLM, register_engine_registration_hook
+
+    class HookMarkerEngine:
+        @classmethod
+        def match(cls, llm_family, llm_spec, quantization):
+            return (
+                llm_family.model_name == "Hy-MT2-1.8B"
+                and llm_spec.model_format == "pytorch"
+                and quantization == "none"
+            )
+
+        @classmethod
+        def match_json(cls, llm_family, llm_spec, quantization):
+            return cls.match(llm_family, llm_spec, quantization)
+
+    def _inject_marker_engine(table):
+        existing = list(table.get("Transformers", []))
+        table["Transformers"] = [HookMarkerEngine, *existing]
+
+    register_engine_registration_hook(MODEL_TYPE_LLM, _inject_marker_engine)
+
 if mode == "lazy":
     from xf_adapter.model_engine import _ensure_builtin_registered
     for q in queries:
@@ -91,21 +113,38 @@ print(json.dumps(out, sort_keys=True))
 """
 
 
-def _run_probe(home: Path, mode: str, model_name: str, engine: str, fmt: str, size: int, quant: str) -> dict:
+def _run_probe(
+    home: Path,
+    mode: str,
+    model_name: str,
+    engine: str,
+    fmt: str,
+    size: int,
+    quant: str,
+    extra_env: dict[str, str] | None = None,
+) -> dict:
     return _run_probes(
         home,
         mode,
         [{"model_name": model_name, "model_engine": engine, "model_format": fmt, "model_size": size, "quantization": quant}],
+        extra_env=extra_env,
     )[0]
 
 
-def _run_probes(home: Path, mode: str, queries: list[dict]) -> list[dict]:
+def _run_probes(
+    home: Path,
+    mode: str,
+    queries: list[dict],
+    extra_env: dict[str, str] | None = None,
+) -> list[dict]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("XINFERENCE_")}
     env["XINFERENCE_HOME"] = str(home)
     env["XINFERENCE_MODEL_SRC"] = "huggingface"
     env["PYTHONPATH"] = ADAPTER_PYTHON_DIR
     env["HF_HUB_OFFLINE"] = "1"
     env["TRANSFORMERS_OFFLINE"] = "1"
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.run(
         [sys.executable, "-c", _PROBE_SCRIPT, mode, json.dumps(queries)],
         env=env,
@@ -227,6 +266,21 @@ class LlmLazyRegistrationParityTests(unittest.TestCase):
             self.assertEqual(lazy_custom, full_custom)
             self.assertEqual(lazy_custom["spec_model_id"], "custom/repo-pt")
             self.assertEqual(lazy_custom["custom_count_for_name"], 1)
+
+    def test_engine_registration_hook_falls_back_to_full_upstream(self):
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            hook_env = {"XF_TEST_ENABLE_LLM_HOOK": "1"}
+            lazy_res = _run_probe(
+                home, "lazy", "Hy-MT2-1.8B", "Transformers", "pytorch", 2, "none", extra_env=hook_env
+            )
+            full_res = _run_probe(
+                home, "full", "Hy-MT2-1.8B", "Transformers", "pytorch", 2, "none", extra_env=hook_env
+            )
+            self.assertEqual(lazy_res, full_res)
+            self.assertEqual(lazy_res["engine_class"], "HookMarkerEngine")
+            self.assertIn("HookMarkerEngine", lazy_res["engine_param_classes"])
 
 
 if __name__ == "__main__":

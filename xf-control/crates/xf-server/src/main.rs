@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 use xf_config::{AbiBaseConfig, AuthRuntimeConfig, IpcRuntimeConfig, ResolvedStatePaths};
 use xf_registry::RegistryFacade;
@@ -12,9 +12,23 @@ use xf_store::{AuthFacade, FavoritesStore, LaunchHistoryStore, SystemSettingsSto
 
 use xf_server::{build_router, AppState};
 
+mod state_cli;
+
+#[derive(Debug, Subcommand)]
+enum ServerCommand {
+    /// Offline / pre-cutover state snapshot, verification, restore, and crash-journal recovery.
+    State {
+        #[command(subcommand)]
+        action: state_cli::StateCommand,
+    },
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "xf-server", about = "Xinference v4.2.0 Rust Control Plane")]
 struct CliArgs {
+    #[command(subcommand)]
+    command: Option<ServerCommand>,
+
     #[arg(long, env = "XINFERENCE_HOST", default_value = "127.0.0.1")]
     host: String,
 
@@ -23,11 +37,11 @@ struct CliArgs {
 
     /// Isolated XINFERENCE_HOME for auth DB, secrets, launch history, settings, and custom models.
     #[arg(long, env = "XINFERENCE_HOME")]
-    xinference_home: PathBuf,
+    xinference_home: Option<PathBuf>,
 
     /// Read-only path to v4.2.0 `xinference/model` directory (390 categorized JSON files).
     #[arg(long, env = "XINFERENCE_MODEL_CATALOG_DIR")]
-    model_dir: PathBuf,
+    model_dir: Option<PathBuf>,
 
     /// Optional cache root for model weights & download tasks.
     #[arg(long, env = "XINFERENCE_CACHE_DIR")]
@@ -56,21 +70,32 @@ struct CliArgs {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args = CliArgs::parse();
+    if let Some(ServerCommand::State { action }) = args.command {
+        return state_cli::run_state_command(action);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
-    let args = CliArgs::parse();
+    let xinference_home = args.xinference_home.ok_or_else(|| {
+        anyhow::anyhow!("--xinference-home (or XINFERENCE_HOME) is required in server mode")
+    })?;
+    let model_dir = args.model_dir.ok_or_else(|| {
+        anyhow::anyhow!("--model-dir (or XINFERENCE_MODEL_CATALOG_DIR) is required in server mode")
+    })?;
     let started_at = Instant::now();
 
     let paths = ResolvedStatePaths::resolve(
-        &args.xinference_home,
-        &args.model_dir,
+        &xinference_home,
+        &model_dir,
         args.cache_dir.clone(),
         args.frontend_dist,
     );
+    let _server_lock = state_cli::acquire_server_lock(&paths.xinference_home)?;
     let auth_cfg = AuthRuntimeConfig::from_env(!args.no_auth);
     let auth = AuthFacade::open(&paths, auth_cfg)?;
     if auth.config().auth_enabled {
