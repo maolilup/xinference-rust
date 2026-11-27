@@ -7,7 +7,8 @@ use tempfile::tempdir;
 use xf_config::ResolvedStatePaths;
 
 use super::{
-    capture_state_snapshot, checkpoint_sqlite_file, restore_state_snapshot, SnapshotError,
+    capture_state_snapshot, checkpoint_sqlite_file, journal_path, recover_interrupted_restore,
+    restore_state_snapshot, restore_state_snapshot_with_hook, Phase3Event, SnapshotError,
 };
 
 fn isolated_custom_paths(root: &std::path::Path) -> ResolvedStatePaths {
@@ -228,4 +229,244 @@ fn restore_rolls_back_prior_items_when_later_target_or_sidecar_is_locked() {
         .query_row("SELECT v FROM t", [], |r| r.get(0))
         .unwrap();
     assert_eq!(auth_val2, "auth_v1");
+}
+
+#[cfg(windows)]
+#[test]
+fn current_item_double_failure_reports_both_move_and_sidecar_rollback_errors() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = tempdir().unwrap();
+    let paths = isolated_custom_paths(tmp.path());
+    fs::create_dir_all(paths.auth_db.parent().unwrap()).unwrap();
+    fs::create_dir_all(&paths.auth_dir).unwrap();
+
+    for (db, tag) in [(&paths.auth_db, "auth_v1"), (&paths.launch_history_db, "lh_v1")] {
+        let c = Connection::open(db).unwrap();
+        c.execute_batch(&format!(
+            "CREATE TABLE t (v TEXT);
+             INSERT INTO t VALUES ('{tag}');"
+        ))
+        .unwrap();
+    }
+    fs::write(&paths.jwt_secret_file, b"jwt_v1").unwrap();
+
+    let snap_dir = tmp.path().join("snap");
+    capture_state_snapshot(&paths, &snap_dir).unwrap();
+
+    // Advance live state to v2 and ensure both `-wal` and `-shm` exist on `launch_history_db`.
+    for (db, tag) in [(&paths.auth_db, "auth_v2"), (&paths.launch_history_db, "lh_v2")] {
+        let c = Connection::open(db).unwrap();
+        c.execute("UPDATE t SET v = ?1", [tag]).unwrap();
+    }
+    fs::write(&paths.jwt_secret_file, b"jwt_v2").unwrap();
+    let lh_wal = PathBuf::from(format!("{}-wal", paths.launch_history_db.display()));
+    let lh_shm = PathBuf::from(format!("{}-shm", paths.launch_history_db.display()));
+    fs::write(&lh_wal, b"v2-wal-bytes").unwrap();
+    fs::write(&lh_shm, b"v2-shm-bytes").unwrap();
+
+    // Inject a double failure on the current item (`launch_history_db`):
+    // 1. After `-wal` moves to `parked`, lock `-shm` so the next sidecar move fails (`cause`).
+    // 2. Simultaneously lock `parked` (`share_mode(0)`) so rolling back `-wal` ALSO fails (`rollback_error`).
+    let mut guards: Vec<fs::File> = Vec::new();
+    let err = restore_state_snapshot_with_hook(&snap_dir, &paths, |ev| {
+        if let Phase3Event::AfterSidecarMoved { key, sidecar, parked } = ev {
+            if *key == "launch_history_db" && sidecar.to_string_lossy().ends_with("-wal") {
+                let shm_lock = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(&lh_shm)
+                    .unwrap();
+                let parked_lock = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(parked)
+                    .unwrap();
+                guards.push(shm_lock);
+                guards.push(parked_lock);
+            }
+        }
+    })
+    .unwrap_err();
+
+    match &err {
+        SnapshotError::RollbackFailed { cause, rollback_error } => {
+            assert!(
+                cause.contains("-shm"),
+                "expected primary failure on -shm, got cause={cause}"
+            );
+            assert!(
+                rollback_error.contains("-wal"),
+                "expected rollback_error to retain -wal restore failure (not swallowed), got rollback_error={rollback_error}"
+            );
+        }
+        other => panic!("expected SnapshotError::RollbackFailed, got {other:?}"),
+    }
+
+    // Prior entries (`auth_db`, `jwt_secret_file`) were still rolled back cleanly to v2,
+    // and `.xf-restore-journal.json` remains on disk until the lock is cleared.
+    assert!(journal_path(&paths).is_file());
+    assert_eq!(fs::read(&paths.jwt_secret_file).unwrap(), b"jwt_v2");
+    {
+        let auth_conn = Connection::open(&paths.auth_db).unwrap();
+        let auth_val: String = auth_conn
+            .query_row("SELECT v FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(auth_val, "auth_v2");
+    }
+
+    // Release locks and complete recovery via journal.
+    drop(guards);
+    assert!(recover_interrupted_restore(&paths).unwrap());
+    assert!(!journal_path(&paths).exists());
+    assert_eq!(fs::read(&lh_wal).unwrap(), b"v2-wal-bytes");
+    assert_eq!(fs::read(&lh_shm).unwrap(), b"v2-shm-bytes");
+    assert!(!recover_interrupted_restore(&paths).unwrap());
+
+    // Now full restore completes cleanly to v1.
+    restore_state_snapshot(&snap_dir, &paths).unwrap();
+    assert_eq!(fs::read(&paths.jwt_secret_file).unwrap(), b"jwt_v1");
+    assert!(!lh_wal.exists() && !lh_shm.exists());
+}
+
+#[test]
+fn crash_helper_mid_restore() {
+    let Some(root) = std::env::var_os("XF_SNAPSHOT_CRASH_ROOT_DIR") else {
+        return;
+    };
+    let snap = std::env::var_os("XF_SNAPSHOT_CRASH_SNAP_DIR")
+        .expect("XF_SNAPSHOT_CRASH_SNAP_DIR must be set with crash root");
+    let paths = isolated_custom_paths(&PathBuf::from(root));
+    restore_state_snapshot_with_hook(&PathBuf::from(snap), &paths, |ev| {
+        if let Phase3Event::AfterSidecarMoved { key, sidecar, .. } = ev {
+            if *key == "launch_history_db" && sidecar.to_string_lossy().ends_with("-wal") {
+                std::process::exit(99);
+            }
+        }
+    })
+    .expect("crash_helper_mid_restore restore failed unexpectedly");
+    panic!("crash_helper_mid_restore reached end without triggering exit(99)");
+}
+
+fn assert_no_leftover_temp_files(dir: &std::path::Path) {
+    if !dir.exists() {
+        return;
+    }
+    for entry in fs::read_dir(dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_dir() {
+            assert_no_leftover_temp_files(&p);
+        } else {
+            let name = p.file_name().unwrap().to_string_lossy();
+            assert!(
+                !name.contains(".xf-orig-")
+                    && !name.contains(".xf-stage-")
+                    && name != ".xf-restore-journal.json",
+                "unexpected leftover restore temp file: {}",
+                p.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn process_crash_mid_restore_recovers_to_original_and_allows_clean_retry() {
+    let tmp = tempdir().unwrap();
+    let paths = isolated_custom_paths(tmp.path());
+    fs::create_dir_all(paths.auth_db.parent().unwrap()).unwrap();
+    fs::create_dir_all(&paths.auth_dir).unwrap();
+
+    for (db, tag) in [(&paths.auth_db, "auth_v1"), (&paths.launch_history_db, "lh_v1")] {
+        let c = Connection::open(db).unwrap();
+        c.execute_batch(&format!(
+            "CREATE TABLE t (v TEXT);
+             INSERT INTO t VALUES ('{tag}');"
+        ))
+        .unwrap();
+    }
+    fs::write(&paths.jwt_secret_file, b"jwt_v1").unwrap();
+    fs::write(&paths.encryption_key_file, b"enc_v1").unwrap();
+
+    let snap_dir = tmp.path().join("snap");
+    capture_state_snapshot(&paths, &snap_dir).unwrap();
+
+    // Advance live state to v2, deleting `encryption_key_file` so we test both
+    // `existed_live_before = true` and `existed_live_before = false` crash recovery!
+    for (db, tag) in [(&paths.auth_db, "auth_v2"), (&paths.launch_history_db, "lh_v2")] {
+        let c = Connection::open(db).unwrap();
+        c.execute("UPDATE t SET v = ?1", [tag]).unwrap();
+    }
+    fs::write(&paths.jwt_secret_file, b"jwt_v2").unwrap();
+    fs::remove_file(&paths.encryption_key_file).unwrap();
+    let lh_wal = PathBuf::from(format!("{}-wal", paths.launch_history_db.display()));
+    fs::write(&lh_wal, b"live-v2-wal-marker").unwrap();
+
+    // Scenario A: Real child process crashes mid-Phase 3 (`exit(99)`), then explicit
+    // `recover_interrupted_restore` rolls everything cleanly back to pre-restore v2.
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "state_snapshot::tests::crash_helper_mid_restore"])
+        .env("XF_SNAPSHOT_CRASH_ROOT_DIR", tmp.path())
+        .env("XF_SNAPSHOT_CRASH_SNAP_DIR", &snap_dir)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(99), "expected abrupt child exit(99)");
+
+    // Live disk is genuinely half-swapped before recovery!
+    assert!(journal_path(&paths).is_file());
+    assert_eq!(fs::read(&paths.jwt_secret_file).unwrap(), b"jwt_v1");
+    assert_eq!(fs::read(&paths.encryption_key_file).unwrap(), b"enc_v1");
+    assert!(!lh_wal.exists());
+
+    assert!(recover_interrupted_restore(&paths).unwrap());
+    assert!(!journal_path(&paths).exists());
+    assert_eq!(fs::read(&paths.jwt_secret_file).unwrap(), b"jwt_v2");
+    assert!(!paths.encryption_key_file.exists());
+    assert_eq!(fs::read(&lh_wal).unwrap(), b"live-v2-wal-marker");
+    {
+        let auth_val: String = Connection::open(&paths.auth_db)
+            .unwrap()
+            .query_row("SELECT v FROM t", [], |r| r.get(0))
+            .unwrap();
+        let lh_val: String = Connection::open(&paths.launch_history_db)
+            .unwrap()
+            .query_row("SELECT v FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(auth_val, "auth_v2");
+        assert_eq!(lh_val, "lh_v2");
+    }
+    assert_no_leftover_temp_files(tmp.path());
+
+    // Scenario B: Recreate `-wal` marker on the live v2 state (opening SQLite above in default
+    // journal mode deletes invalid `-wal` files on close), crash mid-Phase 3 a second time,
+    // then call `restore_state_snapshot` directly (must auto-recover prior crash in Phase 0
+    // and complete restore to v1 cleanly).
+    fs::write(&lh_wal, b"live-v2-wal-marker-2").unwrap();
+    let status2 = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "state_snapshot::tests::crash_helper_mid_restore"])
+        .env("XF_SNAPSHOT_CRASH_ROOT_DIR", tmp.path())
+        .env("XF_SNAPSHOT_CRASH_SNAP_DIR", &snap_dir)
+        .status()
+        .unwrap();
+    assert_eq!(status2.code(), Some(99), "expected abrupt child exit(99)");
+    assert!(journal_path(&paths).is_file());
+
+    restore_state_snapshot(&snap_dir, &paths).unwrap();
+    assert_eq!(fs::read(&paths.jwt_secret_file).unwrap(), b"jwt_v1");
+    assert_eq!(fs::read(&paths.encryption_key_file).unwrap(), b"enc_v1");
+    assert!(!lh_wal.exists());
+    {
+        let auth_val: String = Connection::open(&paths.auth_db)
+            .unwrap()
+            .query_row("SELECT v FROM t", [], |r| r.get(0))
+            .unwrap();
+        let lh_val: String = Connection::open(&paths.launch_history_db)
+            .unwrap()
+            .query_row("SELECT v FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(auth_val, "auth_v1");
+        assert_eq!(lh_val, "lh_v1");
+    }
+    assert_no_leftover_temp_files(tmp.path());
 }

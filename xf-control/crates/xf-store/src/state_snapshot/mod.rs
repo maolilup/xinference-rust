@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::backup::Backup;
@@ -12,6 +13,15 @@ use thiserror::Error;
 use xf_config::{
     normalize_path_for_containment, ResolvedStatePaths, StatePathKind, StatePathSpec,
 };
+
+mod restore_journal;
+pub use restore_journal::recover_interrupted_restore;
+use restore_journal::{
+    journal_path, remove_journal_file, write_journal_atomic, JournalEntry, JournalSidecar,
+    RestoreJournal, RestorePhase,
+};
+
+static NONCE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const MANIFEST_VERSION: u32 = 2;
 const SQLITE_SIDECAR_SUFFIXES: &[&str] = &["-wal", "-shm", "-journal"];
@@ -295,7 +305,8 @@ fn unique_nonce() -> String {
         .unwrap_or_default()
         .as_nanos();
     let pid = std::process::id();
-    format!("{pid}-{nanos}")
+    let seq = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{pid}-{nanos}-{seq}")
 }
 
 /// Capture a consistent, integrity-verified full-state snapshot strictly from typed
@@ -517,20 +528,23 @@ fn remove_path_any(path: &Path) -> Result<(), SnapshotError> {
 fn rollback_swaps(swaps: Vec<AppliedSwap>) -> Result<(), String> {
     let mut errors = Vec::new();
     for swap in swaps.into_iter().rev() {
+        let mut main_cleared = true;
         if swap.placed_new && swap.live_path.exists() {
             if let Err(e) = remove_path_any(&swap.live_path) {
                 errors.push(format!("remove newly placed {}: {e}", swap.live_path.display()));
-                continue;
+                main_cleared = false;
             }
         }
-        if let Some(backup) = swap.backup_path {
-            if backup.exists() {
-                if let Err(e) = fs::rename(&backup, &swap.live_path) {
-                    errors.push(format!(
-                        "restore original {} from {}: {e}",
-                        swap.live_path.display(),
-                        backup.display()
-                    ));
+        if main_cleared {
+            if let Some(backup) = swap.backup_path {
+                if backup.exists() {
+                    if let Err(e) = fs::rename(&backup, &swap.live_path) {
+                        errors.push(format!(
+                            "restore original {} from {}: {e}",
+                            swap.live_path.display(),
+                            backup.display()
+                        ));
+                    }
                 }
             }
         }
@@ -553,16 +567,56 @@ fn rollback_swaps(swaps: Vec<AppliedSwap>) -> Result<(), String> {
     }
 }
 
+#[allow(dead_code)]
+pub(super) enum Phase3Event<'a> {
+    AfterSidecarMoved {
+        key: &'a str,
+        sidecar: &'a Path,
+        parked: &'a Path,
+    },
+    AfterEntrySwapped {
+        key: &'a str,
+    },
+}
+
 /// Transactional 4-phase restore:
+/// 0. Recover any previously interrupted restore recorded in `.xf-restore-journal.json`.
 /// 1. Validate target paths against current runtime `expected_paths` & verify whole-bundle integrity.
 /// 2. Stage all replacement copies beside their targets before touching live state.
-/// 3. Park existing live targets and SQLite sidecars (never ignoring sidecar errors), then swap staged copies in.
-///    Any failure rolls back already-swapped items in reverse order so live state stays intact.
-/// 4. Remove parked pre-restore backups only after every target succeeds.
+/// 3. Persist crash-recovery journal, then park existing live targets and SQLite sidecars (never
+///    ignoring sidecar or current-item rollback errors) and swap staged copies into place.
+///    Any failure rolls back BOTH the current item's partial moves AND all prior items in reverse order.
+/// 4. Mark journal committed, clean up parked backups, and remove journal.
 pub fn restore_state_snapshot(
     snapshot_dir: &Path,
     expected_paths: &ResolvedStatePaths,
 ) -> Result<StateSnapshotManifest, SnapshotError> {
+    restore_state_snapshot_inner(snapshot_dir, expected_paths, |_| {})
+}
+
+#[cfg(test)]
+pub(super) fn restore_state_snapshot_with_hook<F>(
+    snapshot_dir: &Path,
+    expected_paths: &ResolvedStatePaths,
+    on_event: F,
+) -> Result<StateSnapshotManifest, SnapshotError>
+where
+    F: FnMut(&Phase3Event<'_>),
+{
+    restore_state_snapshot_inner(snapshot_dir, expected_paths, on_event)
+}
+
+fn restore_state_snapshot_inner<F>(
+    snapshot_dir: &Path,
+    expected_paths: &ResolvedStatePaths,
+    mut on_event: F,
+) -> Result<StateSnapshotManifest, SnapshotError>
+where
+    F: FnMut(&Phase3Event<'_>),
+{
+    // Phase 0: Undo any half-finished restore left behind by a prior crash before reading/mutating live targets.
+    let _ = recover_interrupted_restore(expected_paths)?;
+
     // Phase 1: Full target + bundle verification (zero live mutations)
     let manifest = verify_state_snapshot(snapshot_dir, expected_paths)?;
     let items_dir = snapshot_dir.join("items");
@@ -596,6 +650,43 @@ pub fn restore_state_snapshot(
         staged_paths.push(Some(stage));
     }
 
+    // Build deterministic Phase 3 journal BEFORE any live path is touched so abrupt process
+    // exit at any line of Phase 3/4 remains cleanly recoverable.
+    let jpath = journal_path(expected_paths);
+    let mut journal_entries: Vec<JournalEntry> = Vec::with_capacity(manifest.entries.len());
+    for (idx, entry) in manifest.entries.iter().enumerate() {
+        let orig = &entry.original_path;
+        let sidecars = if entry.state_kind == StatePathKind::SqliteDb {
+            sqlite_sidecar_paths(orig)
+                .into_iter()
+                .enumerate()
+                .map(|(s_idx, sc)| JournalSidecar {
+                    parked_path: sibling_temp_path(&sc, &format!("xf-orig-sc-{idx}-{s_idx}"), &nonce),
+                    original_path: sc,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        journal_entries.push(JournalEntry {
+            key: entry.key.clone(),
+            live_path: orig.clone(),
+            stage_path: staged_paths[idx].clone(),
+            backup_path: sibling_temp_path(orig, &format!("xf-orig-{idx}"), &nonce),
+            existed_live_before: orig.exists(),
+            existed_in_snapshot: entry.existed,
+            is_dir: entry.state_kind == StatePathKind::Directory,
+            sidecars,
+        });
+    }
+    let mut journal = RestoreJournal::new_swapping(nonce.clone(), journal_entries);
+    if let Err(err) = write_journal_atomic(&jpath, &journal) {
+        for s in staged_paths.into_iter().flatten() {
+            let _ = remove_path_any(&s);
+        }
+        return Err(err);
+    }
+
     // Phase 3: Park live targets + SQLite sidecars and swap staged replacements into place
     let mut applied: Vec<AppliedSwap> = Vec::with_capacity(manifest.entries.len());
     let mut swap_error: Option<SnapshotError> = None;
@@ -603,42 +694,52 @@ pub fn restore_state_snapshot(
     for (idx, entry) in manifest.entries.iter().enumerate() {
         let orig = &entry.original_path;
         let is_dir = entry.state_kind == StatePathKind::Directory;
+        let jentry = &journal.entries[idx];
         let mut moved_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
 
-        if entry.state_kind == StatePathKind::SqliteDb {
-            for (s_idx, sidecar) in sqlite_sidecar_paths(orig).into_iter().enumerate() {
-                if sidecar.exists() {
-                    let parked = sibling_temp_path(
-                        &sidecar,
-                        &format!("xf-orig-sc-{idx}-{s_idx}"),
-                        &nonce,
-                    );
-                    if let Err(e) = fs::rename(&sidecar, &parked) {
-                        // Roll back any sidecars already moved for this entry
-                        for (o, p) in moved_sidecars.drain(..).rev() {
-                            let _ = fs::rename(&p, &o);
-                        }
-                        swap_error = Some(io_err(&sidecar, e));
-                        break;
-                    }
-                    moved_sidecars.push((sidecar, parked));
+        for sc in &jentry.sidecars {
+            if sc.original_path.exists() {
+                if let Err(e) = fs::rename(&sc.original_path, &sc.parked_path) {
+                    swap_error = Some(io_err(&sc.original_path, e));
+                    break;
                 }
+                moved_sidecars.push((sc.original_path.clone(), sc.parked_path.clone()));
+                on_event(&Phase3Event::AfterSidecarMoved {
+                    key: &entry.key,
+                    sidecar: &sc.original_path,
+                    parked: &sc.parked_path,
+                });
             }
-            if swap_error.is_some() {
-                break;
+        }
+        if swap_error.is_some() {
+            if !moved_sidecars.is_empty() {
+                applied.push(AppliedSwap {
+                    live_path: orig.clone(),
+                    backup_path: None,
+                    placed_new: false,
+                    is_dir,
+                    moved_sidecars,
+                });
             }
+            break;
         }
 
         let backup_path = if orig.exists() {
-            let backup = sibling_temp_path(orig, &format!("xf-orig-{idx}"), &nonce);
-            if let Err(e) = fs::rename(orig, &backup) {
-                for (o, p) in moved_sidecars.into_iter().rev() {
-                    let _ = fs::rename(&p, &o);
+            let backup = &jentry.backup_path;
+            if let Err(e) = fs::rename(orig, backup) {
+                if !moved_sidecars.is_empty() {
+                    applied.push(AppliedSwap {
+                        live_path: orig.clone(),
+                        backup_path: None,
+                        placed_new: false,
+                        is_dir,
+                        moved_sidecars,
+                    });
                 }
                 swap_error = Some(io_err(orig, e));
                 break;
             }
-            Some(backup)
+            Some(backup.clone())
         } else {
             None
         };
@@ -667,22 +768,30 @@ pub fn restore_state_snapshot(
             is_dir,
             moved_sidecars,
         });
+        on_event(&Phase3Event::AfterEntrySwapped { key: &entry.key });
     }
 
     if let Some(err) = swap_error {
+        let rollback_res = rollback_swaps(applied);
         for s in staged_paths.into_iter().flatten() {
             let _ = remove_path_any(&s);
         }
-        if let Err(rb_err) = rollback_swaps(applied) {
+        if let Err(rb_err) = rollback_res {
+            // Retain `.xf-restore-journal.json` so an operator / next startup can complete
+            // recovery once the external file lock or permission error is cleared.
             return Err(SnapshotError::RollbackFailed {
                 cause: err.to_string(),
                 rollback_error: rb_err,
             });
         }
+        remove_journal_file(&jpath)?;
         return Err(err);
     }
 
-    // Phase 4: Commit succeeded — clean up parked backups and any unused staging paths
+    journal.phase = RestorePhase::Committed;
+    write_journal_atomic(&jpath, &journal)?;
+
+    // Phase 4: Commit succeeded — clean up parked backups, unused staging paths, and journal.
     for swap in applied {
         if let Some(backup) = swap.backup_path {
             let _ = remove_path_any(&backup);
@@ -695,6 +804,7 @@ pub fn restore_state_snapshot(
     for s in staged_paths.into_iter().flatten() {
         let _ = remove_path_any(&s);
     }
+    remove_journal_file(&jpath)?;
 
     Ok(manifest)
 }

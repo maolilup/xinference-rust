@@ -23,9 +23,9 @@ pub use history::{
 };
 pub use settings::{SystemSettings, SystemSettingsError, SystemSettingsStore};
 pub use state_snapshot::{
-    backup_sqlite_file, capture_state_snapshot, checkpoint_sqlite_file, restore_state_snapshot,
-    verify_sqlite_integrity, verify_state_snapshot, SnapshotEntry, SnapshotError,
-    SnapshotFileDigest, StateSnapshotManifest,
+    backup_sqlite_file, capture_state_snapshot, checkpoint_sqlite_file,
+    recover_interrupted_restore, restore_state_snapshot, verify_sqlite_integrity,
+    verify_state_snapshot, SnapshotEntry, SnapshotError, SnapshotFileDigest, StateSnapshotManifest,
 };
 
 #[cfg(test)]

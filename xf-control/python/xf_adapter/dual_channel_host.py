@@ -366,7 +366,7 @@ class DualChannelHost:
                         self._data_sock,
                         FRAME_ERROR,
                         seq,
-                        {"code": err_code, "message": str(exc)},
+                        {"code": err_code, "message": str(exc).strip() or type(exc).__name__},
                     )
             except OSError:
                 pass
