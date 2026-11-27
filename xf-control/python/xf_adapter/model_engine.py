@@ -119,8 +119,141 @@ def _install_lazy_model_pkg_shim() -> None:
     _wrap_cache_method_two_tier(CacheManager)
 
 
-def _ensure_builtin_registered(model_type: str) -> None:
+def _register_single_llm_engine_and_family(
+    model_name: str | None, model_engine: str | None
+) -> bool:
+    """Fast-path LLM registration for single-model worker processes.
+
+    Avoids importing all 6 heavy LLM engines (vLLM/SGLang/Transformers/MLX/TRT-LLM/llama.cpp)
+    and parsing/matching ~300 unrelated LLM catalog JSONs on every model launch.
+    Returns True if the target engine and model family were registered cleanly; returns False
+    to fall back to full `xinference.model.llm.register_builtin_model()`.
+    """
+    if not model_name or not model_engine:
+        return False
+
+    engine_key_map = {
+        "llama.cpp": ("xinference.model.llm.llama_cpp.core", ["XllamaCppModel"], "LLAMA_CLASSES"),
+        "Transformers": (
+            "xinference.model.llm.transformers.core",
+            ["PytorchChatModel", "PytorchModel"],
+            "TRANSFORMERS_CLASSES",
+        ),
+        "vLLM": (
+            "xinference.model.llm.vllm.core",
+            ["VLLMModel", "VLLMChatModel", "VLLMMultiModel"],
+            "VLLM_CLASSES",
+        ),
+        "SGLang": (
+            "xinference.model.llm.sglang.core",
+            ["SGLANGModel", "SGLANGChatModel", "SGLANGVisionModel"],
+            "SGLANG_CLASSES",
+        ),
+        "MLX": (
+            "xinference.model.llm.mlx.core",
+            ["MLXModel", "MLXChatModel", "MLXVisionModel"],
+            "MLX_CLASSES",
+        ),
+        "TRT-LLM": ("xinference.model.llm.trt_llm.core", ["TRTLLMModel"], "TRTLLM_CLASSES"),
+    }
+    # Match case-insensitively to canonical engine key
+    canonical_engine = None
+    for k in engine_key_map:
+        if k.lower() == model_engine.lower():
+            canonical_engine = k
+            break
+    if canonical_engine is None:
+        return False
+
+    import json
+    import xinference.model.llm as llm_pkg  # type: ignore
+    from xinference.model.llm.llm_family import (  # type: ignore
+        BUILTIN_LLM_FAMILIES,
+        LLM_ENGINES,
+        SUPPORTED_ENGINES,
+        LLMFamilyV2,
+    )
+    from xinference.model.utils import (  # type: ignore
+        extend_classes_once,
+        family_identity_key,
+        flatten_quantizations,
+    )
+
+    eng_mod_name, cls_names, list_attr = engine_key_map[canonical_engine]
+    eng_mod = importlib.import_module(eng_mod_name)
+    classes = [getattr(eng_mod, c) for c in cls_names]
+    target_class_list = getattr(llm_pkg, list_attr)
+    extend_classes_once(target_class_list, classes)
+    SUPPORTED_ENGINES[canonical_engine] = target_class_list
+
+    # 1. Load custom models first (usually 0-5 JSON files)
+    llm_pkg.register_custom_model()
+    custom_families = list(llm_pkg.get_user_defined_llm_families())
+    matched_families = [f for f in custom_families if f.model_name == model_name]
+
+    # 2. Locate only the matching built-in JSON file(s) under `xinference/model/llm/models`
+    if not matched_families:
+        models_dir = os.path.join(os.path.dirname(os.path.abspath(llm_pkg.__file__)), "models")
+        candidate_files = []
+        direct = os.path.join(models_dir, f"{model_name}.json")
+        if os.path.isfile(direct):
+            candidate_files.append(direct)
+        elif os.path.isdir(models_dir):
+            # Lightweight scan: only parse JSON files whose filename or raw text mentions model_name
+            needle = f'"{model_name}"'
+            for fname in os.listdir(models_dir):
+                if not fname.endswith(".json"):
+                    continue
+                fpath = os.path.join(models_dir, fname)
+                try:
+                    with open(fpath, "r", encoding="utf-8") as fh:
+                        raw = fh.read()
+                    if needle in raw:
+                        candidate_files.append(fpath)
+                except OSError:
+                    continue
+
+        seen = {family_identity_key(f) for f in BUILTIN_LLM_FAMILIES}
+        for fpath in candidate_files:
+            with open(fpath, "r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
+            items = parsed if isinstance(parsed, list) else [parsed]
+            for obj in items:
+                if not isinstance(obj, dict) or obj.get("model_name") != model_name:
+                    continue
+                flattened = []
+                for spec in obj.get("model_specs", []):
+                    flattened.extend(flatten_quantizations(spec))
+                obj["model_specs"] = flattened
+                fam = LLMFamilyV2.parse_obj(obj)
+                fam.is_builtin = True
+                key = family_identity_key(fam)
+                if key not in seen:
+                    BUILTIN_LLM_FAMILIES.append(fam)
+                    seen.add(key)
+                llm_pkg._register_model_family_metadata(fam)
+                matched_families.append(fam)
+
+    if not matched_families:
+        return False
+
+    for fam in matched_families:
+        llm_pkg.generate_engine_config_by_model_family(fam, LLM_ENGINES)
+    return True
+
+
+def _ensure_builtin_registered(
+    model_type: str,
+    model_name: str | None = None,
+    model_engine: str | None = None,
+) -> None:
     _install_lazy_model_pkg_shim()
+    if model_type == "LLM" and _register_single_llm_engine_and_family(model_name, model_engine):
+        from xinference.model.llm.cache_manager import LLMCacheManager  # type: ignore
+
+        _wrap_cache_method_two_tier(LLMCacheManager)
+        return
+
     mod_map = {
         "LLM": "xinference.model.llm",
         "audio": "xinference.model.audio",
@@ -304,7 +437,11 @@ class ModelEngineHost:
             if self._unloading:
                 raise RuntimeError("Adapter is currently unloading")
             t0 = time.perf_counter()
-            _ensure_builtin_registered(params["model_type"])
+            _ensure_builtin_registered(
+                params["model_type"],
+                model_name=params.get("model_name"),
+                model_engine=params.get("model_engine"),
+            )
             t1 = time.perf_counter()
             created = _create_single_modality_instance(params)
             t2 = time.perf_counter()
@@ -315,11 +452,10 @@ class ModelEngineHost:
             cuda_allocated_mib = None
             device_str = getattr(model, "_device", None)
             try:
-                import torch  # type: ignore
-
-                if torch.cuda.is_available():
+                torch_mod = sys.modules.get("torch")
+                if torch_mod is not None and torch_mod.cuda.is_available():
                     cuda_allocated_mib = round(
-                        torch.cuda.memory_allocated() / (1024 * 1024), 2
+                        torch_mod.cuda.memory_allocated() / (1024 * 1024), 2
                     )
             except Exception:
                 pass
@@ -379,11 +515,10 @@ class ModelEngineHost:
             self._unloading = False
             gc.collect()
             try:
-                import torch  # type: ignore
-
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                    torch.cuda.ipc_collect()
+                torch_mod = sys.modules.get("torch")
+                if torch_mod is not None and torch_mod.cuda.is_available():
+                    torch_mod.cuda.empty_cache()
+                    torch_mod.cuda.ipc_collect()
             except Exception:
                 pass
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
