@@ -2,18 +2,18 @@ mod http_client;
 mod mock_hf_hub;
 mod service_runner;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use tempfile::tempdir;
-use xf_config::ResolvedStatePaths;
-use xf_store::{capture_state_snapshot, restore_state_snapshot};
+use xf_config::{ResolvedStatePaths, ISOLATED_STATE_ENV_VARS};
+use xf_store::StateSnapshotManifest;
 
 use http_client::{http_request, wait_for_service_ready};
 use mock_hf_hub::{MockHfHubServer, MOCK_REPO_ID};
@@ -21,6 +21,25 @@ use service_runner::{
     build_isolated_env, catalog_dir, pick_ephemeral_port, resolve_report_path, resolve_v420_python,
     workspace_root, ManagedService,
 };
+
+fn run_xf_server_state_cli(
+    paths: &ResolvedStatePaths,
+    service_env: &BTreeMap<String, String>,
+    args: &[&str],
+) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xf-server"));
+    for key in ISOLATED_STATE_ENV_VARS {
+        cmd.env_remove(key);
+    }
+    for (k, v) in service_env {
+        cmd.env(k, v);
+    }
+    cmd.env("XINFERENCE_HOME", &paths.xinference_home);
+    cmd.arg("state")
+        .args(args)
+        .output()
+        .expect("run xf-server state CLI")
+}
 
 fn read_setup_token_readonly(auth_db: &Path) -> String {
     let conn = Connection::open_with_flags(auth_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -314,13 +333,65 @@ async fn m5_real_dual_service_bidirectional_rollback_drill() {
     assert_eq!(init_ss_resp.status, 200, "init system_settings failed: {}", init_ss_resp.text());
     assert_eq!(init_ss_resp.json()["hf_token"], "hf_i********1111");
 
+    // Verify real `xf-server state snapshot` refuses while upstream Python v4.2.0 is still alive!
+    let snap_dir_str = snapshot_dir.to_string_lossy().into_owned();
+    let py0_addr = format!("127.0.0.1:{py_port_0}");
+    let pre_snap_out = run_xf_server_state_cli(
+        &paths,
+        &service_env,
+        &[
+            "snapshot",
+            "--snapshot-dir",
+            &snap_dir_str,
+            "--check-stopped-addr",
+            &py0_addr,
+        ],
+    );
+    let snapshot_cli_rejected_while_v420_running = !pre_snap_out.status.success();
+    assert!(
+        snapshot_cli_rejected_while_v420_running,
+        "xf-server state snapshot MUST reject while Python v4.2.0 server is running"
+    );
+    assert!(!snapshot_dir.join("manifest.json").exists());
+
     // Drain Python server #1 completely before snapshot
     py_srv_0.stop_and_drain();
 
     // =========================================================================
-    // PHASE 1: Capture integrity-verified full-state snapshot via SQLite Online Backup API
+    // PHASE 1: Capture integrity-verified full-state snapshot via real `xf-server state` CLI
     // =========================================================================
-    let manifest = capture_state_snapshot(&paths, &snapshot_dir).expect("capture pre-cutover snapshot");
+    let snap_out = run_xf_server_state_cli(
+        &paths,
+        &service_env,
+        &[
+            "snapshot",
+            "--snapshot-dir",
+            &snap_dir_str,
+            "--check-stopped-addr",
+            &py0_addr,
+        ],
+    );
+    assert!(
+        snap_out.status.success(),
+        "xf-server state snapshot failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        String::from_utf8_lossy(&snap_out.stdout),
+        String::from_utf8_lossy(&snap_out.stderr)
+    );
+    let verify_out = run_xf_server_state_cli(
+        &paths,
+        &service_env,
+        &["verify", "--snapshot-dir", &snap_dir_str],
+    );
+    assert!(
+        verify_out.status.success(),
+        "xf-server state verify failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        String::from_utf8_lossy(&verify_out.stdout),
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let manifest: StateSnapshotManifest = serde_json::from_slice(
+        &fs::read(snapshot_dir.join("manifest.json")).expect("read manifest.json"),
+    )
+    .expect("parse snapshot manifest");
     assert!(
         manifest.entries.iter().any(|e| e.key == "monitor_config_db" && e.existed),
         "monitor_config_db must be captured"
@@ -788,13 +859,51 @@ async fn m5_real_dual_service_bidirectional_rollback_drill() {
     );
     let py_resume_used_settings = true;
 
+    let py_a_addr = format!("127.0.0.1:{py_port_a}");
+    let pre_restore_out = run_xf_server_state_cli(
+        &paths,
+        &service_env,
+        &[
+            "restore",
+            "--snapshot-dir",
+            &snap_dir_str,
+            "--check-stopped-addr",
+            &py_a_addr,
+        ],
+    );
+    let restore_cli_rejected_while_v420_running = !pre_restore_out.status.success();
+    assert!(
+        restore_cli_rejected_while_v420_running,
+        "xf-server state restore MUST reject while Python v4.2.0 server is running"
+    );
+
     py_srv_a.stop_and_drain();
 
     // =========================================================================
-    // PHASE 4 (Drill B): Transactional snapshot restore + Real Python v4.2.0 server #3
+    // PHASE 4 (Drill B): Transactional snapshot restore via `xf-server state restore` CLI + Real Python v4.2.0 server #3
     // =========================================================================
-    let restored = restore_state_snapshot(&snapshot_dir, &paths).expect("restore pre-cutover snapshot");
-    assert_eq!(restored.entries.len(), manifest.entries.len());
+    let restore_out = run_xf_server_state_cli(
+        &paths,
+        &service_env,
+        &[
+            "restore",
+            "--snapshot-dir",
+            &snap_dir_str,
+            "--check-stopped-addr",
+            &py_a_addr,
+        ],
+    );
+    assert!(
+        restore_out.status.success(),
+        "xf-server state restore failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        String::from_utf8_lossy(&restore_out.stdout),
+        String::from_utf8_lossy(&restore_out.stderr)
+    );
+    let restore_json: Value =
+        serde_json::from_slice(&restore_out.stdout).expect("parse restore CLI JSON output");
+    assert_eq!(restore_json["action"], "restore");
+    assert_eq!(restore_json["status"], "ok");
+    assert_eq!(restore_json["entries_count"], manifest.entries.len());
 
     let (py_port_b, py_srv_b) = start_v420_with_retry(
         "Phase 4 (Drill B)",
@@ -933,6 +1042,9 @@ async fn m5_real_dual_service_bidirectional_rollback_drill() {
     let report = json!({
         "milestone": "M5-real-dual-service-rollback-drill",
         "tested_git_commit": current_git_commit(),
+        "cli_binary_path": env!("CARGO_BIN_EXE_xf-server"),
+        "snapshot_cli_rejected_while_v420_running": snapshot_cli_rejected_while_v420_running,
+        "restore_cli_rejected_while_v420_running": restore_cli_rejected_while_v420_running,
         "upstream_baseline_version": "v4.2.0",
         "upstream_baseline_commit": "02e362e3c1710bf4d20f915c23fc98ac5b20ef4c",
         "gpu_touched": false,

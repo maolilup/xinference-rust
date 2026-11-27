@@ -16,7 +16,7 @@ use xf_config::{
 
 mod restore_journal;
 mod restore_lock;
-pub use restore_journal::recover_interrupted_restore;
+pub use restore_journal::{journal_path as restore_journal_path, recover_interrupted_restore};
 pub use restore_lock::{restore_lock_path, ExclusiveFileLock};
 use restore_journal::{
     cleanup_committed_artifacts, journal_path, recover_interrupted_restore_locked,

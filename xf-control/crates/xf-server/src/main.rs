@@ -13,6 +13,7 @@ use xf_store::{AuthFacade, FavoritesStore, LaunchHistoryStore, SystemSettingsSto
 use xf_server::{build_router, AppState};
 
 mod state_cli;
+mod stop_write_guard;
 
 #[derive(Debug, Subcommand)]
 enum ServerCommand {
@@ -95,7 +96,7 @@ async fn main() -> anyhow::Result<()> {
         args.cache_dir.clone(),
         args.frontend_dist,
     );
-    let _server_lock = state_cli::acquire_server_lock(&paths.xinference_home)?;
+    let _server_lock = stop_write_guard::ensure_clean_startup_state(&paths)?;
     let auth_cfg = AuthRuntimeConfig::from_env(!args.no_auth);
     let auth = AuthFacade::open(&paths, auth_cfg)?;
     if auth.config().auth_enabled {
