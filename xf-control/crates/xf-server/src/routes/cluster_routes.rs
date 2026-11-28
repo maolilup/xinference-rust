@@ -29,21 +29,6 @@ pub async fn get_cluster_version() -> impl IntoResponse {
     }))
 }
 
-pub async fn get_ui_config(State(state): State<SharedState>) -> impl IntoResponse {
-    Json(json!({
-        "grafana_url": "",
-        "grafana_datasource": "",
-        "grafana_alert_datasource": "",
-        "grafana_dashboard_uid": "xinference-overview",
-        "grafana_dashboards": {},
-        "grafana_dashboards_configured": [],
-        "cluster_name": "local",
-        "es_enabled": false,
-        "auth_advanced": state.auth.config().auth_enabled,
-        "oidc_enabled": false,
-    }))
-}
-
 #[derive(Debug, Deserialize)]
 pub struct DetailedQuery {
     #[serde(default)]

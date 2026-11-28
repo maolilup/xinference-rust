@@ -1,0 +1,484 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::Query;
+use axum::http::{header, Method, Request, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tempfile::tempdir;
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+use xf_config::{AbiBaseConfig, AuthRuntimeConfig, IpcRuntimeConfig, ResolvedStatePaths};
+use xf_registry::RegistryFacade;
+use xf_runtime::{AutostartScheduler, DownloadManager, MaintenanceService, ReplicaSupervisor};
+use xf_server::routes::cluster_routes::CONTRACT_VERSION;
+use xf_server::{build_router, AppState, BenchmarkService, MetricsRegistry, OidcService, OpsService};
+use xf_store::{
+    AuthFacade, FavoritesStore, LaunchHistoryStore, MonitorConfigStore, SystemSettingsStore,
+};
+
+const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const FALLBACK_VENV: &str = r"e:\Project\xf_rust\audit\.v420-venv";
+const ABI_312_BASE: &str = r"e:\Project\xf_rust\audit\.v420-venv\Lib\site-packages";
+
+fn catalog_dir() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../xinference-v4.2.0/xinference/model"
+    ))
+}
+
+async fn read_json(resp: axum::response::Response) -> (StatusCode, Value) {
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }))
+    };
+    (status, v)
+}
+
+fn build_test_state(home: &Path) -> (Arc<AppState>, Router) {
+    let paths = ResolvedStatePaths::resolve(home, catalog_dir(), None, None);
+    let auth = AuthFacade::open(&paths, AuthRuntimeConfig::from_env(false)).unwrap();
+    let favorites = FavoritesStore::open(&paths.auth_db).unwrap();
+    let history = Arc::new(LaunchHistoryStore::open(&paths.launch_history_db).unwrap());
+    let settings = Arc::new(SystemSettingsStore::open(&paths.system_settings_file).unwrap());
+    let registry = RegistryFacade::load(&paths).unwrap();
+
+    let abi_cfg = AbiBaseConfig::from_env(PathBuf::from(WORKSPACE_ROOT).join("python"))
+        .with_abi_base("3.12", vec![PathBuf::from(ABI_312_BASE)]);
+    let supervisor = Arc::new(
+        ReplicaSupervisor::new(
+            abi_cfg,
+            IpcRuntimeConfig::default(),
+            paths.xinference_home.clone(),
+            paths.cache_dir.clone(),
+            paths.writable_cache_dir.clone(),
+            paths.writable_virtualenv_dir.clone(),
+            Some(PathBuf::from(FALLBACK_VENV)),
+        )
+        .with_test_adapter_overrides(true)
+        .with_auto_create_venv(false)
+        .with_host_gpus(vec!["0".to_string()]),
+    );
+    let autostart = Arc::new(AutostartScheduler::new(supervisor.clone(), history.clone()));
+    let downloads = Arc::new(
+        DownloadManager::open(&paths.download_tasks_db, &paths.writable_cache_dir, "127.0.0.1:19997")
+            .unwrap(),
+    );
+    let maintenance = Arc::new(MaintenanceService::new(
+        paths.writable_virtualenv_dir.clone(),
+        None,
+        paths.writable_cache_dir.clone(),
+        None,
+        paths.xinference_home.clone(),
+        "127.0.0.1:19997".to_string(),
+    ));
+    let monitor_config = Arc::new(MonitorConfigStore::open(&paths.monitor_config_db).unwrap());
+    let metrics = MetricsRegistry::new();
+    let ops = OpsService::open(
+        &paths.xinference_home,
+        "127.0.0.1:19997",
+        CONTRACT_VERSION,
+        settings.clone(),
+        supervisor.clone(),
+    )
+    .unwrap();
+    let benchmarks = BenchmarkService::open(&paths.xinference_home, None).unwrap();
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+    let state = Arc::new(AppState {
+        paths,
+        auth,
+        favorites,
+        history,
+        settings,
+        monitor_config,
+        metrics,
+        ops,
+        oidc: OidcService::new(),
+        benchmarks,
+        registry,
+        supervisor,
+        autostart,
+        downloads,
+        maintenance,
+        shutdown_tx,
+        started_at: Instant::now(),
+        bind_addr: "127.0.0.1:19997".to_string(),
+    });
+    let app = build_router(state.clone());
+    (state, app)
+}
+
+async fn post_json(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    read_json(resp).await
+}
+
+async fn get_json(app: &Router, uri: &str) -> (StatusCode, Value) {
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    read_json(resp).await
+}
+
+async fn mock_catalog_handler(Query(params): Query<HashMap<String, String>>) -> impl IntoResponse {
+    let model_type = params.get("model_type").map(String::as_str).unwrap_or("");
+    let model_name = params.get("model_name").map(String::as_str);
+    match (model_type, model_name) {
+        ("llm", None) => (
+            StatusCode::OK,
+            Json(json!([{
+                "model_name": "qwen2.5-instruct",
+                "model_family": "qwen2.5-instruct",
+                "model_lang": ["en", "zh"],
+                "model_ability": ["generate", "chat"],
+                "chat_template": "{% for message in messages %}{{ message['content'] }}{% endfor %}",
+                "model_specs": [{
+                    "model_format": "pytorch",
+                    "model_size_in_billions": 7,
+                    "quantization": "none",
+                    "model_id": "Qwen/Qwen2.5-7B-Instruct"
+                }]
+            }])),
+        )
+            .into_response(),
+        ("llm", Some("new-remote-llm")) => (
+            StatusCode::OK,
+            Json(json!([{
+                "model_name": "new-remote-llm",
+                "model_family": "qwen2.5-instruct",
+                "model_lang": ["en"],
+                "model_ability": ["generate", "chat"],
+                "model_specs": [{
+                    "model_format": "pytorch",
+                    "model_size_in_billions": 14,
+                    "quantization": "none",
+                    "model_id": "example/new-remote-llm"
+                }]
+            }])),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "detail": "upstream unavailable" })),
+        )
+            .into_response(),
+    }
+}
+
+#[tokio::test]
+async fn p2_all_catalog_runtime_and_request_contracts() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("xf-p2-home");
+    fs::create_dir_all(&home).unwrap();
+    let (state, app) = build_test_state(&home);
+
+    // 1. POST /v1/models/llm/auto-register
+    let local_dir = state.paths.writable_cache_dir.join("qwen25-local-test");
+    fs::create_dir_all(&local_dir).unwrap();
+    fs::write(
+        local_dir.join("config.json"),
+        json!({
+            "architectures": ["Qwen2ForCausalLM"],
+            "hidden_size": 3584,
+            "num_hidden_layers": 28,
+            "intermediate_size": 18944,
+            "vocab_size": 152064,
+            "num_attention_heads": 28,
+            "num_key_value_heads": 4,
+            "max_position_embeddings": 32768,
+            "tie_word_embeddings": true,
+            "torch_dtype": "bfloat16"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (st_auto, body_auto) = post_json(
+        &app,
+        "/v1/models/llm/auto-register",
+        json!({
+            "model_path": local_dir.to_string_lossy(),
+            "model_family": "qwen2.5-instruct",
+        }),
+    )
+    .await;
+    assert_eq!(st_auto, StatusCode::OK, "auto-register failed: {body_auto}");
+    assert_eq!(body_auto["context_length"], 32768);
+    assert_eq!(body_auto["model_family"], "qwen2.5-instruct");
+    assert_eq!(body_auto["model_specs"][0]["model_format"], "pytorch");
+    assert!(body_auto["chat_template"].is_string());
+
+    let outside_dir = tmp.path().join("outside-root");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(outside_dir.join("config.json"), "{}").unwrap();
+    let (st_outside, _) = post_json(
+        &app,
+        "/v1/models/llm/auto-register",
+        json!({
+            "model_path": outside_dir.to_string_lossy(),
+            "model_family": "qwen2.5-instruct",
+        }),
+    )
+    .await;
+    assert_eq!(st_outside, StatusCode::BAD_REQUEST);
+
+    // 2. POST /v1/models/update_type & update_spec (preserving custom models & clean 502)
+    state
+        .registry
+        .register_custom_model(
+            "LLM",
+            r#"{"model_name":"my-custom-persist","model_specs":[{"model_format":"pytorch","model_size_in_billions":1,"quantization":"none"}]}"#,
+            true,
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_router = Router::new().route("/api/models/download", get(mock_catalog_handler));
+    let _mock_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+    state
+        .registry
+        .set_catalog_download_url(format!("http://{mock_addr}/api/models/download"));
+
+    let (st_ut, body_ut) = post_json(&app, "/v1/models/update_type", json!({ "model_type": "llm" })).await;
+    assert_eq!(st_ut, StatusCode::OK, "update_type: {body_ut}");
+    assert_eq!(body_ut["data"]["model_type"], "llm");
+
+    let (st_us, body_us) = post_json(
+        &app,
+        "/v1/models/update_spec",
+        json!({ "model_type": "llm", "model_name": "new-remote-llm" }),
+    )
+    .await;
+    assert_eq!(st_us, StatusCode::OK, "update_spec: {body_us}");
+    assert_eq!(body_us["data"]["model_name"], "new-remote-llm");
+
+    let (st_custom, _) = get_json(&app, "/v1/model_registrations/LLM/my-custom-persist").await;
+    assert_eq!(st_custom, StatusCode::OK);
+    let (st_new, _) = get_json(&app, "/v1/model_registrations/LLM/new-remote-llm").await;
+    assert_eq!(st_new, StatusCode::OK);
+
+    let (st_bad_up, _) = post_json(
+        &app,
+        "/v1/models/update_type",
+        json!({ "model_type": "embedding" }),
+    )
+    .await;
+    assert_eq!(st_bad_up, StatusCode::BAD_GATEWAY);
+    let (st_emb, emb_list) = get_json(&app, "/v1/model_registrations/embedding").await;
+    assert_eq!(st_emb, StatusCode::OK);
+    assert!(!emb_list.as_array().unwrap().is_empty());
+
+    // 3. GET /v1/models/vllm-supported & GET /v1/models/prompts
+    let (st_vllm, body_vllm) = get_json(&app, "/v1/models/vllm-supported").await;
+    assert_eq!(st_vllm, StatusCode::OK);
+    assert!(body_vllm["chat"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "LlamaForCausalLM"));
+    assert!(!body_vllm["generate"].as_array().unwrap().is_empty());
+
+    let (st_prompts, body_prompts) = get_json(&app, "/v1/models/prompts").await;
+    assert_eq!(st_prompts, StatusCode::OK);
+    assert!(body_prompts["qwen2.5-instruct"]["chat_template"].is_string());
+
+    // 4. POST /v1/models/instance
+    let (st_bad_ver, _) = post_json(
+        &app,
+        "/v1/models/instance",
+        json!({
+            "model_type": "LLM",
+            "model_version": "bad-format",
+        }),
+    )
+    .await;
+    assert_eq!(st_bad_ver, StatusCode::BAD_REQUEST);
+
+    let (st_ver, body_ver) = post_json(
+        &app,
+        "/v1/models/instance",
+        json!({
+            "model_uid": "ver-llm",
+            "model_type": "LLM",
+            "model_engine": "vllm",
+            "model_version": "qwen2.5-instruct--7B--pytorch--none",
+            "adapter_mode": "mock",
+            "require_xinference_v420": false,
+        }),
+    )
+    .await;
+    assert_eq!(st_ver, StatusCode::OK, "launch by version: {body_ver}");
+    assert_eq!(body_ver["model_uid"], "ver-llm");
+
+    // 5. enable_virtual_env: false launch
+    let (st_no_venv, body_no_venv) = post_json(
+        &app,
+        "/v1/models",
+        json!({
+            "model_uid": "no-venv-llm",
+            "model_name": "qwen2.5-instruct",
+            "model_type": "LLM",
+            "enable_virtual_env": false,
+            "adapter_mode": "mock",
+            "require_xinference_v420": false,
+        }),
+    )
+    .await;
+    assert_eq!(st_no_venv, StatusCode::OK, "no-venv launch: {body_no_venv}");
+
+    // 6. GET /v1/models/:uid/runtime
+    let (st_rt, body_rt) = get_json(&app, "/v1/models/ver-llm/runtime").await;
+    assert_eq!(st_rt, StatusCode::OK, "runtime: {body_rt}");
+    assert_eq!(body_rt["runtime_context_length"], 4096);
+    assert_eq!(body_rt["replicas"][0]["replica_uid"], "ver-llm-rep0");
+    assert_eq!(body_rt["replicas"][0]["runtime_context_length"], 4096);
+
+    let (st_rt_missing, _) = get_json(&app, "/v1/models/missing-model/runtime").await;
+    assert_eq!(st_rt_missing, StatusCode::NOT_FOUND);
+
+    // 7. POST /v1/models/:uid/cache_sessions
+    let (st_cs_bad, _) = post_json(
+        &app,
+        "/v1/models/ver-llm/cache_sessions",
+        json!({ "id": " ", "revision": -1, "phase": "bad" }),
+    )
+    .await;
+    assert_eq!(st_cs_bad, StatusCode::BAD_REQUEST);
+
+    let (st_cs_ok, body_cs_ok) = post_json(
+        &app,
+        "/v1/models/ver-llm/cache_sessions",
+        json!({ "id": "sess-1", "revision": 1, "phase": "active" }),
+    )
+    .await;
+    assert_eq!(st_cs_ok, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_cs_ok["detail"],
+        "This model does not support agent cache lifecycle hints"
+    );
+
+    // 8. Request progress + abort tracking on /v1/images/generations
+    let (st_img_launch, _) = post_json(
+        &app,
+        "/v1/models",
+        json!({
+            "model_uid": "img-track",
+            "model_name": "sdxl-turbo",
+            "model_type": "image",
+            "adapter_mode": "mock",
+            "require_xinference_v420": false,
+        }),
+    )
+    .await;
+    assert_eq!(st_img_launch, StatusCode::OK);
+
+    let app_for_req = app.clone();
+    let req_task = tokio::spawn(async move {
+        post_json(
+            &app_for_req,
+            "/v1/images/generations",
+            json!({
+                "model": "img-track",
+                "prompt": "test tracked abort",
+                "request_id": "req-p2-1",
+                "kwargs": {
+                    "mock_step_delay_ms": 150,
+                    "mock_steps": 8
+                }
+            }),
+        )
+        .await
+    });
+
+    let mut saw_progress = false;
+    for _ in 0..40 {
+        let (st_p, body_p) = get_json(&app, "/v1/requests/req-p2-1/progress").await;
+        if st_p == StatusCode::OK {
+            let p = body_p["progress"].as_f64().unwrap_or(0.0);
+            if p > 0.0 {
+                assert!(body_p["elapsed_seconds"].is_number());
+                saw_progress = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_progress, "expected positive tracked request progress");
+
+    let (st_abort, body_abort) = post_json(
+        &app,
+        "/v1/models/img-track/requests/req-p2-1/abort",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_abort, StatusCode::OK);
+    assert_eq!(body_abort["msg"], "DONE");
+
+    let (st_aborted_req, _) = req_task.await.unwrap();
+    assert_eq!(st_aborted_req.as_u16(), 499);
+
+    let (st_miss_p, _) = get_json(&app, "/v1/requests/unknown-req/progress").await;
+    assert_eq!(st_miss_p, StatusCode::BAD_REQUEST);
+    let (st_miss_a, body_miss_a) = post_json(
+        &app,
+        "/v1/models/img-track/requests/unknown-req/abort",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_miss_a, StatusCode::OK);
+    assert_eq!(body_miss_a["msg"], "NOT_FOUND");
+
+    // 9. POST /v1/responses background: false vs true
+    let (st_resp_ok, _) = post_json(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "ver-llm",
+            "input": "hello",
+            "background": false,
+        }),
+    )
+    .await;
+    assert_eq!(st_resp_ok, StatusCode::OK);
+
+    let (st_resp_bg, _) = post_json(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "ver-llm",
+            "input": "hello",
+            "background": true,
+        }),
+    )
+    .await;
+    assert_eq!(st_resp_bg, StatusCode::BAD_REQUEST);
+
+    state.supervisor.shutdown_all().await;
+}

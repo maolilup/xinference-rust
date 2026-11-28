@@ -30,6 +30,7 @@ from .framing import (
 )
 from .inference_handlers import dispatch_mock_inference, dispatch_real_inference
 from .model_engine import ModelEngineHost
+from .realtime_host import RealtimeRuntimeHost
 from .request_ledger import (
     GenerationInvalidatedError,
     InFlightEntry,
@@ -74,6 +75,7 @@ class DualChannelHost:
             max_in_flight=max_in_flight,
         )
         self._engine = ModelEngineHost()
+        self._realtime = RealtimeRuntimeHost()
         self._stop_event = threading.Event()
         self._control_send_lock = threading.Lock()
         self._data_send_lock = threading.Lock()
@@ -208,6 +210,8 @@ class DualChannelHost:
                         "engine_exec_count": self._engine_exec_count,
                         "exec_by_seq": {str(k): v for k, v in self._exec_by_seq.items()},
                         "ledger": self._ledger.snapshot(),
+                        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+                        "xinference_model_uid": os.environ.get("XINFERENCE_MODEL_UID"),
                     }
                 with self._data_send_lock:
                     send_json_frame(self._data_sock, FRAME_END, seq, {"result": res})
@@ -303,7 +307,57 @@ class DualChannelHost:
                     send_json_frame(self._data_sock, FRAME_END, seq, {"result": res})
             elif method == "unload_model":
                 self._record_exec(seq)
+                self._realtime.stop()
                 res = self._engine.unload_model()
+                with self._data_send_lock:
+                    send_json_frame(self._data_sock, FRAME_END, seq, {"result": res})
+            elif method == "get_realtime_endpoint":
+                self._record_exec(seq)
+                model_uid = str(params.get("model_uid") or "")
+                replica_uid = os.environ.get("XINFERENCE_MODEL_UID") or f"{model_uid}-rep0"
+                subject = str(params.get("subject") or "")
+                task = str(params.get("task") or "audio.transcription")
+                if self._adapter_mode == "mock":
+                    res = self._realtime.issue_endpoint(
+                        model=None,
+                        model_uid=model_uid,
+                        replica_model_uid=replica_uid,
+                        subject=subject,
+                        task=task,
+                        is_mock=True,
+                    )
+                else:
+                    with self._engine.using_model() as model:
+                        res = self._realtime.issue_endpoint(
+                            model=model,
+                            model_uid=model_uid,
+                            replica_model_uid=replica_uid,
+                            subject=subject,
+                            task=task,
+                            is_mock=False,
+                        )
+                with self._data_send_lock:
+                    send_json_frame(self._data_sock, FRAME_END, seq, {"result": res})
+            elif method == "get_runtime_context_length":
+                self._record_exec(seq)
+                if self._adapter_mode == "mock":
+                    res = {"runtime_context_length": 4096}
+                else:
+                    res = {"runtime_context_length": self._engine.get_runtime_context_length()}
+                with self._data_send_lock:
+                    send_json_frame(self._data_sock, FRAME_END, seq, {"result": res})
+            elif method == "apply_hot_reload_config":
+                self._record_exec(seq)
+                patch = params.get("model_config") or {}
+                drain = float(params.get("drain_timeout") or 300.0)
+                if self._adapter_mode == "mock":
+                    res = {
+                        "applied": True,
+                        "weights_reused": True,
+                        "model_config": dict(patch),
+                    }
+                else:
+                    res = self._engine.apply_hot_reload(patch, drain_timeout=drain)
                 with self._data_send_lock:
                     send_json_frame(self._data_sock, FRAME_END, seq, {"result": res})
             else:
@@ -448,9 +502,21 @@ class DualChannelHost:
         try:
             self._data_loop()
         finally:
+            if self._invalidated_notified and ctrl_thread.is_alive():
+                # Let the coordinator read FRAME_GENERATION_INVALIDATED and send FRAME_SHUTDOWN
+                # before tearing down the control socket (prevents Windows WSAECONNRESET 10054).
+                ctrl_thread.join(timeout=0.5)
             self._stop_event.set()
+            try:
+                self._realtime.stop()
+            except Exception:
+                pass
             for sock in (self._data_sock, self._control_sock):
                 if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
                     try:
                         sock.close()
                     except OSError:

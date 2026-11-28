@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use crate::app_state::SharedState;
 use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
 use crate::routes::model_lifecycle_routes::supervisor_error_to_response;
+use crate::routes::request_routes::invoke_unary_with_metrics;
 
 const EMBED_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -42,19 +43,15 @@ pub async fn create_embedding(
         }
     }
 
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("embedding")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
     let params = json!({
         "model": model_uid,
         "input": input,
         "encoding_format": encoding_format,
         "kwargs": Value::Object(kwargs),
     });
-    match session.invoke_unary("embeddings", params, EMBED_TIMEOUT).await {
+    match invoke_unary_with_metrics(&state, model_uid, Some("embedding"), "embeddings", params, EMBED_TIMEOUT).await {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(e) => supervisor_error_to_response(e),
     }
 }
 
@@ -94,21 +91,23 @@ pub async fn convert_ids_to_tokens(
         }
     }
 
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("embedding")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
     let params = json!({
         "model": model_uid,
         "input": input,
         "kwargs": Value::Object(kwargs),
     });
-    match session
-        .invoke_unary("convert_ids_to_tokens", params, EMBED_TIMEOUT)
-        .await
+    match invoke_unary_with_metrics(
+        &state,
+        model_uid,
+        Some("embedding"),
+        "convert_ids_to_tokens",
+        params,
+        EMBED_TIMEOUT,
+    )
+    .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(e) => supervisor_error_to_response(e),
     }
 }
 
@@ -153,10 +152,6 @@ pub async fn rerank(
         _ => json!({}),
     };
 
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("rerank")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
     let params = json!({
         "model": model_uid,
         "query": query,
@@ -167,8 +162,8 @@ pub async fn rerank(
         "max_chunks_per_doc": obj.get("max_chunks_per_doc"),
         "kwargs": kw,
     });
-    match session.invoke_unary("rerank", params, EMBED_TIMEOUT).await {
+    match invoke_unary_with_metrics(&state, model_uid, Some("rerank"), "rerank", params, EMBED_TIMEOUT).await {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(e) => supervisor_error_to_response(e),
     }
 }

@@ -13,6 +13,7 @@ use xf_runtime::{MultiplexedStream, StreamEvent};
 
 use crate::app_state::SharedState;
 use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
+use crate::metrics_registry::RequestMetricGuard;
 use crate::routes::model_lifecycle_routes::supervisor_error_to_response;
 
 const ANTHROPIC_SUPPORTED_VERSION: &str = "2023-06-01";
@@ -67,48 +68,69 @@ fn sse_from_multiplexed_stream(
     ipc_stream: MultiplexedStream,
     emit_done: bool,
     extra_request_id: Option<String>,
+    metric_guard: RequestMetricGuard,
 ) -> Response {
-    let s = stream::unfold((ipc_stream, false, emit_done), |(mut st, done_sent, send_done)| async move {
-        if done_sent {
-            return None;
-        }
-        match st.next_event().await {
-            Some(StreamEvent::ChunkJson(v)) => {
-                let ev = if let Some(ev_name) = v.get("sse_event").and_then(|x| x.as_str()) {
-                    let data = v
-                        .get("sse_data_raw")
-                        .and_then(|x| x.as_str())
-                        .map(String::from)
-                        .unwrap_or_else(|| {
-                            serde_json::to_string(v.get("sse_data").unwrap_or(&Value::Null))
-                                .unwrap_or_default()
-                        });
-                    Event::default().event(ev_name).data(data)
-                } else {
-                    let payload = v.get("sse_data").unwrap_or(&v);
-                    Event::default().data(serde_json::to_string(payload).unwrap_or_default())
-                };
-                Some((Ok::<Event, Infallible>(ev), (st, false, send_done)))
+    let s = stream::unfold(
+        (ipc_stream, false, emit_done, metric_guard),
+        |(mut st, done_sent, send_done, mut guard)| async move {
+            if done_sent {
+                return None;
             }
-            Some(StreamEvent::End(_)) => {
-                if send_done {
-                    Some((Ok(Event::default().data("[DONE]")), (st, true, false)))
-                } else {
-                    None
+            match st.next_event().await {
+                Some(StreamEvent::ChunkJson(v)) => {
+                    guard.record_ttft();
+                    if let Some(sse_d) = v.get("sse_data") {
+                        guard.record_usage_json(sse_d);
+                    } else if let Some(raw_s) = v.get("sse_data_raw").and_then(|x| x.as_str()) {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(raw_s) {
+                            guard.record_usage_json(&parsed);
+                        }
+                    } else {
+                        guard.record_usage_json(&v);
+                    }
+                    let ev = if let Some(ev_name) = v.get("sse_event").and_then(|x| x.as_str()) {
+                        let data = v
+                            .get("sse_data_raw")
+                            .and_then(|x| x.as_str())
+                            .map(String::from)
+                            .unwrap_or_else(|| {
+                                serde_json::to_string(v.get("sse_data").unwrap_or(&Value::Null))
+                                    .unwrap_or_default()
+                            });
+                        Event::default().event(ev_name).data(data)
+                    } else {
+                        let payload = v.get("sse_data").unwrap_or(&v);
+                        Event::default().data(serde_json::to_string(payload).unwrap_or_default())
+                    };
+                    Some((Ok::<Event, Infallible>(ev), (st, false, send_done, guard)))
                 }
+                Some(StreamEvent::End(v)) => {
+                    guard.record_ttft();
+                    guard.record_usage_json(&v);
+                    if send_done {
+                        Some((Ok(Event::default().data("[DONE]")), (st, true, false, guard)))
+                    } else {
+                        None
+                    }
+                }
+                Some(StreamEvent::Error { message, .. }) => {
+                    guard.mark_error();
+                    let ev = Event::default().data(json!({ "error": message }).to_string());
+                    Some((Ok(ev), (st, true, false, guard)))
+                }
+                Some(StreamEvent::GenerationInvalidated(reason)) => {
+                    guard.mark_error();
+                    let ev = Event::default().data(json!({ "error": reason }).to_string());
+                    Some((Ok(ev), (st, true, false, guard)))
+                }
+                Some(StreamEvent::ChunkBinary(_)) => Some((
+                    Ok(Event::default().comment("bin")),
+                    (st, false, send_done, guard),
+                )),
+                None => None,
             }
-            Some(StreamEvent::Error { message, .. }) => {
-                let ev = Event::default().data(json!({ "error": message }).to_string());
-                Some((Ok(ev), (st, true, false)))
-            }
-            Some(StreamEvent::GenerationInvalidated(reason)) => {
-                let ev = Event::default().data(json!({ "error": reason }).to_string());
-                Some((Ok(ev), (st, true, false)))
-            }
-            Some(StreamEvent::ChunkBinary(_)) => Some((Ok(Event::default().comment("bin")), (st, false, send_done))),
-            None => None,
-        }
-    });
+        },
+    );
 
     let mut resp = Sse::new(s)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
@@ -152,7 +174,7 @@ pub async fn create_chat_completion(
         return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Invalid `n` parameter" }))).into_response();
     }
 
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
+    let (session, meta) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
         Ok(s) => s,
         Err(e) => return supervisor_error_to_response(e),
     };
@@ -169,15 +191,28 @@ pub async fn create_chat_completion(
         "generate_config": Value::Object(gen_cfg),
     });
 
+    let mut guard = state
+        .metrics
+        .begin_request(model_uid, &meta, &state.bind_addr, stream);
     if stream {
         match session.invoke_stream("llm_chat", params).await {
-            Ok(st) => sse_from_multiplexed_stream(st, true, None),
-            Err(e) => supervisor_error_to_response(e.into()),
+            Ok(st) => sse_from_multiplexed_stream(st, true, None, guard),
+            Err(e) => {
+                guard.mark_error();
+                supervisor_error_to_response(e.into())
+            }
         }
     } else {
         match session.invoke_unary("llm_chat", params, INFERENCE_TIMEOUT).await {
-            Ok(res) => Json(res).into_response(),
-            Err(e) => supervisor_error_to_response(e.into()),
+            Ok(res) => {
+                guard.record_ttft();
+                guard.record_usage_json(&res);
+                Json(res).into_response()
+            }
+            Err(e) => {
+                guard.mark_error();
+                supervisor_error_to_response(e.into())
+            }
         }
     }
 }
@@ -209,7 +244,7 @@ pub async fn create_completion(
     }
     let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
+    let (session, meta) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
         Ok(s) => s,
         Err(e) => return supervisor_error_to_response(e),
     };
@@ -226,16 +261,40 @@ pub async fn create_completion(
         "generate_config": Value::Object(gen_cfg),
     });
 
+    let mut guard = state
+        .metrics
+        .begin_request(model_uid, &meta, &state.bind_addr, stream);
     if stream {
         match session.invoke_stream("llm_completions", params).await {
-            Ok(st) => sse_from_multiplexed_stream(st, false, None),
-            Err(e) => supervisor_error_to_response(e.into()),
+            Ok(st) => sse_from_multiplexed_stream(st, false, None, guard),
+            Err(e) => {
+                guard.mark_error();
+                supervisor_error_to_response(e.into())
+            }
         }
     } else {
         match session.invoke_unary("llm_completions", params, INFERENCE_TIMEOUT).await {
-            Ok(res) => Json(res).into_response(),
-            Err(e) => supervisor_error_to_response(e.into()),
+            Ok(res) => {
+                guard.record_ttft();
+                guard.record_usage_json(&res);
+                Json(res).into_response()
+            }
+            Err(e) => {
+                guard.mark_error();
+                supervisor_error_to_response(e.into())
+            }
         }
+    }
+}
+
+fn is_truthy_json(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|x| x != 0.0).unwrap_or(true),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
     }
 }
 
@@ -253,7 +312,7 @@ pub async fn create_response(
         return responses_error(StatusCode::BAD_REQUEST, "invalid_request", "invalid_request_error", None, "Expected JSON object");
     };
     for forbidden in ["previous_response_id", "conversation", "prompt", "background"] {
-        if obj.get(forbidden).map(|v| !v.is_null()).unwrap_or(false) {
+        if obj.get(forbidden).map(is_truthy_json).unwrap_or(false) {
             return responses_error(
                 StatusCode::BAD_REQUEST,
                 "unsupported_parameter",
@@ -271,7 +330,7 @@ pub async fn create_response(
     }
     let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
+    let (session, meta) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
         Ok(s) => s,
         Err(e) => {
             let status = match e {
@@ -283,18 +342,32 @@ pub async fn create_response(
     };
 
     let params = json!({ "body": body });
+    let mut guard = state
+        .metrics
+        .begin_request(model_uid, &meta, &state.bind_addr, stream);
     if stream {
         match session.invoke_stream("llm_responses", params).await {
-            Ok(st) => sse_from_multiplexed_stream(st, false, None),
-            Err(e) => responses_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "server_error", None, e.to_string()),
+            Ok(st) => sse_from_multiplexed_stream(st, false, None, guard),
+            Err(e) => {
+                guard.mark_error();
+                responses_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "server_error", None, e.to_string())
+            }
         }
     } else {
         match session.invoke_unary("llm_responses", params, INFERENCE_TIMEOUT).await {
-            Ok(res) => Json(res).into_response(),
+            Ok(res) => {
+                guard.record_ttft();
+                guard.record_usage_json(&res);
+                Json(res).into_response()
+            }
             Err(xf_runtime::RuntimeError::RemoteError { code, message }) if code == "bad_request" => {
+                guard.mark_error();
                 responses_error(StatusCode::BAD_REQUEST, "invalid_request", "invalid_request_error", None, message)
             }
-            Err(e) => responses_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "server_error", None, e.to_string()),
+            Err(e) => {
+                guard.mark_error();
+                responses_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "server_error", None, e.to_string())
+            }
         }
     }
 }
@@ -362,7 +435,7 @@ async fn handle_anthropic_message(
     }
     let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
+    let (session, meta) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
         Ok(s) => s,
         Err(e) => {
             let status = match e {
@@ -374,14 +447,22 @@ async fn handle_anthropic_message(
     };
 
     let params = json!({ "body": body, "request_id": req_id });
+    let mut guard = state
+        .metrics
+        .begin_request(model_uid, &meta, &state.bind_addr, stream);
     if stream {
         match session.invoke_stream("anthropic_messages", params).await {
-            Ok(st) => sse_from_multiplexed_stream(st, false, Some(req_id)),
-            Err(e) => anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string(), &req_id),
+            Ok(st) => sse_from_multiplexed_stream(st, false, Some(req_id), guard),
+            Err(e) => {
+                guard.mark_error();
+                anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string(), &req_id)
+            }
         }
     } else {
         match session.invoke_unary("anthropic_messages", params, INFERENCE_TIMEOUT).await {
             Ok(res) => {
+                guard.record_ttft();
+                guard.record_usage_json(&res);
                 let mut resp = Json(res).into_response();
                 if let Ok(hv) = HeaderValue::from_str(&req_id) {
                     resp.headers_mut().insert("request-id", hv);
@@ -389,9 +470,13 @@ async fn handle_anthropic_message(
                 resp
             }
             Err(xf_runtime::RuntimeError::RemoteError { code, message }) if code == "bad_request" => {
+                guard.mark_error();
                 anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", message, &req_id)
             }
-            Err(e) => anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string(), &req_id),
+            Err(e) => {
+                guard.mark_error();
+                anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string(), &req_id)
+            }
         }
     }
 }

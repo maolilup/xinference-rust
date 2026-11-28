@@ -10,9 +10,12 @@ use tempfile::tempdir;
 use tower::ServiceExt;
 use xf_config::{AbiBaseConfig, AuthRuntimeConfig, IpcRuntimeConfig, ResolvedStatePaths};
 use xf_registry::RegistryFacade;
-use xf_runtime::{DownloadManager, MaintenanceService, ReplicaSupervisor};
-use xf_server::{build_router, AppState};
-use xf_store::{AuthFacade, FavoritesStore, LaunchHistoryStore, SystemSettingsStore};
+use xf_runtime::{AutostartScheduler, DownloadManager, MaintenanceService, ReplicaSupervisor};
+use xf_server::routes::cluster_routes::CONTRACT_VERSION;
+use xf_server::{build_router, AppState, BenchmarkService, MetricsRegistry, OidcService, OpsService};
+use xf_store::{
+    AuthFacade, FavoritesStore, LaunchHistoryStore, MonitorConfigStore, SystemSettingsStore,
+};
 
 const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const V4_VENV_ROOT: &str = r"D:\xinference\virtualenv\v4";
@@ -77,7 +80,7 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
     let auth = AuthFacade::open(&paths, AuthRuntimeConfig::from_env(true)).unwrap();
     let setup_tok = auth.setup_token().unwrap().unwrap();
     let favorites = FavoritesStore::open(&paths.auth_db).unwrap();
-    let history = LaunchHistoryStore::open(&paths.launch_history_db).unwrap();
+    let history = Arc::new(LaunchHistoryStore::open(&paths.launch_history_db).unwrap());
     let settings = Arc::new(SystemSettingsStore::open(&paths.system_settings_file).unwrap());
     let registry = RegistryFacade::load(&paths).unwrap();
 
@@ -111,16 +114,36 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
         paths.xinference_home.clone(),
         "127.0.0.1:19997".to_string(),
     ));
+    let autostart = Arc::new(AutostartScheduler::new(supervisor.clone(), history.clone()));
+    let monitor_config = Arc::new(MonitorConfigStore::open(&paths.monitor_config_db).unwrap());
+    let metrics = MetricsRegistry::new();
+    let ops = OpsService::open(
+        &paths.xinference_home,
+        "127.0.0.1:19997",
+        CONTRACT_VERSION,
+        settings.clone(),
+        supervisor.clone(),
+    )
+    .unwrap();
+    let benchmarks = BenchmarkService::open(&paths.xinference_home, None).unwrap();
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
     let state = Arc::new(AppState {
         paths,
         auth,
         favorites,
         history,
         settings,
+        monitor_config,
+        metrics,
+        ops,
+        oidc: OidcService::new(),
+        benchmarks,
         registry,
         supervisor: supervisor.clone(),
+        autostart,
         downloads,
         maintenance,
+        shutdown_tx,
         started_at: Instant::now(),
         bind_addr: "127.0.0.1:19997".to_string(),
     });
@@ -1086,7 +1109,7 @@ async fn http_rejects_client_mock_adapter_and_disable_v420_by_default() {
 
     let auth = AuthFacade::open(&paths, AuthRuntimeConfig::from_env(false)).unwrap();
     let favorites = FavoritesStore::open(&paths.auth_db).unwrap();
-    let history = LaunchHistoryStore::open(&paths.launch_history_db).unwrap();
+    let history = Arc::new(LaunchHistoryStore::open(&paths.launch_history_db).unwrap());
     let settings = Arc::new(SystemSettingsStore::open(&paths.system_settings_file).unwrap());
     let registry = RegistryFacade::load(&paths).unwrap();
 
@@ -1112,16 +1135,36 @@ async fn http_rejects_client_mock_adapter_and_disable_v420_by_default() {
         paths.xinference_home.clone(),
         "127.0.0.1:19997".to_string(),
     ));
+    let autostart = Arc::new(AutostartScheduler::new(supervisor.clone(), history.clone()));
+    let monitor_config = Arc::new(MonitorConfigStore::open(&paths.monitor_config_db).unwrap());
+    let metrics = MetricsRegistry::new();
+    let ops = OpsService::open(
+        &paths.xinference_home,
+        "127.0.0.1:19997",
+        CONTRACT_VERSION,
+        settings.clone(),
+        supervisor.clone(),
+    )
+    .unwrap();
+    let benchmarks = BenchmarkService::open(&paths.xinference_home, None).unwrap();
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
     let state = Arc::new(AppState {
         paths,
         auth,
         favorites,
         history,
         settings,
+        monitor_config,
+        metrics,
+        ops,
+        oidc: OidcService::new(),
+        benchmarks,
         registry,
         supervisor,
+        autostart,
         downloads,
         maintenance,
+        shutdown_tx,
         started_at: Instant::now(),
         bind_addr: "127.0.0.1:19997".to_string(),
     });

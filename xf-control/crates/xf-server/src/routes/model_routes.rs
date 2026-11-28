@@ -17,6 +17,7 @@ fn registry_error_to_response(err: RegistryError) -> Response {
         | RegistryError::ModelNotFound(_)
         | RegistryError::AlreadyExists(_)
         | RegistryError::CannotUnregisterBuiltin(_) => StatusCode::BAD_REQUEST,
+        RegistryError::UpstreamFetch(_) => StatusCode::BAD_GATEWAY,
         RegistryError::Io(_) | RegistryError::Json(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(json!({ "detail": err.to_string() }))).into_response()
@@ -169,12 +170,134 @@ pub async fn query_engines_typed(
     }
 }
 
-pub async fn realtime_not_implemented() -> Response {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({
-            "detail": "Realtime WebSocket (/v1/models/{model_uid}/realtime) is out of v1 scope"
-        })),
-    )
-        .into_response()
+/// `POST /v1/models/llm/auto-register` (`models:register`).
+pub async fn auto_register_llm(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    Json(raw): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_auth(
+        &state,
+        "POST",
+        "/v1/models/llm/auto-register",
+        &headers,
+        peer.0,
+        &["models:register"],
+    ) {
+        return resp;
+    }
+    let Some(obj) = raw.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": "Invalid request body" })),
+        )
+            .into_response();
+    };
+    let (Some(model_path), Some(model_family)) = (
+        obj.get("model_path").and_then(Value::as_str),
+        obj.get("model_family").and_then(Value::as_str),
+    ) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": "Missing required fields `model_path` and `model_family`" })),
+        )
+            .into_response();
+    };
+    match state.registry.auto_register_llm(model_path, model_family) {
+        Ok(spec) => Json(spec).into_response(),
+        Err(e) => registry_error_to_response(e),
+    }
+}
+
+/// `POST /v1/models/update_type` (`models:register`).
+pub async fn update_model_type(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    Json(raw): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_auth(
+        &state,
+        "POST",
+        "/v1/models/update_type",
+        &headers,
+        peer.0,
+        &["models:register"],
+    ) {
+        return resp;
+    }
+    let Some(model_type) = raw
+        .as_object()
+        .and_then(|o| o.get("model_type"))
+        .and_then(Value::as_str)
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": "Invalid request body" })),
+        )
+            .into_response();
+    };
+    match state.registry.update_model_type(model_type).await {
+        Ok(_updated_type) => Json(json!({
+            "data": {
+                "model_type": model_type,
+                "message": format!("Successfully updated model type: {model_type}"),
+            }
+        }))
+        .into_response(),
+        Err(e) => registry_error_to_response(e),
+    }
+}
+
+/// `POST /v1/models/update_spec` (`models:register`).
+pub async fn update_model_spec(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    Json(raw): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_auth(
+        &state,
+        "POST",
+        "/v1/models/update_spec",
+        &headers,
+        peer.0,
+        &["models:register"],
+    ) {
+        return resp;
+    }
+    let Some(obj) = raw.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": "Invalid request body" })),
+        )
+            .into_response();
+    };
+    let (Some(model_type), Some(model_name)) = (
+        obj.get("model_type").and_then(Value::as_str),
+        obj.get("model_name").and_then(Value::as_str),
+    ) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": "Invalid request body" })),
+        )
+            .into_response();
+    };
+    match state.registry.update_model_spec(model_type, model_name).await {
+        Ok((_updated_type, updated_name)) => Json(json!({
+            "data": {
+                "model_type": model_type,
+                "model_name": updated_name,
+                "message": format!("Successfully updated model: {updated_name}"),
+            }
+        }))
+        .into_response(),
+        Err(e) => registry_error_to_response(e),
+    }
+}
+
+/// `GET /v1/models/vllm-supported` (public).
+pub async fn get_vllm_supported() -> impl IntoResponse {
+    Json(xf_registry::default_vllm_supported_response())
 }

@@ -287,6 +287,7 @@ impl AuthSqlite {
                 username,
                 Some(password_hash),
                 "local",
+                None,
                 true,
                 false,
                 permissions,
@@ -312,10 +313,53 @@ impl AuthSqlite {
                 username,
                 password_hash,
                 source,
+                None,
                 enabled,
                 must_change_password,
                 &perm_refs,
             )
+        })
+    }
+
+    pub(crate) fn create_oidc_user(
+        &self,
+        username: &str,
+        oidc_sub: &str,
+        permissions: &[String],
+    ) -> Result<UserRecord, AuthDbError> {
+        let perm_refs: Vec<&str> = permissions.iter().map(String::as_str).collect();
+        self.with_immediate_tx(|conn| {
+            let uid = insert_user(
+                conn,
+                username,
+                None,
+                "oidc",
+                Some(oidc_sub),
+                true,
+                false,
+                &perm_refs,
+            )?;
+            load_user_by_id(conn, uid)?
+                .ok_or_else(|| AuthDbError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+        })
+    }
+
+    pub(crate) fn get_user_by_oidc_sub(
+        &self,
+        oidc_sub: &str,
+    ) -> Result<Option<UserRecord>, AuthDbError> {
+        self.with_transaction(TransactionBehavior::Deferred, |conn| {
+            let mut user = conn
+                .query_row(
+                    "SELECT id, username, password_hash, source, oidc_sub, enabled, must_change_password, token_version, created_at FROM users WHERE oidc_sub = ?1",
+                    params![oidc_sub],
+                    row_to_user_base,
+                )
+                .optional()?;
+            if let Some(user) = &mut user {
+                user.permissions = load_user_permissions(conn, user.id)?;
+            }
+            Ok(user)
         })
     }
 
@@ -853,6 +897,7 @@ fn insert_user(
     username: &str,
     password_hash: Option<&str>,
     source: &str,
+    oidc_sub: Option<&str>,
     enabled: bool,
     must_change_password: bool,
     permissions: &[&str],
@@ -869,12 +914,13 @@ fn insert_user(
         params![user_id.to_string(), USER_ID_SEQUENCE_KEY],
     )?;
     conn.execute(
-        "INSERT INTO users (id, username, password_hash, source, enabled, must_change_password) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO users (id, username, password_hash, source, oidc_sub, enabled, must_change_password) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             user_id,
             username,
             password_hash,
             source,
+            oidc_sub,
             i64::from(enabled),
             i64::from(must_change_password)
         ],

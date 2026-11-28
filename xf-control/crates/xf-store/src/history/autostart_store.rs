@@ -33,27 +33,76 @@ pub struct UpsertAutostartInput {
 
 impl LaunchHistoryStore {
     pub fn list_autostart_models(&self) -> Result<Vec<AutostartModelRecord>, LaunchHistoryError> {
+        self.list_autostart_internal(true)
+    }
+
+    pub fn list_autostart_models_raw(&self) -> Result<Vec<AutostartModelRecord>, LaunchHistoryError> {
+        self.list_autostart_internal(false)
+    }
+
+    fn list_autostart_internal(
+        &self,
+        redact: bool,
+    ) -> Result<Vec<AutostartModelRecord>, LaunchHistoryError> {
         let entries = self.list(None, None, false)?;
         let mut out = Vec::new();
         for e in entries {
-            if !e.autostart_enabled && e.model_uid.is_empty() {
-                continue;
-            }
             if !e.autostart_enabled {
                 continue;
             }
-            let launch = redact_autostart_launch(&e.data);
-            out.push(AutostartModelRecord {
-                enabled: e.autostart_enabled,
-                priority: e.autostart_priority,
-                max_retries: e.autostart_max_retries,
-                retry_interval_seconds: e.autostart_retry_interval_seconds,
-                launch,
-                state: json!({ "status": "idle" }),
-            });
+            let launch = if redact {
+                redact_autostart_launch(&e.data)
+            } else {
+                e.data.clone()
+            };
+            out.push((
+                e.model_uid,
+                AutostartModelRecord {
+                    enabled: e.autostart_enabled,
+                    priority: e.autostart_priority,
+                    max_retries: e.autostart_max_retries,
+                    retry_interval_seconds: e.autostart_retry_interval_seconds,
+                    launch,
+                    state: json!({ "status": "idle" }),
+                },
+            ));
         }
-        out.sort_by_key(|a| a.priority);
-        Ok(out)
+        out.sort_by(|(uid_a, rec_a), (uid_b, rec_b)| {
+            rec_a.priority.cmp(&rec_b.priority).then_with(|| uid_a.cmp(uid_b))
+        });
+        Ok(out.into_iter().map(|(_, rec)| rec).collect())
+    }
+
+    pub fn update_autostart_launch_config(
+        &self,
+        model_uid: &str,
+        patch: &Map<String, Value>,
+    ) -> Result<(), LaunchHistoryError> {
+        if patch.is_empty() {
+            return Ok(());
+        }
+        let conn = self.open_connection_for_autostart()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, data FROM launch_history WHERE model_uid = ?1 AND autostart_enabled = 1",
+        )?;
+        let rows: Vec<(i64, String)> = stmt
+            .query_map(params![model_uid], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (row_id, raw_data) in rows {
+            let mut val: Value = serde_json::from_str(&raw_data).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                for (k, v) in patch {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+            let updated = serde_json::to_string(&val)?;
+            conn.execute(
+                "UPDATE launch_history SET data = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
+                params![updated, row_id],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn list_autostart_summary(&self) -> Result<Vec<AutostartSummaryItem>, LaunchHistoryError> {
@@ -162,10 +211,12 @@ pub fn validate_model_uid(uid: &str) -> Result<(), LaunchHistoryError> {
             "model_uid length must be between 1 and 100".to_string(),
         ));
     }
-    if uid.contains("-rep") {
-        return Err(LaunchHistoryError::Validation(
-            "model_uid must not contain reserved replica suffix `-rep`".to_string(),
-        ));
+    if let Some((_, suffix)) = uid.rsplit_once("-rep") {
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(LaunchHistoryError::Validation(
+                "model_uid must not end with reserved replica suffix `-rep<id>`".to_string(),
+            ));
+        }
     }
     Ok(())
 }

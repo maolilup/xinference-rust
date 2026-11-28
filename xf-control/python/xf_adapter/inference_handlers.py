@@ -254,7 +254,19 @@ def dispatch_real_inference(
             return _resolve_awaitable(embed_fn(audio_bytes, **kwargs))
 
     if method == "audio_capabilities":
-        return _resolve_awaitable(model.get_audio_capabilities())
+        result: Dict[str, Any] = {}
+        get_rt = getattr(model, "get_realtime_capabilities", None)
+        if callable(get_rt):
+            realtime = _resolve_awaitable(get_rt()) or {}
+            transcription = (realtime.get("tasks") or {}).get("audio.transcription")
+            if transcription:
+                result["asr"] = {"streaming": True, **transcription}
+        get_sp = getattr(model, "get_speech_capabilities", None)
+        if callable(get_sp):
+            speech = _resolve_awaitable(get_sp())
+            if speech:
+                result["tts"] = speech
+        return result
 
     if method == "audio_speech":
         text_input = params.get("input", "")
@@ -708,17 +720,21 @@ def dispatch_mock_inference(
                         }
                     }
                 )
-            emit_json(
-                {
-                    "sse_data": {
-                        "id": "chatcmpl-mock",
-                        "object": "chat.completion.chunk",
-                        "created": 0,
-                        "model": model_id,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                    }
+            final_chunk: Dict[str, Any] = {
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": model_id,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            }
+            stream_opts = (params.get("generate_config") or {}).get("stream_options") or {}
+            if isinstance(stream_opts, dict) and stream_opts.get("include_usage"):
+                final_chunk["usage"] = {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 3,
+                    "total_tokens": 8,
                 }
-            )
+            emit_json({"sse_data": final_chunk})
             return {"streamed_sse": True, "chunks_emitted": 3}
         return {
             "id": "chatcmpl-mock",
@@ -839,7 +855,14 @@ def dispatch_mock_inference(
         }
 
     if method == "audio_capabilities":
-        return {"transcriptions": True, "translations": True, "speech": True, "embeddings": True}
+        return {
+            "asr": {
+                "streaming": True,
+                "input_audio": ["pcm16"],
+                "events": ["transcription.delta", "transcription.completed"],
+            },
+            "tts": {"streaming": True},
+        }
 
     if method == "audio_speech":
         payload = b"RIFF\x24\x00\x00\x00WAVEfmt " + bytes(params.get("input", "ok"), "utf-8")
@@ -884,6 +907,16 @@ def dispatch_mock_inference(
         return {"id": "rerank-mock", "results": results}
 
     if method in ("image_generations", "image_edits", "image_variations", "image_inpainting"):
+        kw = params.get("kwargs") or {}
+        if isinstance(kw, dict) and kw.get("mock_step_delay_ms"):
+            step_delay_ms = min(max(int(kw.get("mock_step_delay_ms") or 0), 0), 1000)
+            steps = min(max(int(kw.get("mock_steps") or 4), 1), 100)
+            for step in range(1, steps + 1):
+                if cancel_event.wait(step_delay_ms / 1000):
+                    raise RequestCancelledError("Cancelled mock image generation")
+                emit_json({"progress": step / steps})
+        if cancel_event.is_set():
+            raise RequestCancelledError("Cancelled mock image generation")
         fmt = params.get("response_format", "b64_json")
         item = {"b64_json": base64.b64encode(b"\x89PNG\r\n\x1a\nmock").decode("ascii")} if fmt == "b64_json" else {"url": "mock://image.png"}
         return {"created": 0, "data": [item]}

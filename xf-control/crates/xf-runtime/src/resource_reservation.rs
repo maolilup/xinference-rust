@@ -73,28 +73,8 @@ impl ResourceCoordinator {
                 req.model_uid
             ));
         }
-        for gpu in &req.gpu_indices {
-            if let Some(holder) = st.exclusive_gpus.get(gpu) {
-                return Err(format!(
-                    "GPU `{gpu}` is exclusively reserved by model `{holder}`"
-                ));
-            }
-            if req.exclusive_gpu && st.shared_gpu_counts.get(gpu).copied().unwrap_or(0) > 0 {
-                return Err(format!(
-                    "GPU `{gpu}` is currently in use by another model; cannot reserve exclusively"
-                ));
-            }
-        }
-
+        reserve_gpu_slots(&mut st, &req.model_uid, &req.gpu_indices, req.exclusive_gpu)?;
         st.reserved_uids.insert(req.model_uid.clone());
-        for gpu in &req.gpu_indices {
-            if req.exclusive_gpu {
-                st.exclusive_gpus
-                    .insert(gpu.clone(), req.model_uid.clone());
-            } else {
-                *st.shared_gpu_counts.entry(gpu.clone()).or_insert(0) += 1;
-            }
-        }
         st.progress.insert(
             req.model_uid.clone(),
             LaunchProgressSnapshot {
@@ -164,23 +144,114 @@ impl ResourceCoordinator {
     pub fn release_committed(&self, model_uid: &str, gpu_indices: &[String], exclusive_gpu: bool) {
         let mut st = self.inner.lock().unwrap();
         st.reserved_uids.remove(model_uid);
-        for gpu in gpu_indices {
-            if exclusive_gpu {
-                if st.exclusive_gpus.get(gpu).map(String::as_str) == Some(model_uid) {
-                    st.exclusive_gpus.remove(gpu);
-                }
-            } else if let Some(cnt) = st.shared_gpu_counts.get_mut(gpu) {
-                if *cnt <= 1 {
-                    st.shared_gpu_counts.remove(gpu);
-                } else {
-                    *cnt -= 1;
-                }
-            }
+        release_gpu_slots(&mut st, model_uid, gpu_indices, exclusive_gpu);
+    }
+
+    pub fn reserve_gpus_for_existing(
+        &self,
+        model_uid: &str,
+        gpu_indices: &[String],
+        exclusive_gpu: bool,
+    ) -> Result<(), String> {
+        let mut st = self.inner.lock().unwrap();
+        reserve_gpu_slots(&mut st, model_uid, gpu_indices, exclusive_gpu)
+    }
+
+    pub fn release_gpu_slice(&self, model_uid: &str, gpu_indices: &[String], exclusive_gpu: bool) {
+        let mut st = self.inner.lock().unwrap();
+        release_gpu_slots(&mut st, model_uid, gpu_indices, exclusive_gpu);
+    }
+
+    pub fn least_loaded_gpus_with_pending(
+        &self,
+        host_gpus: &[String],
+        count: usize,
+        pending_counts: &HashMap<String, usize>,
+    ) -> Vec<String> {
+        if count == 0 || host_gpus.is_empty() {
+            return Vec::new();
         }
+        let st = self.inner.lock().unwrap();
+        let mut candidates: Vec<(usize, usize, &String)> = host_gpus
+            .iter()
+            .filter(|g| !st.exclusive_gpus.contains_key(*g))
+            .map(|g| {
+                let load = st.shared_gpu_counts.get(g).copied().unwrap_or(0)
+                    + pending_counts.get(g).copied().unwrap_or(0);
+                let ord_idx = g.parse::<usize>().unwrap_or(usize::MAX);
+                (load, ord_idx, g)
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)));
+        candidates
+            .into_iter()
+            .take(count)
+            .map(|(_, _, g)| g.clone())
+            .collect()
+    }
+
+    pub fn least_loaded_gpus(&self, host_gpus: &[String], count: usize) -> Vec<String> {
+        self.least_loaded_gpus_with_pending(host_gpus, count, &HashMap::new())
     }
 
     pub fn is_uid_reserved(&self, model_uid: &str) -> bool {
         self.inner.lock().unwrap().reserved_uids.contains(model_uid)
+    }
+
+    pub fn is_reserved(&self, model_uid: &str) -> bool {
+        self.is_uid_reserved(model_uid)
+    }
+}
+
+fn reserve_gpu_slots(
+    st: &mut ReservationInner,
+    model_uid: &str,
+    gpu_indices: &[String],
+    exclusive_gpu: bool,
+) -> Result<(), String> {
+    for gpu in gpu_indices {
+        if let Some(holder) = st.exclusive_gpus.get(gpu) {
+            if holder != model_uid {
+                return Err(format!(
+                    "GPU `{gpu}` is exclusively reserved by model `{holder}`"
+                ));
+            }
+        }
+        if exclusive_gpu && st.shared_gpu_counts.get(gpu).copied().unwrap_or(0) > 0 {
+            return Err(format!(
+                "GPU `{gpu}` is currently in use by another model; cannot reserve exclusively"
+            ));
+        }
+    }
+    for gpu in gpu_indices {
+        if exclusive_gpu {
+            st.exclusive_gpus
+                .insert(gpu.clone(), model_uid.to_string());
+        } else {
+            *st.shared_gpu_counts.entry(gpu.clone()).or_insert(0) += 1;
+        }
+    }
+    Ok(())
+}
+
+fn release_gpu_slots(
+    st: &mut ReservationInner,
+    model_uid: &str,
+    gpu_indices: &[String],
+    exclusive_gpu: bool,
+) {
+    for gpu in gpu_indices {
+        if exclusive_gpu {
+            if st.exclusive_gpus.get(gpu).map(String::as_str) == Some(model_uid) {
+                st.exclusive_gpus.remove(gpu);
+            }
+        } else if let Some(cnt) = st.shared_gpu_counts.get_mut(gpu) {
+            if *cnt <= 1 {
+                st.shared_gpu_counts.remove(gpu);
+            } else {
+                *cnt -= 1;
+            }
+        }
     }
 }
 

@@ -4,13 +4,24 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 use xf_config::{AbiBaseConfig, AuthRuntimeConfig, IpcRuntimeConfig, ResolvedStatePaths};
 use xf_registry::RegistryFacade;
-use xf_runtime::{DownloadManager, DownloadWorkerConfig, MaintenanceService, ReplicaSupervisor};
-use xf_store::{AuthFacade, FavoritesStore, LaunchHistoryStore, SystemSettingsStore};
+use xf_runtime::{
+    AutostartScheduler, DownloadManager, DownloadWorkerConfig, MaintenanceService, ReplicaSupervisor,
+};
+use xf_store::{
+    AuthFacade, FavoritesStore, LaunchHistoryStore, MonitorConfigStore, SystemSettingsStore,
+};
 
-use xf_server::{build_router, AppState};
+use xf_server::hosted_supervisor::{run_hosted_supervisor, HostedLaunchConfig};
+use xf_server::ops_service::{HostControlEndpoint, CHILD_IDENTITY_ENV};
+use xf_server::routes::cluster_routes::CONTRACT_VERSION;
+use xf_server::{build_router, AppState, BenchmarkService, MetricsRegistry, OidcService, OpsService};
 
 mod state_cli;
 mod stop_write_guard;
@@ -67,6 +78,10 @@ struct CliArgs {
     /// Disable authentication (for testing only; enabled by default matching v4.2.0).
     #[arg(long, default_value_t = false)]
     no_auth: bool,
+
+    /// Run parent supervisor host to manage child server relaunches & update handoff.
+    #[arg(long, default_value_t = false)]
+    hosted: bool,
 }
 
 #[tokio::main]
@@ -82,14 +97,36 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let xinference_home = args.xinference_home.ok_or_else(|| {
+    let xinference_home = args.xinference_home.clone().ok_or_else(|| {
         anyhow::anyhow!("--xinference-home (or XINFERENCE_HOME) is required in server mode")
     })?;
-    let model_dir = args.model_dir.ok_or_else(|| {
+    let model_dir = args.model_dir.clone().ok_or_else(|| {
         anyhow::anyhow!("--model-dir (or XINFERENCE_MODEL_CATALOG_DIR) is required in server mode")
     })?;
-    let started_at = Instant::now();
+    let bind_addr = format!("{}:{}", args.host, args.port);
 
+    if args.hosted {
+        let paths = ResolvedStatePaths::resolve(
+            &xinference_home,
+            &model_dir,
+            args.cache_dir.clone(),
+            args.frontend_dist.clone(),
+        );
+        let exe_path = std::env::current_exe()?;
+        let child_args: Vec<String> = std::env::args()
+            .skip(1)
+            .filter(|a| a != "--hosted")
+            .collect();
+        return run_hosted_supervisor(HostedLaunchConfig {
+            exe_path,
+            child_args,
+            bind_addr,
+            system_settings_file: paths.system_settings_file,
+        })
+        .await;
+    }
+
+    let started_at = Instant::now();
     let paths = ResolvedStatePaths::resolve(
         &xinference_home,
         &model_dir,
@@ -109,8 +146,10 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let favorites = FavoritesStore::open(&paths.auth_db)?;
-    let history = LaunchHistoryStore::open(&paths.launch_history_db)?;
+    let history = Arc::new(LaunchHistoryStore::open(&paths.launch_history_db)?);
     let settings = Arc::new(SystemSettingsStore::open(&paths.system_settings_file)?);
+    let monitor_config = Arc::new(MonitorConfigStore::open(&paths.monitor_config_db)?);
+    let metrics = MetricsRegistry::new();
     let registry = RegistryFacade::load(&paths)?;
     let stats = registry.stats();
     tracing::info!(
@@ -120,7 +159,6 @@ async fn main() -> anyhow::Result<()> {
         stats.load_elapsed_ms
     );
 
-    let bind_addr = format!("{}:{}", args.host, args.port);
     let addr: SocketAddr = bind_addr.parse()?;
 
     let adapter_parent = args
@@ -143,8 +181,6 @@ async fn main() -> anyhow::Result<()> {
         .with_system_settings(settings.clone()),
     );
 
-    // Strictly separate writable instance directories (`paths.writable_*`) from
-    // read-only shared production reuse directories (`paths.cache_dir`, `abi_config.virtualenv_root`).
     let worker_cfg = DownloadWorkerConfig::from_server_paths(
         args.fallback_venv.as_deref(),
         abi_config.clone(),
@@ -169,16 +205,41 @@ async fn main() -> anyhow::Result<()> {
         bind_addr.clone(),
     ));
 
+    let ops = OpsService::open(
+        &paths.xinference_home,
+        &bind_addr,
+        CONTRACT_VERSION,
+        settings.clone(),
+        supervisor.clone(),
+    )
+    .map_err(|e| anyhow::anyhow!("Failed initializing ops service: {e:?}"))?;
+    let oidc = OidcService::new();
+    let benchmarks = BenchmarkService::open(&paths.xinference_home, args.fallback_venv.clone())
+        .map_err(|e| anyhow::anyhow!("Failed initializing benchmark service: {e:?}"))?;
+
+    let autostart = Arc::new(AutostartScheduler::new(supervisor.clone(), history.clone()));
+    let _autostart_handle = autostart.spawn_background();
+    autostart.trigger();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
     let state = Arc::new(AppState {
         paths,
         auth,
         favorites,
         history,
         settings,
+        monitor_config,
+        metrics,
+        ops,
+        oidc,
+        benchmarks: benchmarks.clone(),
         registry,
         supervisor: supervisor.clone(),
+        autostart,
         downloads: downloads.clone(),
         maintenance,
+        shutdown_tx: shutdown_tx.clone(),
         started_at,
         bind_addr,
     });
@@ -191,19 +252,100 @@ async fn main() -> anyhow::Result<()> {
         started_at.elapsed().as_millis()
     );
 
+    if let Some(ctrl) = HostControlEndpoint::from_env() {
+        spawn_hosted_child_bridge(ctrl, shutdown_tx, shutdown_rx.clone());
+    }
+
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(wait_for_shutdown(shutdown_rx))
     .await?;
 
+    benchmarks.close().await;
     downloads.shutdown_all();
     supervisor.shutdown_all().await;
     Ok(())
 }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    tracing::info!("Received Ctrl+C, shutting down xf-server");
+fn spawn_hosted_child_bridge(
+    ctrl: HostControlEndpoint,
+    shutdown_tx: watch::Sender<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let identity = std::env::var(CHILD_IDENTITY_ENV).unwrap_or_default();
+    tokio::spawn(async move {
+        let Ok(stream) = TcpStream::connect(("127.0.0.1", ctrl.port)).await else {
+            return;
+        };
+        let (reader_half, mut writer_half) = stream.into_split();
+        let pid = std::process::id();
+        let reg = json!({
+            "token": ctrl.token,
+            "command": "register",
+            "identity": identity,
+            "pid": pid,
+            "version": CONTRACT_VERSION,
+        });
+        let ready = json!({
+            "state": "ready",
+            "protocol": 1,
+            "version": CONTRACT_VERSION,
+            "pid": pid,
+        });
+        if writer_half
+            .write_all(format!("{reg}\n{ready}\n").as_bytes())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let _ = writer_half.flush().await;
+
+        let mut reader = BufReader::new(reader_half);
+        let mut line = String::new();
+        loop {
+            tokio::select! {
+                res = reader.read_line(&mut line) => {
+                    match res {
+                        Ok(0) | Err(_) => {
+                            shutdown_tx.send_replace(true);
+                            break;
+                        }
+                        Ok(_) => {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                                if v.get("command").and_then(|c| c.as_str()) == Some("shutdown") {
+                                    shutdown_tx.send_replace(true);
+                                    break;
+                                }
+                            }
+                            line.clear();
+                        }
+                    }
+                }
+                Ok(_) = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        let _ = writer_half.write_all(b"{\"state\":\"aborting\"}\n").await;
+                        let _ = writer_half.flush().await;
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn wait_for_shutdown(mut shutdown_rx: watch::Receiver<bool>) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("Received Ctrl+C, shutting down xf-server");
+        }
+        _ = shutdown_rx.wait_for(|&v| v) => {
+            tracing::info!("Received shutdown signal, shutting down xf-server");
+        }
+    }
 }

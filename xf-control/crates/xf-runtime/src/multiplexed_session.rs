@@ -281,11 +281,9 @@ impl MultiplexedSession {
         tokio::spawn(async move {
             while let Some(frame) = data_rx.recv().await {
                 if data_writer.send(&frame).await.is_err() {
-                    broadcast_invalidation(
-                        &demux_data_w,
-                        &inv_tx_data_w,
-                        "data_channel_closed".to_string(),
-                    );
+                    let reason =
+                        resolve_data_close_reason(&demux_data_w, &inv_tx_data_w).await;
+                    broadcast_invalidation(&demux_data_w, &inv_tx_data_w, reason);
                     break;
                 }
             }
@@ -417,12 +415,8 @@ impl MultiplexedSession {
                         }
                     }
                     Err(_) => {
-                        let reason = {
-                            let st = demux_data.lock().unwrap();
-                            st.invalidated_reason
-                                .clone()
-                                .unwrap_or_else(|| "data_channel_closed".to_string())
-                        };
+                        let reason =
+                            resolve_data_close_reason(&demux_data, &inv_tx_data).await;
                         broadcast_invalidation(&demux_data, &inv_tx_data, reason);
                         break;
                     }
@@ -706,6 +700,26 @@ impl MultiplexedSession {
         .map_err(|e| RuntimeError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))??;
         Ok(summary)
     }
+}
+
+async fn resolve_data_close_reason(
+    demux: &Arc<Mutex<DemuxState>>,
+    inv_tx: &watch::Sender<Option<String>>,
+) -> String {
+    if let Some(existing) = demux.lock().unwrap().invalidated_reason.clone() {
+        return existing;
+    }
+    let mut rx = inv_tx.subscribe();
+    let _ = tokio::time::timeout(Duration::from_millis(50), async {
+        let _ = rx.wait_for(|v| v.is_some()).await;
+    })
+    .await;
+    demux
+        .lock()
+        .unwrap()
+        .invalidated_reason
+        .clone()
+        .unwrap_or_else(|| "data_channel_closed".to_string())
 }
 
 fn broadcast_invalidation(

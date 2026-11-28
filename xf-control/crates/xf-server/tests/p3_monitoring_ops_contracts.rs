@@ -1,0 +1,603 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use axum::response::Html;
+use axum::routing::get;
+use axum::Router;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tempfile::tempdir;
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+use xf_config::{AbiBaseConfig, AuthRuntimeConfig, IpcRuntimeConfig, ResolvedStatePaths};
+use xf_registry::RegistryFacade;
+use xf_runtime::{AutostartScheduler, DownloadManager, MaintenanceService, ReplicaSupervisor};
+use xf_server::routes::cluster_routes::CONTRACT_VERSION;
+use xf_server::{build_router, AppState, BenchmarkService, MetricsRegistry, OidcService, OpsService};
+use xf_store::{
+    AuthFacade, FavoritesStore, LaunchHistoryStore, MonitorConfigStore, SystemSettingsStore,
+};
+
+const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const FALLBACK_VENV: &str = r"e:\Project\xf_rust\audit\.v420-venv";
+const ABI_312_BASE: &str = r"e:\Project\xf_rust\audit\.v420-venv\Lib\site-packages";
+
+fn catalog_dir() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../xinference-v4.2.0/xinference/model"
+    ))
+}
+
+async fn read_body_text(resp: axum::response::Response) -> (StatusCode, String, Option<String>) {
+    let status = resp.status();
+    let ctype = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned(), ctype)
+}
+
+async fn read_json(resp: axum::response::Response) -> (StatusCode, Value) {
+    let (status, text, _) = read_body_text(resp).await;
+    let v = if text.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }))
+    };
+    (status, v)
+}
+
+fn build_test_state(home: &Path, auth_enabled: bool) -> (Arc<AppState>, Router, String) {
+    let paths = ResolvedStatePaths::resolve(home, catalog_dir(), None, None);
+    let auth = AuthFacade::open(&paths, AuthRuntimeConfig::from_env(auth_enabled)).unwrap();
+    let setup_tok = auth.setup_token().unwrap().unwrap_or_default();
+    let favorites = FavoritesStore::open(&paths.auth_db).unwrap();
+    let history = Arc::new(LaunchHistoryStore::open(&paths.launch_history_db).unwrap());
+    let settings = Arc::new(SystemSettingsStore::open(&paths.system_settings_file).unwrap());
+    let monitor_config = Arc::new(MonitorConfigStore::open(&paths.monitor_config_db).unwrap());
+    let metrics = MetricsRegistry::new();
+    let registry = RegistryFacade::load(&paths).unwrap();
+
+    let abi_cfg = AbiBaseConfig::from_env(PathBuf::from(WORKSPACE_ROOT).join("python"))
+        .with_abi_base("3.12", vec![PathBuf::from(ABI_312_BASE)]);
+    let supervisor = Arc::new(
+        ReplicaSupervisor::new(
+            abi_cfg,
+            IpcRuntimeConfig::default(),
+            paths.xinference_home.clone(),
+            paths.cache_dir.clone(),
+            paths.writable_cache_dir.clone(),
+            paths.writable_virtualenv_dir.clone(),
+            Some(PathBuf::from(FALLBACK_VENV)),
+        )
+        .with_test_adapter_overrides(true)
+        .with_auto_create_venv(false)
+        .with_system_settings(settings.clone())
+        .with_host_gpus(vec!["0".to_string()]),
+    );
+    let autostart = Arc::new(AutostartScheduler::new(supervisor.clone(), history.clone()));
+    let downloads = Arc::new(
+        DownloadManager::open(
+            &paths.download_tasks_db,
+            &paths.writable_cache_dir,
+            "127.0.0.1:19997",
+        )
+        .unwrap(),
+    );
+    let maintenance = Arc::new(MaintenanceService::new(
+        paths.writable_virtualenv_dir.clone(),
+        None,
+        paths.writable_cache_dir.clone(),
+        None,
+        paths.xinference_home.clone(),
+        "127.0.0.1:19997".to_string(),
+    ));
+    let ops = OpsService::open(
+        &paths.xinference_home,
+        "127.0.0.1:19997",
+        CONTRACT_VERSION,
+        settings.clone(),
+        supervisor.clone(),
+    )
+    .unwrap();
+    let benchmarks = BenchmarkService::open(&paths.xinference_home, None).unwrap();
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let state = Arc::new(AppState {
+        paths,
+        auth,
+        favorites,
+        history,
+        settings,
+        monitor_config,
+        metrics,
+        ops,
+        oidc: OidcService::new(),
+        benchmarks,
+        registry,
+        supervisor,
+        autostart,
+        downloads,
+        maintenance,
+        shutdown_tx,
+        started_at: Instant::now(),
+        bind_addr: "127.0.0.1:19997".to_string(),
+    });
+    let app = build_router(state.clone());
+    (state, app, setup_tok)
+}
+
+async fn send_req(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    bearer: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(tok) = bearer {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req_body = match body {
+        Some(v) => {
+            b = b.header(header::CONTENT_TYPE, "application/json");
+            Body::from(v.to_string())
+        }
+        None => Body::empty(),
+    };
+    let resp = app.clone().oneshot(b.body(req_body).unwrap()).await.unwrap();
+    read_json(resp).await
+}
+
+async fn mock_pypi_simple() -> Html<&'static str> {
+    Html(
+        r#"<!DOCTYPE html>
+<html><body>
+<a href="xinference-4.2.0-py3-none-any.whl">xinference-4.2.0-py3-none-any.whl</a>
+<a href="xinference-4.3.0-py3-none-any.whl">xinference-4.3.0-py3-none-any.whl</a>
+<a href="xinference-4.4.0rc1-py3-none-any.whl">xinference-4.4.0rc1-py3-none-any.whl</a>
+</body></html>"#,
+    )
+}
+
+#[tokio::test]
+async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("xf-p3-home");
+    fs::create_dir_all(&home).unwrap();
+    let (state, app, setup_tok) = build_test_state(&home, true);
+
+    // Setup + login admin
+    let (st_setup, _) = send_req(
+        &app,
+        Method::POST,
+        "/v1/admin/setup",
+        None,
+        Some(json!({
+            "setup_token": setup_tok,
+            "username": "admin",
+            "password": "AdminPassword123"
+        })),
+    )
+    .await;
+    assert_eq!(st_setup, StatusCode::CREATED);
+    let (st_login, body_login) = send_req(
+        &app,
+        Method::POST,
+        "/token",
+        None,
+        Some(json!({
+            "username": "admin",
+            "password": "AdminPassword123"
+        })),
+    )
+    .await;
+    assert_eq!(st_login, StatusCode::OK);
+    let jwt = body_login["access_token"].as_str().unwrap().to_string();
+
+    // 1. monitor_config.db CRUD + public ui_config + reopen persistence
+    let (st_unauth, _) = send_req(&app, Method::GET, "/v1/cluster/monitor_config", None, None).await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    let (st_ui0, ui0) = send_req(&app, Method::GET, "/v1/cluster/ui_config", None, None).await;
+    assert_eq!(st_ui0, StatusCode::OK);
+    assert_eq!(ui0["auth_advanced"], true);
+    assert_eq!(ui0["grafana_dashboard_uid"], "xinference-overview");
+
+    let (st_put_mon, _) = send_req(
+        &app,
+        Method::PUT,
+        "/v1/cluster/monitor_config",
+        Some(&jwt),
+        Some(json!({
+            "grafana_url": "http://grafana.p3.test:3000",
+            "grafana_datasource": "prom-p3",
+            "cluster_name": "p3-cluster",
+            "grafana_dashboards": { "gpu": "gpu-p3-uid" }
+        })),
+    )
+    .await;
+    assert_eq!(st_put_mon, StatusCode::OK);
+
+    let (st_mon, mon) = send_req(
+        &app,
+        Method::GET,
+        "/v1/cluster/monitor_config",
+        Some(&jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st_mon, StatusCode::OK);
+    assert_eq!(mon["grafana_url"], "http://grafana.p3.test:3000");
+    assert_eq!(mon["grafana_alert_datasource"], "prom-p3");
+    assert_eq!(mon["sources"]["grafana_url"], "db");
+
+    let (st_ui1, ui1) = send_req(&app, Method::GET, "/v1/cluster/ui_config", None, None).await;
+    assert_eq!(st_ui1, StatusCode::OK);
+    assert_eq!(ui1["cluster_name"], "p3-cluster");
+    assert_eq!(ui1["grafana_dashboards"]["gpu"], "gpu-p3-uid");
+    assert!(ui1["grafana_dashboards_configured"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|k| k == "gpu"));
+
+    let reopened = MonitorConfigStore::open(&state.paths.monitor_config_db).unwrap();
+    assert_eq!(
+        reopened.get_all().unwrap()["grafana_url"],
+        "http://grafana.p3.test:3000"
+    );
+
+    let (st_reset, _) = send_req(
+        &app,
+        Method::POST,
+        "/v1/cluster/monitor_config/reset",
+        Some(&jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st_reset, StatusCode::OK);
+    let (_, ui2) = send_req(&app, Method::GET, "/v1/cluster/ui_config", None, None).await;
+    assert_eq!(ui2["grafana_url"], "");
+
+    // 2. Prometheus /metrics after mock LLM request
+    let (st_launch, _) = send_req(
+        &app,
+        Method::POST,
+        "/v1/models",
+        Some(&jwt),
+        Some(json!({
+            "model_uid": "prom-llm",
+            "model_name": "qwen2.5-instruct",
+            "model_type": "LLM",
+            "model_engine": "vllm",
+            "adapter_mode": "mock",
+            "require_xinference_v420": false
+        })),
+    )
+    .await;
+    assert_eq!(st_launch, StatusCode::OK);
+
+    let (st_chat, _) = send_req(
+        &app,
+        Method::POST,
+        "/v1/chat/completions",
+        Some(&jwt),
+        Some(json!({
+            "model": "prom-llm",
+            "messages": [{"role": "user", "content": "hello metrics"}]
+        })),
+    )
+    .await;
+    assert_eq!(st_chat, StatusCode::OK);
+
+    let m_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let (st_metrics, metrics_text, metrics_ctype) = read_body_text(m_resp).await;
+    assert_eq!(st_metrics, StatusCode::OK);
+    assert!(metrics_ctype
+        .as_deref()
+        .is_some_and(|c| c.starts_with("text/plain")));
+    for needle in [
+        "xinference:build_info{",
+        "xinference:config_info{",
+        "xinference:supervisor_uptime_seconds ",
+        "xinference:workers_total 1",
+        "xinference:models_loaded_total{model_type=\"LLM\"} 1",
+        "xinference:model_info{model_uid=\"prom-llm\"",
+        "xinference:model_status{model_uid=\"prom-llm\"",
+        "xinference:model_request_total{",
+        "xinference:model_request_duration_seconds_count{",
+        "xinference:input_tokens_total_counter{",
+        "xinference:output_tokens_total_counter{",
+        "xinference:generate_tokens_total{",
+        "xinference:time_to_first_token_seconds_count{",
+    ] {
+        assert!(
+            metrics_text.contains(needle),
+            "missing `{needle}` in /metrics:\n{metrics_text}"
+        );
+    }
+
+    // 3. /v1/address & /v1/supervisor
+    let (st_addr, body_addr) = send_req(&app, Method::GET, "/v1/address", None, None).await;
+    assert_eq!(st_addr, StatusCode::OK);
+    assert_eq!(body_addr, "127.0.0.1:19997");
+
+    let (st_sup, body_sup) = send_req(&app, Method::GET, "/v1/supervisor", Some(&jwt), None).await;
+    assert_eq!(st_sup, StatusCode::OK);
+    assert_eq!(body_sup["supervisor_ip"], "127.0.0.1:19997");
+
+    // 4. Unhosted 409 + Local Worker updates & relaunch against local mock PEP 503 index
+    let pypi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pypi_addr = pypi_listener.local_addr().unwrap();
+    let pypi_app = Router::new().route("/simple/xinference/", get(mock_pypi_simple));
+    let _pypi_srv = tokio::spawn(async move {
+        let _ = axum::serve(pypi_listener, pypi_app).await;
+    });
+
+    let (st_get_set, mut sys_set) = send_req(
+        &app,
+        Method::GET,
+        "/v1/cluster/system_settings",
+        Some(&jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st_get_set, StatusCode::OK);
+    sys_set["pip_index_url"] = json!(format!("http://{pypi_addr}/simple"));
+    let (st_set_pip, _) = send_req(
+        &app,
+        Method::PUT,
+        "/v1/cluster/system_settings",
+        Some(&jwt),
+        Some(sys_set),
+    )
+    .await;
+    assert_eq!(st_set_pip, StatusCode::OK);
+
+    for (method, path, body) in [
+        (Method::GET, "/v1/api/updates", None),
+        (Method::POST, "/v1/api/relaunch", Some(json!({}))),
+        (Method::GET, "/v1/api-relaunches", None),
+        (Method::GET, "/v1/supervisor/updates", None),
+        (Method::POST, "/v1/supervisor/relaunch", Some(json!({}))),
+        (Method::GET, "/v1/supervisor-relaunches", None),
+    ] {
+        let (st, _) = send_req(&app, method, path, Some(&jwt), body).await;
+        assert_eq!(st, StatusCode::CONFLICT, "unhosted {path} should return 409");
+    }
+
+    let (st_bad_wk, _) = send_req(
+        &app,
+        Method::GET,
+        "/v1/workers/unknown:9999/updates",
+        Some(&jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st_bad_wk, StatusCode::BAD_REQUEST);
+
+    let (st_wk_up, wk_up) = send_req(
+        &app,
+        Method::GET,
+        "/v1/workers/127.0.0.1:19997/updates",
+        Some(&jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st_wk_up, StatusCode::OK, "worker updates: {wk_up}");
+    assert_eq!(wk_up["current_version"], "4.2.0");
+    assert_eq!(wk_up["latest_version"], "4.3.0");
+    assert_eq!(wk_up["update_available"], true);
+
+    let (st_bad_py, _) = send_req(
+        &app,
+        Method::POST,
+        "/v1/workers/127.0.0.1:19997/relaunch",
+        Some(&jwt),
+        Some(json!({ "python_executable": "C:\\evil\\python.exe" })),
+    )
+    .await;
+    assert_eq!(st_bad_py, StatusCode::BAD_REQUEST);
+
+    let (st_bad_ver, _) = send_req(
+        &app,
+        Method::POST,
+        "/v1/workers/127.0.0.1:19997/relaunch",
+        Some(&jwt),
+        Some(json!({ "version": "4.1.0" })),
+    )
+    .await;
+    assert_eq!(st_bad_ver, StatusCode::BAD_REQUEST);
+
+    let (st_wk_rel, wk_rel) = send_req(
+        &app,
+        Method::POST,
+        "/v1/workers/127.0.0.1:19997/relaunch",
+        Some(&jwt),
+        Some(json!({ "request_id": "wk-1", "version": "4.3.0" })),
+    )
+    .await;
+    assert_eq!(st_wk_rel, StatusCode::ACCEPTED, "worker relaunch: {wk_rel}");
+    let wk_op_id = wk_rel["operation_id"].as_str().unwrap().to_string();
+
+    let (st_wk_idem, wk_idem) = send_req(
+        &app,
+        Method::POST,
+        "/v1/workers/127.0.0.1:19997/relaunch",
+        Some(&jwt),
+        Some(json!({ "request_id": "wk-1", "version": "4.3.0" })),
+    )
+    .await;
+    assert_eq!(st_wk_idem, StatusCode::ACCEPTED);
+    assert_eq!(wk_idem["operation_id"], wk_op_id);
+
+    let (st_wk_conflict, _) = send_req(
+        &app,
+        Method::POST,
+        "/v1/workers/127.0.0.1:19997/relaunch",
+        Some(&jwt),
+        Some(json!({ "request_id": "wk-1", "version": "4.5.0" })),
+    )
+    .await;
+    assert_eq!(st_wk_conflict, StatusCode::CONFLICT);
+
+    let mut wk_done = false;
+    for _ in 0..40 {
+        let (st, job) = send_req(
+            &app,
+            Method::GET,
+            &format!("/v1/worker-relaunches/{wk_op_id}"),
+            Some(&jwt),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        if job["status"] == "succeeded" {
+            assert_eq!(job["source_worker"], "127.0.0.1:19997");
+            assert_eq!(job["target_worker"], "127.0.0.1:19997");
+            assert_eq!(job["target_version"], "4.3.0");
+            wk_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(wk_done, "worker relaunch should reach succeeded");
+    assert!(home.join("worker-relaunches.json").is_file());
+
+    let shutdown_rx = state.shutdown_tx.subscribe();
+    let (st_abort, body_abort) = send_req(&app, Method::DELETE, "/v1/clusters", Some(&jwt), None).await;
+    assert_eq!(st_abort, StatusCode::OK);
+    assert_eq!(body_abort["result"], true);
+    assert!(*shutdown_rx.borrow());
+    assert!(state.supervisor.list_models().is_empty());
+
+    // 5. Isolated `xf-server --hosted` subprocess relaunch + abort drill
+    let port_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hosted_port = port_probe.local_addr().unwrap().port();
+    drop(port_probe);
+
+    let hosted_home = tmp.path().join("xf-hosted-home");
+    fs::create_dir_all(&hosted_home).unwrap();
+    let bin_path = env!("CARGO_BIN_EXE_xf-server");
+    let mut hosted_proc = tokio::process::Command::new(bin_path)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &hosted_port.to_string(),
+            "--xinference-home",
+            &hosted_home.to_string_lossy(),
+            "--model-dir",
+            &catalog_dir().to_string_lossy(),
+            "--no-auth",
+            "--hosted",
+        ])
+        .env(
+            "XINFERENCE_UPGRADE_INDEX_URL",
+            format!("http://{pypi_addr}/simple"),
+        )
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let base_url = format!("http://127.0.0.1:{hosted_port}");
+
+    let mut ready = false;
+    for _ in 0..80 {
+        if let Ok(r) = client.get(format!("{base_url}/status")).send().await {
+            if r.status().is_success() {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "hosted xf-server did not become ready on {base_url}");
+
+    let up_resp: Value = client
+        .get(format!("{base_url}/v1/api/updates"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(up_resp["latest_version"], "4.3.0");
+    assert_eq!(up_resp["update_available"], true);
+
+    let sup_up_resp: Value = client
+        .get(format!("{base_url}/v1/supervisor/updates"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sup_up_resp["latest_version"], "4.3.0");
+
+    let rel_resp = client
+        .post(format!("{base_url}/v1/api/relaunch"))
+        .json(&json!({ "request_id": "api-rel-1", "version": "4.3.0" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rel_resp.status(), reqwest::StatusCode::ACCEPTED);
+    let rel_body: Value = rel_resp.json().await.unwrap();
+    let api_op_id = rel_body["operation_id"].as_str().unwrap().to_string();
+    let source_pid = rel_body["source_pid"].as_u64().unwrap();
+
+    let mut api_succeeded = false;
+    for _ in 0..150 {
+        if let Ok(resp) = client
+            .get(format!("{base_url}/v1/api-relaunches/{api_op_id}"))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                let job: Value = resp.json().await.unwrap();
+                if job["status"] == "succeeded" {
+                    let target_pid = job["target_pid"].as_u64().unwrap();
+                    assert_ne!(target_pid, source_pid);
+                    assert_eq!(job["target_version"], "4.3.0");
+                    api_succeeded = true;
+                    break;
+                }
+                assert_ne!(job["status"], "failed", "api relaunch failed: {job}");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(api_succeeded, "hosted api relaunch did not reach succeeded");
+
+    let post_status = client.get(format!("{base_url}/status")).send().await.unwrap();
+    assert_eq!(post_status.status(), reqwest::StatusCode::OK);
+
+    let abort_resp = client
+        .delete(format!("{base_url}/v1/clusters"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(abort_resp.status(), reqwest::StatusCode::OK);
+
+    let exit_status = tokio::time::timeout(Duration::from_secs(10), hosted_proc.wait())
+        .await
+        .expect("hosted parent process did not exit after DELETE /v1/clusters")
+        .unwrap();
+    assert!(exit_status.success(), "hosted exit status: {exit_status}");
+}

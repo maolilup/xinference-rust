@@ -24,7 +24,10 @@ pub async fn get_autostart_models(
         return resp;
     }
     match state.history.list_autostart_models() {
-        Ok(models) => Json(json!({ "models": models })).into_response(),
+        Ok(models) => {
+            let decorated = state.autostart.decorate_autostart_models(models);
+            Json(json!({ "models": decorated })).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "detail": e.to_string() })),
@@ -115,7 +118,11 @@ pub async fn upsert_autostart_model(
         launch: launch_obj,
     };
     match state.history.upsert_autostart_model(&input, username) {
-        Ok(models) => Json(json!({ "models": models })).into_response(),
+        Ok(models) => {
+            state.autostart.trigger();
+            let decorated = state.autostart.decorate_autostart_models(models);
+            Json(json!({ "models": decorated })).into_response()
+        }
         Err(xf_store::LaunchHistoryError::Validation(msg)) => {
             (StatusCode::BAD_REQUEST, Json(json!({ "detail": msg }))).into_response()
         }

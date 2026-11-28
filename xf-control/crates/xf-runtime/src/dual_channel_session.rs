@@ -87,6 +87,7 @@ impl DualChannelSession {
 
         let launch_cfg = AdapterLaunchConfig {
             runtime_id: opts.runtime_id.clone(),
+            model_uid: Some(opts.runtime_id.clone()),
             generation: opts.generation,
             hello_token: hello_token.clone(),
             control_addr,

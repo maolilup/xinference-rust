@@ -16,6 +16,7 @@ use crate::app_state::SharedState;
 use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
 use crate::multipart_parser::parse_multipart;
 use crate::routes::model_lifecycle_routes::supervisor_error_to_response;
+use crate::routes::request_routes::{extract_request_id, invoke_tracked_with_metrics};
 
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -60,10 +61,7 @@ pub async fn create_images(
         _ => json!({}),
     };
 
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("image")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
+    let request_id = extract_request_id(obj.get("request_id").and_then(Value::as_str), &kw);
     let params = json!({
         "model": model_uid,
         "prompt": prompt,
@@ -72,9 +70,19 @@ pub async fn create_images(
         "response_format": obj.get("response_format").and_then(|v| v.as_str()).unwrap_or("url"),
         "kwargs": kw,
     });
-    match session.invoke_unary("image_generations", params, IMAGE_TIMEOUT).await {
+    match invoke_tracked_with_metrics(
+        &state,
+            model_uid,
+            Some("image"),
+            request_id.as_deref(),
+            "image_generations",
+            params,
+            IMAGE_TIMEOUT,
+        )
+        .await
+    {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(e) => supervisor_error_to_response(e),
     }
 }
 
@@ -136,11 +144,12 @@ pub async fn create_image_edits(
         .unwrap_or(false);
     let mask_b64 = form.first_file("mask").map(|f| B64.encode(&f.bytes));
     let imgs_b64: Vec<String> = imgs.iter().map(|f| B64.encode(&f.bytes)).collect();
-
-    let (session, _) = match state.supervisor.pick_session(&model_uid, Some("image")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
+    let kw = match parse_optional_kwargs(form.first_field("kwargs")) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
     };
+    let request_id = extract_request_id(form.first_field("request_id"), &kw);
+
     let params = json!({
         "model": model_uid,
         "prompt": prompt,
@@ -149,9 +158,14 @@ pub async fn create_image_edits(
         "n": n,
         "size": size,
         "response_format": rf,
+        "kwargs": kw,
     });
 
     if stream_mode {
+        let (session, _) = match state.supervisor.pick_session(&model_uid, Some("image")) {
+            Ok(s) => s,
+            Err(e) => return supervisor_error_to_response(e),
+        };
         let has_mask = mask_b64.is_some();
         let ev_stream = stream::once(async move {
             let mut events = vec![Event::default()
@@ -185,9 +199,19 @@ pub async fn create_image_edits(
             .into_response();
     }
 
-    match session.invoke_unary("image_edits", params, IMAGE_TIMEOUT).await {
+    match invoke_tracked_with_metrics(
+        &state,
+            &model_uid,
+            Some("image"),
+            request_id.as_deref(),
+            "image_edits",
+            params,
+            IMAGE_TIMEOUT,
+        )
+        .await
+    {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(e) => supervisor_error_to_response(e),
     }
 }
 
@@ -219,10 +243,7 @@ pub async fn create_variations(
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
     };
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("image")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
+    let request_id = extract_request_id(form.first_field("request_id"), &kw);
     let params = json!({
         "model": model_uid,
         "images_base64": imgs.iter().map(|f| B64.encode(&f.bytes)).collect::<Vec<_>>(),
@@ -233,9 +254,19 @@ pub async fn create_variations(
         "response_format": form.first_field("response_format").unwrap_or("url"),
         "kwargs": kw,
     });
-    match session.invoke_unary("image_variations", params, IMAGE_TIMEOUT).await {
+    match invoke_tracked_with_metrics(
+        &state,
+            model_uid,
+            Some("image"),
+            request_id.as_deref(),
+            "image_variations",
+            params,
+            IMAGE_TIMEOUT,
+        )
+        .await
+    {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(e) => supervisor_error_to_response(e),
     }
 }
 
@@ -269,10 +300,7 @@ pub async fn create_inpainting(
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
     };
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("image")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
+    let request_id = extract_request_id(form.first_field("request_id"), &kw);
     let params = json!({
         "model": model_uid,
         "image_base64": B64.encode(&image.bytes),
@@ -284,9 +312,19 @@ pub async fn create_inpainting(
         "response_format": form.first_field("response_format").unwrap_or("url"),
         "kwargs": kw,
     });
-    match session.invoke_unary("image_inpainting", params, IMAGE_TIMEOUT).await {
+    match invoke_tracked_with_metrics(
+        &state,
+            model_uid,
+            Some("image"),
+            request_id.as_deref(),
+            "image_inpainting",
+            params,
+            IMAGE_TIMEOUT,
+        )
+        .await
+    {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(e) => supervisor_error_to_response(e),
     }
 }
 
@@ -317,18 +355,25 @@ pub async fn create_ocr(
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
     };
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("image")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
+    let request_id = extract_request_id(form.first_field("request_id"), &kw);
     let params = json!({
         "model": model_uid,
         "image_base64": B64.encode(&image.bytes),
         "kwargs": kw,
     });
-    match session.invoke_unary("image_ocr", params, IMAGE_TIMEOUT).await {
+    match invoke_tracked_with_metrics(
+        &state,
+            model_uid,
+            Some("image"),
+            request_id.as_deref(),
+            "image_ocr",
+            params,
+            IMAGE_TIMEOUT,
+        )
+        .await
+    {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(e) => supervisor_error_to_response(e),
     }
 }
 
@@ -362,18 +407,25 @@ pub async fn create_doc_analyze(
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
     };
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("image")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
+    let request_id = extract_request_id(form.first_field("request_id"), &kw);
     let params = json!({
         "model": model_uid,
         "filename": file.filename,
         "file_base64": B64.encode(&file.bytes),
         "kwargs": kw,
     });
-    match session.invoke_unary("image_docanalyze", params, IMAGE_TIMEOUT).await {
+    match invoke_tracked_with_metrics(
+        &state,
+            model_uid,
+            Some("image"),
+            request_id.as_deref(),
+            "image_docanalyze",
+            params,
+            IMAGE_TIMEOUT,
+        )
+        .await
+    {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(e) => supervisor_error_to_response(e),
     }
 }

@@ -14,6 +14,9 @@ use crate::app_state::SharedState;
 use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
 use crate::multipart_parser::parse_multipart;
 use crate::routes::model_lifecycle_routes::supervisor_error_to_response;
+use crate::routes::request_routes::{
+    extract_request_id, invoke_tracked_with_metrics, invoke_unary_with_metrics,
+};
 
 const VIDEO_WORLD_TIMEOUT: Duration = Duration::from_secs(600);
 const FLEXIBLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -82,22 +85,26 @@ pub async fn create_videos(
         Some(Value::Object(m)) => Value::Object(m.clone()),
         _ => json!({}),
     };
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("video")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
+    let request_id = extract_request_id(obj.get("request_id").and_then(Value::as_str), &kw);
     let params = json!({
         "model": model_uid,
         "prompt": prompt,
         "n": obj.get("n").and_then(Value::as_i64).unwrap_or(1),
         "kwargs": kw,
     });
-    match session
-        .invoke_unary("video_text_to_video", params, VIDEO_WORLD_TIMEOUT)
+    match invoke_tracked_with_metrics(
+        &state,
+            model_uid,
+            Some("video"),
+            request_id.as_deref(),
+            "video_text_to_video",
+            params,
+            VIDEO_WORLD_TIMEOUT,
+        )
         .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(e) => supervisor_error_to_response(e),
     }
 }
 
@@ -144,10 +151,7 @@ pub async fn create_videos_from_images(
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
     };
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("video")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
+    let request_id = extract_request_id(form.first_field("request_id"), &kw);
     let params = json!({
         "model": model_uid,
         "image_base64": B64.encode(&img.bytes),
@@ -157,12 +161,19 @@ pub async fn create_videos_from_images(
         "n": form.first_field("n").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1),
         "kwargs": kw,
     });
-    match session
-        .invoke_unary("video_image_to_video", params, VIDEO_WORLD_TIMEOUT)
+    match invoke_tracked_with_metrics(
+        &state,
+            model_uid,
+            Some("video"),
+            request_id.as_deref(),
+            "video_image_to_video",
+            params,
+            VIDEO_WORLD_TIMEOUT,
+        )
         .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(e) => supervisor_error_to_response(e),
     }
 }
 
@@ -209,10 +220,7 @@ pub async fn create_videos_from_flf(
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
     };
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("video")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
+    let request_id = extract_request_id(form.first_field("request_id"), &kw);
     let params = json!({
         "model": model_uid,
         "first_frame_base64": B64.encode(&first.bytes),
@@ -222,12 +230,19 @@ pub async fn create_videos_from_flf(
         "n": form.first_field("n").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1),
         "kwargs": kw,
     });
-    match session
-        .invoke_unary("video_flf_to_video", params, VIDEO_WORLD_TIMEOUT)
+    match invoke_tracked_with_metrics(
+        &state,
+            model_uid,
+            Some("video"),
+            request_id.as_deref(),
+            "video_flf_to_video",
+            params,
+            VIDEO_WORLD_TIMEOUT,
+        )
         .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(e) => supervisor_error_to_response(e),
     }
 }
 
@@ -309,10 +324,10 @@ pub async fn create_world(
             }
         }
     }
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("world")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
+    let request_id = extract_request_id(
+        input.extra_body.get("request_id").and_then(Value::as_str),
+        &Value::Null,
+    );
     let params = json!({
         "model": input.model,
         "prompt": input.prompt,
@@ -321,12 +336,19 @@ pub async fn create_world(
         "generation_config": input.generation_config,
         "extra_body": input.extra_body,
     });
-    match session
-        .invoke_unary("world_generations", params, VIDEO_WORLD_TIMEOUT)
+    match invoke_tracked_with_metrics(
+        &state,
+            model_uid,
+            Some("world"),
+            request_id.as_deref(),
+            "world_generations",
+            params,
+            VIDEO_WORLD_TIMEOUT,
+        )
         .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(e) => supervisor_error_to_response(e),
     }
 }
 
@@ -376,20 +398,22 @@ pub async fn create_flexible_infer(
             kwargs.insert(k.clone(), v.clone());
         }
     }
-    let (session, _) = match state.supervisor.pick_session(model_uid, None) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
     let params = json!({
         "model": model_uid,
         "args": args,
         "kwargs": Value::Object(kwargs),
     });
-    match session
-        .invoke_unary("flexible_infer", params, FLEXIBLE_TIMEOUT)
-        .await
+    match invoke_unary_with_metrics(
+        &state,
+        model_uid,
+        None,
+        "flexible_infer",
+        params,
+        FLEXIBLE_TIMEOUT,
+    )
+    .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(e) => supervisor_error_to_response(e),
     }
 }

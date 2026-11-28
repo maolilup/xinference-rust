@@ -1,21 +1,29 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use rand::RngCore;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Map, Value};
 use thiserror::Error;
 use xf_config::{AbiBaseConfig, IpcRuntimeConfig};
 use xf_process::{JobShutdownSummary, ResolvedVenv};
+use xf_store::{validate_model_uid, LaunchHistoryStore};
 
 use crate::dual_channel_session::{ReplicaStartOptions, RuntimeError};
+use crate::gpu_allocator::{detect_host_gpu_indices, plan_replica_gpus, ReplicaGpuPlan};
+use crate::model_reload::{
+    build_reload_config_response, extract_replica_engine_config, update_reload_progress_fields,
+    validate_reload_payload,
+};
 use crate::multiplexed_session::MultiplexedSession;
 use crate::resource_reservation::{
-    LaunchProgressSnapshot, ModelEventRecord, ResourceCoordinator, ResourceReservationRequest,
+    LaunchProgressSnapshot, ModelEventRecord, ReservationGuard, ResourceCoordinator,
+    ResourceReservationRequest,
 };
-use crate::sdapi_requests::SdapiRequests;
+use crate::sdapi_requests::{RequestProgressSnapshot, SdapiRequests};
 use crate::venv_provisioner::VenvProvisioner;
 
 #[derive(Debug, Error)]
@@ -26,10 +34,19 @@ pub enum SupervisorError {
     BadRequest(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("service unavailable: {0}")]
+    ServiceUnavailable(String),
     #[error("launch cancelled: {0}")]
     Cancelled(String),
     #[error("runtime error: {0}")]
     Runtime(#[from] RuntimeError),
+}
+
+fn deserialize_present_opt_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -42,23 +59,206 @@ pub struct LaunchModelRequest {
     pub model_size_in_billions: Option<Value>,
     pub quantization: Option<String>,
     pub replica: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_present_opt_value")]
     pub n_gpu: Option<Value>,
     pub gpu_idx: Option<Value>,
+    #[serde(default)]
+    pub replica_config: Option<Value>,
     pub download_hub: Option<String>,
     pub model_path: Option<String>,
     pub virtual_env_dir: Option<String>,
+    #[serde(default)]
+    pub enable_virtual_env: Option<bool>,
     pub adapter_mode: Option<String>,
     pub require_xinference_v420: Option<bool>,
     #[serde(default)]
     pub max_in_flight: Option<usize>,
     #[serde(default)]
-    pub extra_kwargs: serde_json::Map<String, Value>,
+    pub extra_kwargs: Map<String, Value>,
+}
+
+const LAUNCH_KNOWN_KEYS: &[&str] = &[
+    "model_uid",
+    "model_name",
+    "model_type",
+    "model_engine",
+    "model_format",
+    "model_size_in_billions",
+    "quantization",
+    "replica",
+    "n_gpu",
+    "gpu_idx",
+    "replica_config",
+    "download_hub",
+    "model_path",
+    "virtual_env_dir",
+    "enable_virtual_env",
+    "adapter_mode",
+    "require_xinference_v420",
+    "max_in_flight",
+    "model_python_executable",
+];
+
+impl LaunchModelRequest {
+    /// Parse a raw launch JSON payload preserving explicit `"n_gpu": null` vs omitted `"n_gpu"`.
+    pub fn from_json_value(raw: &Value) -> Result<Self, String> {
+        let obj = raw
+            .as_object()
+            .ok_or_else(|| "Invalid input. Expected a JSON object.".to_string())?;
+        let model_name = obj
+            .get("model_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Invalid input. Please specify the `model_name` field.".to_string())?;
+        let model_type = obj
+            .get("model_type")
+            .and_then(Value::as_str)
+            .unwrap_or("LLM")
+            .to_string();
+        let replica = match obj.get("replica") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) if !n.is_f64() => match n.as_u64() {
+                Some(v) => Some(v as usize),
+                None => return Err("replica must be a positive integer".to_string()),
+            },
+            Some(_) => return Err("replica must be a positive integer".to_string()),
+        };
+        let max_in_flight = match obj.get("max_in_flight") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) if !n.is_f64() => n.as_u64().map(|v| v as usize),
+            Some(_) => return Err("max_in_flight must be a positive integer".to_string()),
+        };
+
+        let enable_virtual_env = match obj.get("enable_virtual_env") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => {
+                return Err("enable_virtual_env must be a boolean or null".to_string());
+            }
+        };
+
+        let mut extra_kwargs = Map::new();
+        for (k, v) in obj {
+            if !LAUNCH_KNOWN_KEYS.contains(&k.as_str()) {
+                extra_kwargs.insert(k.clone(), v.clone());
+            }
+        }
+
+        Ok(Self {
+            model_uid: obj.get("model_uid").and_then(Value::as_str).map(String::from),
+            model_name: model_name.to_string(),
+            model_type,
+            model_engine: obj
+                .get("model_engine")
+                .and_then(Value::as_str)
+                .map(String::from),
+            model_format: obj
+                .get("model_format")
+                .and_then(Value::as_str)
+                .map(String::from),
+            model_size_in_billions: obj.get("model_size_in_billions").cloned(),
+            quantization: obj
+                .get("quantization")
+                .and_then(Value::as_str)
+                .map(String::from),
+            replica,
+            n_gpu: obj.get("n_gpu").cloned(),
+            gpu_idx: obj.get("gpu_idx").cloned(),
+            replica_config: obj.get("replica_config").cloned(),
+            download_hub: obj
+                .get("download_hub")
+                .and_then(Value::as_str)
+                .map(String::from),
+            model_path: obj
+                .get("model_path")
+                .and_then(Value::as_str)
+                .map(String::from),
+            virtual_env_dir: None,
+            enable_virtual_env,
+            adapter_mode: obj
+                .get("adapter_mode")
+                .and_then(Value::as_str)
+                .map(String::from),
+            require_xinference_v420: obj
+                .get("require_xinference_v420")
+                .and_then(Value::as_bool),
+            max_in_flight,
+            extra_kwargs,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AddReplicaRequest {
+    pub replica: usize,
+    pub model_engine: Option<String>,
+    pub n_gpu: Option<Value>,
+    pub replica_config: Option<Value>,
+}
+
+impl AddReplicaRequest {
+    pub fn from_json_value(raw: &Value) -> Result<Self, SupervisorError> {
+        if raw.is_null() {
+            return Ok(Self {
+                replica: 1,
+                model_engine: None,
+                n_gpu: None,
+                replica_config: None,
+            });
+        }
+        let obj = raw
+            .as_object()
+            .ok_or_else(|| SupervisorError::BadRequest("Invalid request body".into()))?;
+        let replica = match obj.get("replica") {
+            None | Some(Value::Null) => 1,
+            Some(Value::Number(n)) if !n.is_f64() => match n.as_i64() {
+                Some(v) if v >= 1 => v as usize,
+                _ => {
+                    return Err(SupervisorError::BadRequest(
+                        "replica must be a positive integer".into(),
+                    ))
+                }
+            },
+            Some(_) => {
+                return Err(SupervisorError::BadRequest(
+                    "replica must be a positive integer".into(),
+                ))
+            }
+        };
+        let model_engine = match obj.get("model_engine") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    return Err(SupervisorError::BadRequest(
+                        "model_engine must be a non-empty string".into(),
+                    ));
+                }
+                validate_path_segment("model_engine", t)?;
+                Some(t.to_string())
+            }
+            Some(_) => {
+                return Err(SupervisorError::BadRequest(
+                    "model_engine must be a non-empty string".into(),
+                ))
+            }
+        };
+        Ok(Self {
+            replica,
+            model_engine,
+            n_gpu: obj.get("n_gpu").cloned(),
+            replica_config: obj.get("replica_config").cloned(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ReplicaInfoDto {
     pub replica_id: usize,
-    pub runtime_id: String,
+    pub replica_model_uid: String,
+    pub replica_uid: String,
+    pub accelerators: Vec<String>,
+    pub gpu_idx: Vec<String>,
     pub generation: u64,
     pub pid: u32,
     pub status: String,
@@ -80,6 +280,12 @@ pub struct ModelInstanceDto {
 
 struct ActiveReplica {
     replica_id: usize,
+    replica_model_uid: String,
+    replica_uid: String,
+    gpu_indices: Vec<String>,
+    cuda_visible_devices: Option<String>,
+    model_engine: Option<String>,
+    engine_config: Map<String, Value>,
     session: Arc<MultiplexedSession>,
     created_at: f64,
 }
@@ -91,16 +297,44 @@ struct ActiveModelRecord {
     model_engine: Option<String>,
     model_format: Option<String>,
     quantization: Option<String>,
-    gpu_indices: Vec<String>,
     exclusive_gpu: bool,
+    resolved_venv: ResolvedVenv,
+    adapter_mode: String,
+    require_v420: bool,
     launch_req: LaunchModelRequest,
     metadata: Value,
     replicas: Vec<ActiveReplica>,
     rr_cursor: AtomicUsize,
 }
 
+impl ActiveModelRecord {
+    fn all_gpu_indices(&self) -> Vec<String> {
+        self.replicas
+            .iter()
+            .flat_map(|r| r.gpu_indices.iter().cloned())
+            .collect()
+    }
+
+    fn sync_metadata_counts(&mut self) {
+        let count = self.replicas.len();
+        let mut accel_set = Vec::new();
+        for rep in &self.replicas {
+            for g in &rep.gpu_indices {
+                if !accel_set.contains(g) {
+                    accel_set.push(g.clone());
+                }
+            }
+        }
+        if let Some(obj) = self.metadata.as_object_mut() {
+            obj.insert("replica".into(), json!(count));
+            obj.insert("accelerators".into(), json!(accel_set));
+        }
+    }
+}
+
 /// Coordinates full single-node model lifecycle: resource reservation & rollback,
-/// venv discovery, dual-channel multiplexed sessions, replica scaling, reload, and cancel.
+/// venv discovery/provisioning, dual-channel multiplexed sessions, replica scaling,
+/// hot reload, and launch cancellation.
 pub struct ReplicaSupervisor {
     abi_config: AbiBaseConfig,
     ipc_config: IpcRuntimeConfig,
@@ -114,12 +348,16 @@ pub struct ReplicaSupervisor {
     fallback_python_venv: Option<PathBuf>,
     venv_provisioner: VenvProvisioner,
     allow_test_adapter_overrides: bool,
+    host_gpus_override: Option<Vec<String>>,
     system_settings: Option<Arc<xf_store::SystemSettingsStore>>,
     generation_counter: AtomicU64,
     coordinator: ResourceCoordinator,
     sdapi_requests: SdapiRequests,
     models: RwLock<HashMap<String, Arc<RwLock<ActiveModelRecord>>>>,
+    pending_launches: RwLock<HashMap<String, ModelInstanceDto>>,
     launch_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    model_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    reload_tasks: Mutex<HashSet<String>>,
     reload_status: Mutex<HashMap<String, Value>>,
 }
 
@@ -148,12 +386,16 @@ impl ReplicaSupervisor {
             fallback_python_venv,
             venv_provisioner,
             allow_test_adapter_overrides: false,
+            host_gpus_override: None,
             system_settings: None,
             generation_counter: AtomicU64::new(1),
             coordinator: ResourceCoordinator::new(),
             sdapi_requests: SdapiRequests::new(),
             models: RwLock::new(HashMap::new()),
+            pending_launches: RwLock::new(HashMap::new()),
             launch_cancels: Mutex::new(HashMap::new()),
+            model_locks: Mutex::new(HashMap::new()),
+            reload_tasks: Mutex::new(HashSet::new()),
             reload_status: Mutex::new(HashMap::new()),
         }
     }
@@ -173,6 +415,11 @@ impl ReplicaSupervisor {
         self
     }
 
+    pub fn with_host_gpus(mut self, gpus: Vec<String>) -> Self {
+        self.host_gpus_override = Some(gpus);
+        self
+    }
+
     pub fn allows_test_adapter_overrides(&self) -> bool {
         self.allow_test_adapter_overrides
     }
@@ -185,13 +432,34 @@ impl ReplicaSupervisor {
         &self.abi_config
     }
 
+    pub fn fallback_python_venv(&self) -> Option<&Path> {
+        self.fallback_python_venv.as_deref()
+    }
+
     pub fn coordinator(&self) -> &ResourceCoordinator {
         &self.coordinator
     }
 
-    /// Launch a model replica (or `replica` copies) with atomic UID/GPU reservation and
-    /// guaranteed rollback + Job cleanup on any failure or cancellation.
-    pub async fn launch_model(&self, req: LaunchModelRequest) -> Result<String, SupervisorError> {
+    fn effective_host_gpus(&self) -> Vec<String> {
+        match &self.host_gpus_override {
+            Some(v) => v.clone(),
+            None => detect_host_gpu_indices(),
+        }
+    }
+
+    fn model_lock(&self, model_uid: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.model_locks.lock().unwrap();
+        guard
+            .entry(model_uid.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn validate_and_reserve_launch(
+        &self,
+        req: &LaunchModelRequest,
+    ) -> Result<(String, Vec<ReplicaGpuPlan>, ReservationGuard, Arc<AtomicBool>), SupervisorError>
+    {
         if req.model_name.trim().is_empty() {
             return Err(SupervisorError::BadRequest(
                 "model_name is required".to_string(),
@@ -211,13 +479,38 @@ impl ReplicaSupervisor {
                     .to_string(),
             ));
         }
+
         let model_uid = req
             .model_uid
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| req.model_name.clone());
-        let replica_count = req.replica.unwrap_or(1).max(1);
-        let gpu_indices = parse_gpu_indices(req.gpu_idx.as_ref());
+        validate_model_uid(&model_uid).map_err(|e| SupervisorError::BadRequest(e.to_string()))?;
+
+        if req.replica == Some(0) {
+            return Err(SupervisorError::BadRequest(
+                "replica must be >= 1".to_string(),
+            ));
+        }
+        let replica_count = req.replica.unwrap_or(1);
+
+        let host_gpus = self.effective_host_gpus();
+        let gpu_plans = plan_replica_gpus(
+            &model_uid,
+            replica_count,
+            0,
+            req.n_gpu.as_ref(),
+            req.gpu_idx.as_ref(),
+            req.replica_config.as_ref(),
+            false,
+            &host_gpus,
+            &HashSet::new(),
+            &self.coordinator,
+        )?;
+        let reserved_gpus: Vec<String> = gpu_plans
+            .iter()
+            .flat_map(|p| p.gpu_indices.iter().cloned())
+            .collect();
         let exclusive_gpu = req
             .extra_kwargs
             .get("exclusive_gpu")
@@ -228,7 +521,7 @@ impl ReplicaSupervisor {
             .coordinator
             .try_reserve(ResourceReservationRequest {
                 model_uid: model_uid.clone(),
-                gpu_indices: gpu_indices.clone(),
+                gpu_indices: reserved_gpus,
                 exclusive_gpu,
             })
             .map_err(SupervisorError::Conflict)?;
@@ -238,34 +531,96 @@ impl ReplicaSupervisor {
             .lock()
             .unwrap()
             .insert(model_uid.clone(), cancel_flag.clone());
+        self.pending_launches.write().unwrap().insert(
+            model_uid.clone(),
+            ModelInstanceDto {
+                model_uid: model_uid.clone(),
+                model_name: req.model_name.clone(),
+                model_type: req.model_type.clone(),
+                model_engine: req.model_engine.clone(),
+                model_format: req.model_format.clone(),
+                quantization: req.quantization.clone(),
+                replica: replica_count,
+                status: "CREATING".to_string(),
+                pids: Vec::new(),
+            },
+        );
+        Ok((model_uid, gpu_plans, guard, cancel_flag))
+    }
 
+    /// Launch a model replica (or `replica` copies) waiting for completion (`wait_ready=true`).
+    pub async fn launch_model(&self, req: LaunchModelRequest) -> Result<String, SupervisorError> {
+        let (model_uid, gpu_plans, guard, cancel_flag) =
+            self.validate_and_reserve_launch(&req)?;
+        self.execute_prepared_launch(model_uid, req, gpu_plans, guard, cancel_flag, false)
+            .await
+    }
+
+    /// Launch a model either blocking until ready (`wait_ready=true`) or asynchronously in
+    /// the background (`wait_ready=false`), returning `model_uid` once pre-validated and reserved.
+    pub async fn start_launch_model(
+        self: &Arc<Self>,
+        req: LaunchModelRequest,
+        wait_ready: bool,
+    ) -> Result<String, SupervisorError> {
+        let (model_uid, gpu_plans, guard, cancel_flag) =
+            self.validate_and_reserve_launch(&req)?;
+        if wait_ready {
+            return self
+                .execute_prepared_launch(model_uid, req, gpu_plans, guard, cancel_flag, false)
+                .await;
+        }
+        let sup = Arc::clone(self);
+        let ret_uid = model_uid.clone();
+        tokio::spawn(async move {
+            let _ = sup
+                .execute_prepared_launch(model_uid, req, gpu_plans, guard, cancel_flag, true)
+                .await;
+        });
+        Ok(ret_uid)
+    }
+
+    async fn execute_prepared_launch(
+        &self,
+        model_uid: String,
+        req: LaunchModelRequest,
+        gpu_plans: Vec<ReplicaGpuPlan>,
+        guard: ReservationGuard,
+        cancel_flag: Arc<AtomicBool>,
+        keep_error_instance: bool,
+    ) -> Result<String, SupervisorError> {
         let result = self
-            .launch_model_inner(&model_uid, &req, replica_count, &gpu_indices, &cancel_flag)
+            .launch_model_inner(&model_uid, &req, &gpu_plans, &cancel_flag)
             .await;
 
         self.launch_cancels.lock().unwrap().remove(&model_uid);
 
         match result {
-            Ok((replicas, metadata)) => {
-                let (committed_gpus, committed_excl) = guard.commit();
-                let record = ActiveModelRecord {
+            Ok((replicas, metadata, resolved_venv, adapter_mode, require_v420)) => {
+                let (_, committed_excl) = guard.commit();
+                let replica_count = replicas.len();
+                let mut record = ActiveModelRecord {
                     model_uid: model_uid.clone(),
                     model_type: req.model_type.clone(),
                     model_name: req.model_name.clone(),
                     model_engine: req.model_engine.clone(),
                     model_format: req.model_format.clone(),
                     quantization: req.quantization.clone(),
-                    gpu_indices: committed_gpus,
                     exclusive_gpu: committed_excl,
+                    resolved_venv,
+                    adapter_mode,
+                    require_v420,
                     launch_req: req,
                     metadata,
                     replicas,
                     rr_cursor: AtomicUsize::new(0),
                 };
+                record.sync_metadata_counts();
                 self.models
                     .write()
                     .unwrap()
                     .insert(model_uid.clone(), Arc::new(RwLock::new(record)));
+                self.pending_launches.write().unwrap().remove(&model_uid);
                 self.coordinator.update_progress(
                     &model_uid,
                     1.0,
@@ -281,6 +636,14 @@ impl ReplicaSupervisor {
             }
             Err(err) => {
                 // `guard` drops here -> automatically rolls back UID and GPU reservations!
+                if keep_error_instance {
+                    let mut p = self.pending_launches.write().unwrap();
+                    if let Some(dto) = p.get_mut(&model_uid) {
+                        dto.status = "ERROR".to_string();
+                    }
+                } else {
+                    self.pending_launches.write().unwrap().remove(&model_uid);
+                }
                 self.coordinator.record_event(
                     &model_uid,
                     "ERROR",
@@ -295,141 +658,57 @@ impl ReplicaSupervisor {
         &self,
         model_uid: &str,
         req: &LaunchModelRequest,
-        replica_count: usize,
-        gpu_indices: &[String],
+        gpu_plans: &[ReplicaGpuPlan],
         cancel_flag: &Arc<AtomicBool>,
-    ) -> Result<(Vec<ActiveReplica>, Value), SupervisorError> {
-        let (adapter_mode, require_v420) = if self.allow_test_adapter_overrides {
-            let mode = req
-                .adapter_mode
-                .clone()
-                .unwrap_or_else(|| "model".to_string());
-            let require = req
-                .require_xinference_v420
-                .unwrap_or_else(|| mode != "mock");
-            (mode, require)
-        } else {
-            if req.adapter_mode.is_some() || req.require_xinference_v420 == Some(false) {
-                return Err(SupervisorError::BadRequest(
-                    "Client-supplied `adapter_mode` and disabling `require_xinference_v420` are forbidden."
-                        .to_string(),
-                ));
-            }
-            ("model".to_string(), true)
-        };
+    ) -> Result<(Vec<ActiveReplica>, Value, ResolvedVenv, String, bool), SupervisorError> {
+        let (adapter_mode, require_v420) = self.resolve_adapter_mode(req)?;
         let resolved_venv = self
             .resolve_or_provision_model_venv(model_uid, req, &adapter_mode, cancel_flag)
             .await?;
 
-        let mut replicas: Vec<ActiveReplica> = Vec::with_capacity(replica_count);
+        let mut replicas: Vec<ActiveReplica> = Vec::with_capacity(gpu_plans.len());
         let mut last_meta = json!({});
 
-        for idx in 0..replica_count {
+        for (idx, plan) in gpu_plans.iter().enumerate() {
             if cancel_flag.load(Ordering::SeqCst) {
                 for r in replicas {
                     let _ = r.session.shutdown().await;
                 }
                 return Err(SupervisorError::Cancelled(model_uid.to_string()));
             }
-            let frac = (idx as f64 + 0.2) / (replica_count as f64);
+            let frac = (idx as f64 + 0.2) / (gpu_plans.len() as f64);
             self.coordinator.update_progress(
                 model_uid,
                 frac,
                 "LAUNCHING",
-                &format!("Spawning replica {idx}"),
+                &format!("Spawning replica {}", plan.replica_id),
             );
 
-            let cuda_dev = if gpu_indices.is_empty() {
-                None
-            } else {
-                Some(gpu_indices.join(","))
-            };
-            let mut ipc = self.ipc_config.clone();
-            if let Some(mif) = req.max_in_flight {
-                ipc.max_in_flight = mif.max(1);
-            }
-
-            let mut abi_for_session = self.abi_config.clone();
-            if abi_for_session.xinference_cache_dir.is_none() {
-                abi_for_session.xinference_cache_dir = self.cache_dir.clone();
-            }
-            abi_for_session.writable_cache_dir = Some(self.writable_cache_dir.clone());
-
-            let current_settings = self.system_settings.as_ref().map(|s| s.current());
-            let session = MultiplexedSession::start_with_settings(
-                ReplicaStartOptions {
-                    runtime_id: format!("{model_uid}-r{idx}"),
-                    generation: self.next_generation(),
-                    venv: resolved_venv.clone(),
-                    abi_config: abi_for_session,
-                    xinference_home: self.xinference_home.clone(),
-                    cuda_visible_devices: cuda_dev,
-                    adapter_mode: adapter_mode.clone(),
-                    require_xinference_v420: require_v420,
-                    ipc,
-                },
-                current_settings.as_ref(),
-            )
-            .await;
-
-            let session = match session {
-                Ok(s) => s,
-                Err(e) => {
+            match self
+                .spawn_and_load_single_replica(
+                    model_uid,
+                    req,
+                    plan,
+                    &resolved_venv,
+                    &adapter_mode,
+                    require_v420,
+                    gpu_plans.len(),
+                    idx,
+                    cancel_flag,
+                )
+                .await
+            {
+                Ok((active_rep, meta)) => {
+                    last_meta = meta;
+                    replicas.push(active_rep);
+                }
+                Err(err) => {
                     for r in replicas {
                         let _ = r.session.shutdown().await;
                     }
-                    return Err(SupervisorError::Runtime(e));
+                    return Err(err);
                 }
-            };
-
-            if cancel_flag.load(Ordering::SeqCst) {
-                let _ = session.shutdown().await;
-                for r in replicas {
-                    let _ = r.session.shutdown().await;
-                }
-                return Err(SupervisorError::Cancelled(model_uid.to_string()));
             }
-
-            if adapter_mode != "mock" {
-                self.coordinator.update_progress(
-                    model_uid,
-                    (idx as f64 + 0.5) / (replica_count as f64),
-                    "LOADING",
-                    &format!("Loading model weights in replica {idx}"),
-                );
-                let load_params = self.build_load_model_params(model_uid, req);
-                let load_res = session
-                    .invoke_unary("load_model", load_params, Duration::from_secs(300))
-                    .await;
-                match load_res {
-                    Ok(meta) => {
-                        last_meta = meta;
-                    }
-                    Err(e) => {
-                        let _ = session.shutdown().await;
-                        for r in replicas {
-                            let _ = r.session.shutdown().await;
-                        }
-                        return Err(SupervisorError::Runtime(e));
-                    }
-                }
-            } else {
-                last_meta = json!({
-                    "model_uid": model_uid,
-                    "model_type": req.model_type,
-                    "model_name": req.model_name,
-                    "model_engine": req.model_engine,
-                    "model_format": req.model_format,
-                    "quantization": req.quantization,
-                    "adapter_mode": "mock",
-                });
-            }
-
-            replicas.push(ActiveReplica {
-                replica_id: idx,
-                session,
-                created_at: now_ts(),
-            });
         }
 
         let mut desc = json!({
@@ -439,20 +718,173 @@ impl ReplicaSupervisor {
             "model_format": req.model_format,
             "model_size_in_billions": req.model_size_in_billions,
             "quantization": req.quantization,
-            "replica": replica_count,
+            "replica": replicas.len(),
             "address": "127.0.0.1",
-            "accelerators": gpu_indices,
+            "accelerators": Vec::<String>::new(),
         });
         if let (Some(obj), Some(meta_obj)) = (desc.as_object_mut(), last_meta.as_object()) {
             for (k, v) in meta_obj {
                 obj.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
-        Ok((replicas, desc))
+        Ok((replicas, desc, resolved_venv, adapter_mode, require_v420))
     }
 
-    fn build_load_model_params(&self, model_uid: &str, req: &LaunchModelRequest) -> Value {
-        let mut kwargs = req.extra_kwargs.clone();
+    fn resolve_adapter_mode(&self, req: &LaunchModelRequest) -> Result<(String, bool), SupervisorError> {
+        if self.allow_test_adapter_overrides {
+            let mode = req
+                .adapter_mode
+                .clone()
+                .unwrap_or_else(|| "model".to_string());
+            let require = req
+                .require_xinference_v420
+                .unwrap_or_else(|| mode != "mock");
+            Ok((mode, require))
+        } else {
+            if req.adapter_mode.is_some() || req.require_xinference_v420 == Some(false) {
+                return Err(SupervisorError::BadRequest(
+                    "Client-supplied `adapter_mode` and disabling `require_xinference_v420` are forbidden."
+                        .to_string(),
+                ));
+            }
+            Ok(("model".to_string(), true))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_and_load_single_replica(
+        &self,
+        model_uid: &str,
+        req: &LaunchModelRequest,
+        plan: &ReplicaGpuPlan,
+        resolved_venv: &ResolvedVenv,
+        adapter_mode: &str,
+        require_v420: bool,
+        total_replicas: usize,
+        progress_idx: usize,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<(ActiveReplica, Value), SupervisorError> {
+        let mut ipc = self.ipc_config.clone();
+        if let Some(mif) = req.max_in_flight {
+            ipc.max_in_flight = mif.max(1);
+        }
+
+        let mut abi_for_session = self.abi_config.clone();
+        if abi_for_session.xinference_cache_dir.is_none() {
+            abi_for_session.xinference_cache_dir = self.cache_dir.clone();
+        }
+        abi_for_session.writable_cache_dir = Some(self.writable_cache_dir.clone());
+
+        let current_settings = self.system_settings.as_ref().map(|s| s.current());
+        let start_fut = MultiplexedSession::start_with_settings(
+            ReplicaStartOptions {
+                runtime_id: plan.replica_model_uid.clone(),
+                generation: self.next_generation(),
+                venv: resolved_venv.clone(),
+                abi_config: abi_for_session,
+                xinference_home: self.xinference_home.clone(),
+                cuda_visible_devices: plan.cuda_visible_devices.clone(),
+                adapter_mode: adapter_mode.to_string(),
+                require_xinference_v420: require_v420,
+                ipc,
+            },
+            current_settings.as_ref(),
+        );
+        let session = tokio::select! {
+            res = start_fut => res?,
+            _ = wait_until_cancelled(cancel_flag) => {
+                return Err(SupervisorError::Cancelled(model_uid.to_string()));
+            }
+        };
+
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = session.shutdown().await;
+            return Err(SupervisorError::Cancelled(model_uid.to_string()));
+        }
+
+        let mut merged_kwargs = req.extra_kwargs.clone();
+        for (k, v) in &plan.engine_config {
+            merged_kwargs.insert(k.clone(), v.clone());
+        }
+        let eff_engine = plan
+            .model_engine
+            .clone()
+            .or_else(|| req.model_engine.clone());
+
+        let last_meta = if adapter_mode != "mock" {
+            self.coordinator.update_progress(
+                model_uid,
+                (progress_idx as f64 + 0.5) / (total_replicas.max(1) as f64),
+                "LOADING",
+                &format!("Loading model weights in replica {}", plan.replica_id),
+            );
+            {
+                let mut p = self.pending_launches.write().unwrap();
+                if let Some(dto) = p.get_mut(model_uid) {
+                    dto.status = "LOADING".to_string();
+                }
+            }
+            let load_params =
+                self.build_load_model_params(model_uid, req, eff_engine.as_deref(), &merged_kwargs);
+            match session
+                .invoke_unary("load_model", load_params, Duration::from_secs(300))
+                .await
+            {
+                Ok(meta) => meta,
+                Err(e) => {
+                    let _ = session.shutdown().await;
+                    return Err(SupervisorError::Runtime(e));
+                }
+            }
+        } else {
+            let mut mock_meta = serde_json::Map::new();
+            mock_meta.insert("model_uid".into(), json!(model_uid));
+            mock_meta.insert("model_type".into(), json!(req.model_type));
+            mock_meta.insert("model_name".into(), json!(req.model_name));
+            mock_meta.insert("model_engine".into(), json!(eff_engine));
+            mock_meta.insert("model_format".into(), json!(req.model_format));
+            mock_meta.insert("quantization".into(), json!(req.quantization));
+            mock_meta.insert("adapter_mode".into(), json!("mock"));
+            if req.model_type.eq_ignore_ascii_case("LLM") {
+                let abilities = req
+                    .extra_kwargs
+                    .get("model_ability")
+                    .cloned()
+                    .unwrap_or_else(|| json!(["generate", "chat"]));
+                let ctx_len = req
+                    .extra_kwargs
+                    .get("context_length")
+                    .cloned()
+                    .unwrap_or_else(|| json!(4096));
+                mock_meta.insert("model_ability".into(), abilities);
+                mock_meta.insert("context_length".into(), ctx_len);
+            }
+            Value::Object(mock_meta)
+        };
+
+        let engine_cfg = extract_replica_engine_config(eff_engine.as_deref(), &merged_kwargs);
+        let active_rep = ActiveReplica {
+            replica_id: plan.replica_id,
+            replica_model_uid: plan.replica_model_uid.clone(),
+            replica_uid: plan.replica_uid.clone(),
+            gpu_indices: plan.gpu_indices.clone(),
+            cuda_visible_devices: plan.cuda_visible_devices.clone(),
+            model_engine: eff_engine,
+            engine_config: engine_cfg,
+            session,
+            created_at: now_ts(),
+        };
+        Ok((active_rep, last_meta))
+    }
+
+    fn build_load_model_params(
+        &self,
+        model_uid: &str,
+        req: &LaunchModelRequest,
+        effective_engine: Option<&str>,
+        base_kwargs: &Map<String, Value>,
+    ) -> Value {
+        let mut kwargs = base_kwargs.clone();
         if let Some(ref n_gpu) = req.n_gpu {
             kwargs
                 .entry("n_gpu".to_string())
@@ -465,7 +897,7 @@ impl ReplicaSupervisor {
             "model_uid": model_uid,
             "model_type": req.model_type,
             "model_name": req.model_name,
-            "model_engine": req.model_engine,
+            "model_engine": effective_engine,
             "model_format": req.model_format,
             "model_size_in_billions": req.model_size_in_billions,
             "quantization": req.quantization,
@@ -624,11 +1056,32 @@ impl ReplicaSupervisor {
         adapter_mode: &str,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<ResolvedVenv, SupervisorError> {
+        // Explicit `enable_virtual_env: false` skips per-model v4 venv discovery & creation
+        // and runs in the server fallback base Python environment (`worker.py#L4264`).
+        if req.enable_virtual_env == Some(false) {
+            if let Some(ref fallback) = self.fallback_python_venv {
+                let resolved = ResolvedVenv::resolve(fallback, &self.abi_config, true)
+                    .map_err(|e| SupervisorError::BadRequest(e.to_string()))?;
+                self.validate_resolved_venv(&resolved)?;
+                return Ok(resolved);
+            }
+            return Err(SupervisorError::BadRequest(format!(
+                "enable_virtual_env=false requested for `{}` but no fallback venv is configured",
+                req.model_name
+            )));
+        }
+
         if let Some(resolved) = self.try_resolve_existing_model_venv(req)? {
             return Ok(resolved);
         }
 
-        if self.venv_provisioner.auto_create_enabled() && adapter_mode != "mock" {
+        let should_provision = match req.enable_virtual_env {
+            Some(true) => true,
+            Some(false) => false,
+            None => self.venv_provisioner.auto_create_enabled(),
+        };
+
+        if should_provision && adapter_mode != "mock" {
             self.coordinator.update_progress(
                 model_uid,
                 0.05,
@@ -665,16 +1118,21 @@ impl ReplicaSupervisor {
         &self,
         model_uid: &str,
     ) -> Result<JobShutdownSummary, SupervisorError> {
+        let lock = self.model_lock(model_uid);
+        let _model_guard = lock.lock().await;
+
         let entry = self.models.write().unwrap().remove(model_uid);
         let Some(rec_arc) = entry else {
             return Err(SupervisorError::ModelNotFound(model_uid.to_string()));
         };
+        self.pending_launches.write().unwrap().remove(model_uid);
 
         let (sessions, gpu_indices, exclusive_gpu) = {
             let mut rec = rec_arc.write().unwrap();
+            let gpus = rec.all_gpu_indices();
             let sessions: Vec<Arc<MultiplexedSession>> =
                 rec.replicas.drain(..).map(|r| r.session).collect();
-            (sessions, rec.gpu_indices.clone(), rec.exclusive_gpu)
+            (sessions, gpus, rec.exclusive_gpu)
         };
 
         let mut last_summary = JobShutdownSummary {
@@ -730,6 +1188,17 @@ impl ReplicaSupervisor {
         }
     }
 
+    pub fn instance_status(&self, model_uid: &str) -> Option<String> {
+        if self.models.read().unwrap().contains_key(model_uid) {
+            return Some("READY".to_string());
+        }
+        self.pending_launches
+            .read()
+            .unwrap()
+            .get(model_uid)
+            .map(|dto| dto.status.clone())
+    }
+
     pub fn list_models(&self) -> HashMap<String, Value> {
         let guard = self.models.read().unwrap();
         let mut out = HashMap::new();
@@ -750,24 +1219,34 @@ impl ReplicaSupervisor {
     }
 
     pub fn list_instances(&self) -> Vec<ModelInstanceDto> {
-        let guard = self.models.read().unwrap();
-        guard
-            .values()
-            .map(|rec_arc| {
+        let mut items: HashMap<String, ModelInstanceDto> = HashMap::new();
+        {
+            let guard = self.models.read().unwrap();
+            for rec_arc in guard.values() {
                 let rec = rec_arc.read().unwrap();
-                ModelInstanceDto {
-                    model_uid: rec.model_uid.clone(),
-                    model_name: rec.model_name.clone(),
-                    model_type: rec.model_type.clone(),
-                    model_engine: rec.model_engine.clone(),
-                    model_format: rec.model_format.clone(),
-                    quantization: rec.quantization.clone(),
-                    replica: rec.replicas.len(),
-                    status: "READY".to_string(),
-                    pids: rec.replicas.iter().map(|r| r.session.child_pid()).collect(),
-                }
-            })
-            .collect()
+                items.insert(
+                    rec.model_uid.clone(),
+                    ModelInstanceDto {
+                        model_uid: rec.model_uid.clone(),
+                        model_name: rec.model_name.clone(),
+                        model_type: rec.model_type.clone(),
+                        model_engine: rec.model_engine.clone(),
+                        model_format: rec.model_format.clone(),
+                        quantization: rec.quantization.clone(),
+                        replica: rec.replicas.len(),
+                        status: "READY".to_string(),
+                        pids: rec.replicas.iter().map(|r| r.session.child_pid()).collect(),
+                    },
+                );
+            }
+        }
+        {
+            let pending = self.pending_launches.read().unwrap();
+            for (uid, dto) in pending.iter() {
+                items.entry(uid.clone()).or_insert_with(|| dto.clone());
+            }
+        }
+        items.into_values().collect()
     }
 
     pub fn get_progress(&self, model_uid: &str) -> Result<LaunchProgressSnapshot, SupervisorError> {
@@ -778,6 +1257,94 @@ impl ReplicaSupervisor {
 
     pub fn get_sdapi_progress(&self, request_id: &str) -> Option<f64> {
         self.sdapi_requests.progress(request_id)
+    }
+
+    pub fn get_request_progress(&self, request_id: &str) -> Option<RequestProgressSnapshot> {
+        self.sdapi_requests.progress_snapshot(request_id)
+    }
+
+    pub async fn invoke_tracked_request(
+        &self,
+        model_uid: &str,
+        expected_type: Option<&str>,
+        request_id: Option<&str>,
+        method: &str,
+        params: Value,
+        wait: Duration,
+    ) -> Result<Value, SupervisorError> {
+        let (session, _) = self.pick_session(model_uid, expected_type)?;
+        self.sdapi_requests
+            .invoke(session, model_uid, request_id, method, params, wait)
+            .await
+    }
+
+    pub async fn abort_request(
+        &self,
+        model_uid: &str,
+        request_id: &str,
+    ) -> Result<&'static str, SupervisorError> {
+        if !self.models.read().unwrap().contains_key(model_uid) {
+            return Err(SupervisorError::ModelNotFound(model_uid.to_string()));
+        }
+        Ok(self.sdapi_requests.abort(model_uid, request_id).await?)
+    }
+
+    pub async fn get_model_runtime(&self, model_uid: &str) -> Result<Value, SupervisorError> {
+        let targets: Vec<(String, Arc<MultiplexedSession>)> = {
+            let guard = self.models.read().unwrap();
+            let rec_arc = guard
+                .get(model_uid)
+                .ok_or_else(|| SupervisorError::ModelNotFound(model_uid.to_string()))?;
+            let rec = rec_arc.read().unwrap();
+            rec.replicas
+                .iter()
+                .map(|r| (r.replica_model_uid.clone(), r.session.clone()))
+                .collect()
+        };
+        let expected_uids: Vec<String> = targets.iter().map(|(u, _)| u.clone()).collect();
+        let probe_futures = targets.into_iter().map(|(rep_uid, sess)| async move {
+            let len = sess
+                .invoke_unary("get_runtime_context_length", json!({}), Duration::from_secs(3))
+                .await
+                .ok()
+                .and_then(|v| v.get("runtime_context_length").and_then(Value::as_i64))
+                .filter(|&n| n > 0);
+            (rep_uid, len)
+        });
+        let probed: Vec<(String, Option<i64>)> = futures_util::future::join_all(probe_futures).await;
+
+        let current_uids: Option<Vec<String>> = {
+            let guard = self.models.read().unwrap();
+            guard.get(model_uid).map(|r| {
+                r.read()
+                    .unwrap()
+                    .replicas
+                    .iter()
+                    .map(|rep| rep.replica_model_uid.clone())
+                    .collect()
+            })
+        };
+        let topology_stable = current_uids.as_ref() == Some(&expected_uids);
+        let runtime_context_length: Option<i64> =
+            if topology_stable && !probed.is_empty() && probed.iter().all(|(_, v)| v.is_some()) {
+                probed.iter().filter_map(|(_, v)| *v).min()
+            } else {
+                None
+            };
+        let replicas: Vec<Value> = probed
+            .into_iter()
+            .map(|(rep_uid, len)| {
+                json!({
+                    "replica_uid": rep_uid,
+                    "runtime_context_length": len,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "model_uid": model_uid,
+            "runtime_context_length": runtime_context_length,
+            "replicas": replicas,
+        }))
     }
 
     pub async fn invoke_sdapi_generation(
@@ -825,7 +1392,10 @@ impl ReplicaSupervisor {
             .iter()
             .map(|r| ReplicaInfoDto {
                 replica_id: r.replica_id,
-                runtime_id: r.session.runtime_id().to_string(),
+                replica_model_uid: r.replica_model_uid.clone(),
+                replica_uid: r.replica_uid.clone(),
+                accelerators: r.gpu_indices.clone(),
+                gpu_idx: r.gpu_indices.clone(),
                 generation: r.session.generation(),
                 pid: r.session.child_pid(),
                 status: if r.session.invalidation_reason().is_some() {
@@ -838,40 +1408,608 @@ impl ReplicaSupervisor {
             .collect())
     }
 
-    pub async fn reload_model(&self, model_uid: &str) -> Result<Value, SupervisorError> {
-        let req = {
+    /// Add `req.replica` online replicas to an active model (rollback-safe on multi-replica failure).
+    pub async fn add_replicas(
+        &self,
+        model_uid: &str,
+        req: AddReplicaRequest,
+        worker_address: &str,
+    ) -> Result<Value, SupervisorError> {
+        let lock = self.model_lock(model_uid);
+        let _model_guard = lock.lock().await;
+
+        if self.reload_tasks.lock().unwrap().contains(model_uid) {
+            return Err(SupervisorError::Conflict(
+                "Model reload is in progress; cannot scale replicas".to_string(),
+            ));
+        }
+
+        let (
+            mut base_launch_req,
+            resolved_venv,
+            adapter_mode,
+            require_v420,
+            exclusive_gpu,
+            next_id,
+            existing_uids,
+        ) = {
             let guard = self.models.read().unwrap();
             let rec_arc = guard
                 .get(model_uid)
-                .ok_or_else(|| SupervisorError::ModelNotFound(model_uid.to_string()))?;
-            let r = rec_arc.read().unwrap().launch_req.clone();
-            r
-        };
-        self.reload_status.lock().unwrap().insert(
-            model_uid.to_string(),
-            json!({ "status": "reloading", "model_uid": model_uid }),
-        );
-        self.terminate_model(model_uid).await?;
-        let mut reload_req = req;
-        reload_req.model_uid = Some(model_uid.to_string());
-        match self.launch_model(reload_req).await {
-            Ok(_) => {
-                let st = json!({ "status": "completed", "model_uid": model_uid });
-                self.reload_status
-                    .lock()
-                    .unwrap()
-                    .insert(model_uid.to_string(), st.clone());
-                Ok(st)
+                .ok_or_else(|| SupervisorError::BadRequest(format!("Model `{model_uid}` not found")))?;
+            let rec = rec_arc.read().unwrap();
+            if rec.replicas.is_empty() {
+                return Err(SupervisorError::BadRequest(format!(
+                    "No active replicas for model `{model_uid}`"
+                )));
             }
-            Err(e) => {
-                let st = json!({ "status": "failed", "model_uid": model_uid, "error": e.to_string() });
-                self.reload_status
-                    .lock()
-                    .unwrap()
-                    .insert(model_uid.to_string(), st);
-                Err(e)
+            let max_id = rec.replicas.iter().map(|r| r.replica_id).max().unwrap_or(0);
+            let existing_uids: HashSet<String> =
+                rec.replicas.iter().map(|r| r.replica_uid.clone()).collect();
+            (
+                rec.launch_req.clone(),
+                rec.resolved_venv.clone(),
+                rec.adapter_mode.clone(),
+                rec.require_v420,
+                rec.exclusive_gpu,
+                max_id + 1,
+                existing_uids,
+            )
+        };
+
+        if let Some(ref eng) = req.model_engine {
+            base_launch_req.model_engine = Some(eng.clone());
+        }
+        if let Some(ref ng) = req.n_gpu {
+            base_launch_req.n_gpu = Some(ng.clone());
+        }
+
+        let host_gpus = self.effective_host_gpus();
+        let plans = plan_replica_gpus(
+            model_uid,
+            req.replica,
+            next_id,
+            req.n_gpu.as_ref(),
+            None,
+            req.replica_config.as_ref(),
+            true, // Online replica scale normalizes n_gpu=0 to CPU-only matching supervisor.py#L5970
+            &host_gpus,
+            &existing_uids,
+            &self.coordinator,
+        )?;
+        let new_gpus: Vec<String> = plans
+            .iter()
+            .flat_map(|p| p.gpu_indices.iter().cloned())
+            .collect();
+
+        self.coordinator
+            .reserve_gpus_for_existing(model_uid, &new_gpus, exclusive_gpu)
+            .map_err(SupervisorError::Conflict)?;
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let mut added: Vec<ActiveReplica> = Vec::with_capacity(plans.len());
+        for (idx, plan) in plans.iter().enumerate() {
+            match self
+                .spawn_and_load_single_replica(
+                    model_uid,
+                    &base_launch_req,
+                    plan,
+                    &resolved_venv,
+                    &adapter_mode,
+                    require_v420,
+                    plans.len(),
+                    idx,
+                    &cancel_flag,
+                )
+                .await
+            {
+                Ok((rep, _)) => added.push(rep),
+                Err(err) => {
+                    for prev in added.into_iter().rev() {
+                        let _ = prev
+                            .session
+                            .invoke_unary("unload_model", json!({}), Duration::from_secs(5))
+                            .await;
+                        let _ = prev.session.shutdown().await;
+                    }
+                    self.coordinator
+                        .release_gpu_slice(model_uid, &new_gpus, exclusive_gpu);
+                    return Err(err);
+                }
             }
         }
+
+        let items: Vec<Value> = added
+            .iter()
+            .map(|r| {
+                json!({
+                    "replica_id": r.replica_id,
+                    "replica_model_uid": r.replica_model_uid,
+                    "replica_uid": r.replica_uid,
+                    "worker_address": worker_address,
+                })
+            })
+            .collect();
+
+        let maybe_rec = self.models.read().unwrap().get(model_uid).cloned();
+        if let Some(rec_arc) = maybe_rec {
+            let mut rec = rec_arc.write().unwrap();
+            rec.replicas.extend(added);
+            rec.sync_metadata_counts();
+        } else {
+            for prev in added.into_iter().rev() {
+                let _ = prev.session.shutdown().await;
+            }
+            self.coordinator
+                .release_gpu_slice(model_uid, &new_gpus, exclusive_gpu);
+            return Err(SupervisorError::BadRequest(format!(
+                "Model `{model_uid}` was terminated while scaling"
+            )));
+        }
+
+        if items.len() == 1 {
+            Ok(items.into_iter().next().unwrap())
+        } else {
+            Ok(json!({
+                "replica": items.len(),
+                "replicas": items,
+            }))
+        }
+    }
+
+    /// Remove a single replica by `replica_id`; if `remaining_replicas == 0`, terminates model entry.
+    pub async fn remove_replica(
+        &self,
+        model_uid: &str,
+        replica_id: usize,
+    ) -> Result<usize, SupervisorError> {
+        let lock = self.model_lock(model_uid);
+        let _model_guard = lock.lock().await;
+
+        if self.reload_tasks.lock().unwrap().contains(model_uid) {
+            return Err(SupervisorError::Conflict(
+                "Model reload is in progress; cannot remove replica".to_string(),
+            ));
+        }
+
+        let (removed_rep, remaining, exclusive_gpu) = {
+            let mut models_guard = self.models.write().unwrap();
+            let rec_arc = models_guard
+                .get(model_uid)
+                .ok_or_else(|| SupervisorError::BadRequest(format!("Model `{model_uid}` not found")))?
+                .clone();
+            let mut rec = rec_arc.write().unwrap();
+            let Some(pos) = rec.replicas.iter().position(|r| r.replica_id == replica_id) else {
+                return Err(SupervisorError::BadRequest(format!(
+                    "Replica `{replica_id}` not found for model `{model_uid}`"
+                )));
+            };
+            let removed = rec.replicas.remove(pos);
+            let remaining = rec.replicas.len();
+            let excl = rec.exclusive_gpu;
+            if remaining == 0 {
+                drop(rec);
+                models_guard.remove(model_uid);
+            } else {
+                rec.sync_metadata_counts();
+            }
+            (removed, remaining, excl)
+        };
+
+        let _ = removed_rep
+            .session
+            .invoke_unary("unload_model", json!({}), Duration::from_secs(5))
+            .await;
+        let _ = removed_rep.session.shutdown().await;
+
+        if remaining == 0 {
+            self.coordinator
+                .release_committed(model_uid, &removed_rep.gpu_indices, exclusive_gpu);
+            self.pending_launches.write().unwrap().remove(model_uid);
+        } else {
+            self.coordinator
+                .release_gpu_slice(model_uid, &removed_rep.gpu_indices, exclusive_gpu);
+        }
+        Ok(remaining)
+    }
+
+    pub fn get_reload_config(&self, model_uid: &str) -> Result<Value, SupervisorError> {
+        let guard = self.models.read().unwrap();
+        let rec_arc = guard
+            .get(model_uid)
+            .ok_or_else(|| SupervisorError::BadRequest(format!("Model `{model_uid}` not found")))?;
+        let rec = rec_arc.read().unwrap();
+        let rep_rows: Vec<(String, Map<String, Value>)> = rec
+            .replicas
+            .iter()
+            .map(|r| (r.replica_model_uid.clone(), r.engine_config.clone()))
+            .collect();
+        Ok(build_reload_config_response(
+            rec.model_engine.as_deref(),
+            &rep_rows,
+        ))
+    }
+
+    /// Start async rolling parameter reload (returning 202 payload with `operation_id`).
+    /// Branches between in-place drain/apply (`reasoning_content`) and per-replica generation
+    /// replacement with automatic preservation/restoration of old healthy replicas on failure.
+    pub async fn start_reload_model(
+        self: &Arc<Self>,
+        model_uid: &str,
+        body: &Value,
+        history: Option<Arc<LaunchHistoryStore>>,
+    ) -> Result<Value, SupervisorError> {
+        if self.reload_tasks.lock().unwrap().contains(model_uid) {
+            return Err(SupervisorError::Conflict(
+                "This model already has a reload in progress".to_string(),
+            ));
+        }
+
+        let model_lock = self.model_lock(model_uid);
+        let _model_guard = model_lock.lock().await;
+
+        if self.reload_tasks.lock().unwrap().contains(model_uid) {
+            return Err(SupervisorError::Conflict(
+                "This model already has a reload in progress".to_string(),
+            ));
+        }
+
+        #[derive(Clone)]
+        struct ReplicaReloadSnapshot {
+            replica_id: usize,
+            replica_model_uid: String,
+            replica_uid: String,
+            gpu_indices: Vec<String>,
+            cuda_visible_devices: Option<String>,
+            model_engine: Option<String>,
+            engine_config: Map<String, Value>,
+            session: Arc<MultiplexedSession>,
+        }
+
+        let (
+            model_engine,
+            mut base_launch_req,
+            resolved_venv,
+            adapter_mode,
+            require_v420,
+            snapshots,
+        ) = {
+            let guard = self.models.read().unwrap();
+            let rec_arc = guard.get(model_uid).ok_or_else(|| {
+                SupervisorError::BadRequest(format!("Model not found: {model_uid}"))
+            })?;
+            let rec = rec_arc.read().unwrap();
+            if rec.replicas.is_empty() {
+                return Err(SupervisorError::BadRequest(format!(
+                    "No active replicas for model: {model_uid}"
+                )));
+            }
+            for rep in &rec.replicas {
+                if !rep.session.is_healthy() {
+                    return Err(SupervisorError::ServiceUnavailable(format!(
+                        "Replica `{}` is not ready for reload",
+                        rep.replica_model_uid
+                    )));
+                }
+            }
+            let snaps: Vec<ReplicaReloadSnapshot> = rec
+                .replicas
+                .iter()
+                .map(|r| ReplicaReloadSnapshot {
+                    replica_id: r.replica_id,
+                    replica_model_uid: r.replica_model_uid.clone(),
+                    replica_uid: r.replica_uid.clone(),
+                    gpu_indices: r.gpu_indices.clone(),
+                    cuda_visible_devices: r.cuda_visible_devices.clone(),
+                    model_engine: r.model_engine.clone(),
+                    engine_config: r.engine_config.clone(),
+                    session: r.session.clone(),
+                })
+                .collect();
+            (
+                rec.model_engine.clone(),
+                rec.launch_req.clone(),
+                rec.resolved_venv.clone(),
+                rec.adapter_mode.clone(),
+                rec.require_v420,
+                snaps,
+            )
+        };
+
+        let validated = validate_reload_payload(model_engine.as_deref(), body)?;
+
+        let mut rand_bytes = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut rand_bytes);
+        let op_id = hex::encode(rand_bytes);
+        let initial_replicas: Vec<Value> = snapshots
+            .iter()
+            .map(|s| {
+                json!({
+                    "replica_uid": s.replica_model_uid,
+                    "status": "queued",
+                    "stage": "queued",
+                })
+            })
+            .collect();
+        let initial_status = json!({
+            "operation_id": op_id,
+            "model_uid": model_uid,
+            "status": "reloading",
+            "stage": "queued",
+            "started_at": now_ts(),
+            "weights_reused": false,
+            "completed_replicas": 0,
+            "replica_count": snapshots.len(),
+            "replicas": initial_replicas,
+        });
+
+        self.reload_tasks
+            .lock()
+            .unwrap()
+            .insert(model_uid.to_string());
+        self.reload_status
+            .lock()
+            .unwrap()
+            .insert(model_uid.to_string(), initial_status.clone());
+
+        let sup = Arc::clone(self);
+        let uid = model_uid.to_string();
+        let expected_uids: Vec<String> = snapshots
+            .iter()
+            .map(|s| s.replica_model_uid.clone())
+            .collect();
+
+        let spawned_status = initial_status.clone();
+        tokio::spawn(async move {
+            let mut st_map = spawned_status
+                .as_object()
+                .cloned()
+                .unwrap_or_else(Map::new);
+            let mut any_error = false;
+            let patch = validated.model_config.clone();
+            for (k, v) in &patch {
+                base_launch_req.extra_kwargs.insert(k.clone(), v.clone());
+            }
+
+            for (idx, snap) in snapshots.iter().enumerate() {
+                // Verify active topology matches before touching next replica
+                let current_uids: Option<Vec<String>> = {
+                    let g = sup.models.read().unwrap();
+                    g.get(&uid).map(|r| {
+                        r.read()
+                            .unwrap()
+                            .replicas
+                            .iter()
+                            .map(|rep| rep.replica_model_uid.clone())
+                            .collect()
+                    })
+                };
+                if current_uids.as_ref() != Some(&expected_uids) {
+                    st_map.insert("status".into(), json!("error"));
+                    st_map.insert("stage".into(), json!("error"));
+                    st_map.insert(
+                        "error".into(),
+                        json!("Model placement changed during reload"),
+                    );
+                    any_error = true;
+                    break;
+                }
+
+                let stage_str = if validated.is_hot_only {
+                    "draining"
+                } else {
+                    "loading"
+                };
+                if let Some(reps) = st_map.get_mut("replicas").and_then(Value::as_array_mut) {
+                    if let Some(row) = reps[idx].as_object_mut() {
+                        row.insert("status".into(), json!("reloading"));
+                        row.insert("stage".into(), json!(stage_str));
+                        row.insert("started_at".into(), json!(now_ts()));
+                    }
+                }
+                st_map.insert("stage".into(), json!(stage_str));
+                st_map.insert("current_replica".into(), json!(snap.replica_model_uid));
+                sup.reload_status
+                    .lock()
+                    .unwrap()
+                    .insert(uid.clone(), Value::Object(st_map.clone()));
+
+                let mut replica_ok = false;
+                let mut replica_err = String::new();
+                let mut replica_restored = false;
+                let mut weights_reused = false;
+
+                if validated.is_hot_only {
+                    let params = json!({
+                        "model_config": patch,
+                        "drain_timeout": validated.drain_timeout,
+                    });
+                    let timeout_dur = Duration::from_secs_f64(validated.drain_timeout.max(1.0));
+                    match snap
+                        .session
+                        .invoke_unary("apply_hot_reload_config", params, timeout_dur)
+                        .await
+                    {
+                        Ok(res) => {
+                            weights_reused = res
+                                .get("weights_reused")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true);
+                            replica_ok = true;
+                            let g = sup.models.read().unwrap();
+                            if let Some(rec_arc) = g.get(&uid) {
+                                let mut rec = rec_arc.write().unwrap();
+                                if let Some(rep) = rec
+                                    .replicas
+                                    .iter_mut()
+                                    .find(|r| r.replica_model_uid == snap.replica_model_uid)
+                                {
+                                    for (k, v) in &patch {
+                                        rep.engine_config.insert(k.clone(), v.clone());
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            replica_err = e.to_string();
+                            replica_restored = snap.session.is_healthy();
+                        }
+                    }
+                } else {
+                    let mut rep_req = base_launch_req.clone();
+                    let mut rep_cfg = snap.engine_config.clone();
+                    for (k, v) in &patch {
+                        rep_cfg.insert(k.clone(), v.clone());
+                        rep_req.extra_kwargs.insert(k.clone(), v.clone());
+                    }
+                    let plan = ReplicaGpuPlan {
+                        replica_id: snap.replica_id,
+                        replica_model_uid: snap.replica_model_uid.clone(),
+                        replica_uid: snap.replica_uid.clone(),
+                        gpu_indices: snap.gpu_indices.clone(),
+                        cuda_visible_devices: snap.cuda_visible_devices.clone(),
+                        model_engine: snap.model_engine.clone(),
+                        engine_config: rep_cfg,
+                    };
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    match sup
+                        .resolve_or_provision_model_venv(&uid, &rep_req, &adapter_mode, &cancel_flag)
+                        .await
+                    {
+                        Ok(new_venv) => {
+                            let venv_to_use = new_venv;
+                            match sup
+                                .spawn_and_load_single_replica(
+                                    &uid,
+                                    &rep_req,
+                                    &plan,
+                                    &venv_to_use,
+                                    &adapter_mode,
+                                    require_v420,
+                                    snapshots.len(),
+                                    idx,
+                                    &cancel_flag,
+                                )
+                                .await
+                            {
+                                Ok((new_rep, _meta)) => {
+                                    enum SwapOutcome {
+                                        Swapped(Arc<MultiplexedSession>),
+                                        MissingModel(ActiveReplica),
+                                        MissingReplica(ActiveReplica),
+                                    }
+                                    let outcome = {
+                                        let g = sup.models.read().unwrap();
+                                        if let Some(rec_arc) = g.get(&uid) {
+                                            let mut rec = rec_arc.write().unwrap();
+                                            if let Some(slot) = rec
+                                                .replicas
+                                                .iter_mut()
+                                                .find(|r| r.replica_model_uid == snap.replica_model_uid)
+                                            {
+                                                let old = slot.session.clone();
+                                                *slot = new_rep;
+                                                SwapOutcome::Swapped(old)
+                                            } else {
+                                                SwapOutcome::MissingReplica(new_rep)
+                                            }
+                                        } else {
+                                            SwapOutcome::MissingModel(new_rep)
+                                        }
+                                    };
+                                    match outcome {
+                                        SwapOutcome::Swapped(old) => {
+                                            let _ = old
+                                                .invoke_unary(
+                                                    "unload_model",
+                                                    json!({}),
+                                                    Duration::from_secs(5),
+                                                )
+                                                .await;
+                                            let _ = old.shutdown().await;
+                                            replica_ok = true;
+                                        }
+                                        SwapOutcome::MissingModel(new_rep) => {
+                                            replica_err =
+                                                "Model was terminated during reload".into();
+                                            let _ = new_rep.session.shutdown().await;
+                                        }
+                                        SwapOutcome::MissingReplica(new_rep) => {
+                                            replica_err =
+                                                "Model replica disappeared during reload".into();
+                                            let _ = new_rep.session.shutdown().await;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    replica_err = e.to_string();
+                                    // Existing replica stays alive and serving!
+                                    replica_restored = snap.session.is_healthy();
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            replica_err = e.to_string();
+                            replica_restored = snap.session.is_healthy();
+                        }
+                    }
+                    let _ = resolved_venv;
+                }
+
+                if let Some(reps) = st_map.get_mut("replicas").and_then(Value::as_array_mut) {
+                    if let Some(row) = reps[idx].as_object_mut() {
+                        if replica_ok {
+                            row.insert("status".into(), json!("ready"));
+                            row.insert("stage".into(), json!("ready"));
+                            row.insert("weights_reused".into(), json!(weights_reused));
+                            row.insert("finished_at".into(), json!(now_ts()));
+                        } else {
+                            row.insert("status".into(), json!("error"));
+                            row.insert("stage".into(), json!("error"));
+                            row.insert("error".into(), json!(replica_err));
+                            row.insert("restored".into(), json!(replica_restored));
+                            any_error = true;
+                        }
+                    }
+                }
+                update_reload_progress_fields(&mut st_map, !any_error);
+                sup.reload_status
+                    .lock()
+                    .unwrap()
+                    .insert(uid.clone(), Value::Object(st_map.clone()));
+                if any_error {
+                    break;
+                }
+            }
+
+            if !any_error {
+                let g = sup.models.read().unwrap();
+                if let Some(rec_arc) = g.get(&uid) {
+                    let mut rec = rec_arc.write().unwrap();
+                    for (k, v) in &patch {
+                        rec.launch_req.extra_kwargs.insert(k.clone(), v.clone());
+                    }
+                }
+                drop(g);
+                if let Some(hist) = history {
+                    let _ = hist.update_autostart_launch_config(&uid, &patch);
+                }
+                st_map.insert("status".into(), json!("ready"));
+                st_map.insert("stage".into(), json!("ready"));
+            } else {
+                st_map.insert("status".into(), json!("error"));
+                st_map.insert("stage".into(), json!("error"));
+            }
+            st_map.insert("finished_at".into(), json!(now_ts()));
+            update_reload_progress_fields(&mut st_map, false);
+            sup.reload_status
+                .lock()
+                .unwrap()
+                .insert(uid.clone(), Value::Object(st_map));
+            sup.reload_tasks.lock().unwrap().remove(&uid);
+        });
+
+        Ok(initial_status)
     }
 
     pub fn get_reload_status(&self, model_uid: &str) -> Value {
@@ -880,7 +2018,7 @@ impl ReplicaSupervisor {
             .unwrap()
             .get(model_uid)
             .cloned()
-            .unwrap_or_else(|| json!({ "status": "idle", "model_uid": model_uid }))
+            .unwrap_or_else(|| json!({ "status": "idle" }))
     }
 
     pub fn pick_session(
@@ -939,28 +2077,6 @@ fn pick_latest_python_subdir(engine_dir: &Path) -> Option<PathBuf> {
     dirs.pop()
 }
 
-fn parse_gpu_indices(gpu_idx: Option<&Value>) -> Vec<String> {
-    match gpu_idx {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Number(n)) => vec![n.to_string()],
-        Some(Value::String(s)) => s
-            .split(',')
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(String::from)
-            .collect(),
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|v| match v {
-                Value::Number(n) => Some(n.to_string()),
-                Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 pub(crate) fn validate_path_segment(label: &str, value: &str) -> Result<(), SupervisorError> {
     if value.is_empty()
         || value == "."
@@ -979,6 +2095,12 @@ fn now_ts() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+async fn wait_until_cancelled(flag: &AtomicBool) {
+    while !flag.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 #[cfg(test)]
@@ -1019,9 +2141,11 @@ mod tests {
             replica: None,
             n_gpu: None,
             gpu_idx: None,
+            replica_config: None,
             download_hub: None,
             model_path: None,
             virtual_env_dir: Some(rogue_venv.to_string_lossy().into_owned()),
+            enable_virtual_env: None,
             adapter_mode: None,
             require_xinference_v420: None,
             max_in_flight: None,
@@ -1089,9 +2213,11 @@ mod tests {
             replica: None,
             n_gpu: None,
             gpu_idx: None,
+            replica_config: None,
             download_hub: None,
             model_path: None,
             virtual_env_dir: None,
+            enable_virtual_env: None,
             adapter_mode: None,
             require_xinference_v420: None,
             max_in_flight: None,
@@ -1151,9 +2277,11 @@ mod tests {
             replica: None,
             n_gpu: None,
             gpu_idx: None,
+            replica_config: None,
             download_hub: None,
             model_path: None,
             virtual_env_dir: None,
+            enable_virtual_env: None,
             adapter_mode: Some("mock".to_string()),
             require_xinference_v420: None,
             max_in_flight: None,

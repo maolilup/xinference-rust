@@ -196,22 +196,7 @@ impl AuthFacade {
         }
     }
 
-    pub fn login(&self, username: &str, password: &str) -> Result<LoginResponse, AuthError> {
-        let user = self
-            .db
-            .get_user_by_username(username, "local")?
-            .filter(|u| u.enabled)
-            .ok_or_else(|| AuthError::Unauthorized("Incorrect username or password".into()))?;
-        let Some(ref hash) = user.password_hash else {
-            return Err(AuthError::Unauthorized(
-                "Incorrect username or password".into(),
-            ));
-        };
-        if !verify_password(password, hash) {
-            return Err(AuthError::Unauthorized(
-                "Incorrect username or password".into(),
-            ));
-        }
+    fn issue_tokens_for_user(&self, user: &UserRecord) -> Result<LoginResponse, AuthError> {
         let access_token = self
             .jwt
             .mint(user.id, &user.username, &user.permissions, user.token_version)
@@ -230,7 +215,7 @@ impl AuthFacade {
         )?;
         if issued.is_none() {
             return Err(AuthError::Unauthorized(
-                "Incorrect username or password".into(),
+                "Could not issue credentials for user".into(),
             ));
         }
         Ok(LoginResponse {
@@ -239,6 +224,54 @@ impl AuthFacade {
             token_type: "bearer".to_string(),
             must_change_password: user.must_change_password.then_some(true),
         })
+    }
+
+    pub fn login(&self, username: &str, password: &str) -> Result<LoginResponse, AuthError> {
+        let user = self
+            .db
+            .get_user_by_username(username, "local")?
+            .filter(|u| u.enabled)
+            .ok_or_else(|| AuthError::Unauthorized("Incorrect username or password".into()))?;
+        let Some(ref hash) = user.password_hash else {
+            return Err(AuthError::Unauthorized(
+                "Incorrect username or password".into(),
+            ));
+        };
+        if !verify_password(password, hash) {
+            return Err(AuthError::Unauthorized(
+                "Incorrect username or password".into(),
+            ));
+        }
+        self.issue_tokens_for_user(&user)
+    }
+
+    /// Authenticate or auto-provision an OIDC user matching `xinference/api/oauth2/advanced/oidc.py`.
+    pub fn login_or_provision_oidc(
+        &self,
+        sub: &str,
+        preferred_username: &str,
+    ) -> Result<LoginResponse, AuthError> {
+        let existing = self.db.get_user_by_oidc_sub(sub)?;
+        let user = match existing {
+            Some(u) => u,
+            None => {
+                let default_perms = vec!["models:list".to_string()];
+                match self
+                    .db
+                    .create_oidc_user(preferred_username, sub, &default_perms)
+                {
+                    Ok(u) => u,
+                    Err(create_err) => match self.db.get_user_by_oidc_sub(sub)? {
+                        Some(u) => u,
+                        None => return Err(create_err.into()),
+                    },
+                }
+            }
+        };
+        if !user.enabled {
+            return Err(AuthError::Forbidden("User account is disabled".into()));
+        }
+        self.issue_tokens_for_user(&user)
     }
 
     pub fn refresh_access_token(&self, refresh_token: &str) -> Result<LoginResponse, AuthError> {

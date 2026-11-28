@@ -1,7 +1,10 @@
+pub mod autostart_scheduler;
 pub mod download_manager;
 pub mod dual_channel_session;
+pub mod gpu_allocator;
 pub mod hello_validator;
 pub mod maintenance_service;
+pub mod model_reload;
 pub mod multiplexed_session;
 pub mod replica_supervisor;
 pub mod resource_reservation;
@@ -9,16 +12,20 @@ mod sdapi_requests;
 pub mod supervisor_facade;
 pub mod venv_provisioner;
 
+pub use autostart_scheduler::AutostartScheduler;
 pub use download_manager::{DownloadManager, DownloadManagerError, DownloadWorkerConfig};
 pub use dual_channel_session::{DualChannelSession, ReplicaStartOptions, RuntimeError};
+pub use gpu_allocator::{detect_host_gpu_indices, plan_replica_gpus, ReplicaGpuPlan};
 pub use hello_validator::{validate_hello, HelloExpectation, HelloValidationError};
 pub use maintenance_service::{MaintenanceError, MaintenanceService};
 pub use multiplexed_session::{MultiplexedSession, MultiplexedStream, StreamEvent};
 pub use replica_supervisor::{
-    LaunchModelRequest, ModelInstanceDto, ReplicaInfoDto, ReplicaSupervisor, SupervisorError,
+    AddReplicaRequest, LaunchModelRequest, ModelInstanceDto, ReplicaInfoDto, ReplicaSupervisor,
+    SupervisorError,
 };
 pub use resource_reservation::{
     LaunchProgressSnapshot, ModelEventRecord, ReservationGuard, ResourceCoordinator,
     ResourceReservationRequest,
 };
+pub use sdapi_requests::RequestProgressSnapshot;
 pub use supervisor_facade::{ReplicaSummary, RuntimeSupervisor};

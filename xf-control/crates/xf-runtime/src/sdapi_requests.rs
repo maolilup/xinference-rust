@@ -2,6 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::{MultiplexedSession, RuntimeError, StreamEvent, SupervisorError};
@@ -9,6 +10,13 @@ use crate::{MultiplexedSession, RuntimeError, StreamEvent, SupervisorError};
 const DEFAULT_PROGRESS_RETENTION: Duration = Duration::from_secs(300);
 const MAX_RETAINED_REQUESTS: usize = 4096;
 const MAX_RETAINED_ID_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RequestProgressSnapshot {
+    pub progress: f64,
+    pub elapsed_seconds: f64,
+    pub eta_seconds: Option<f64>,
+}
 
 struct Invocation {
     session: Arc<MultiplexedSession>,
@@ -19,13 +27,25 @@ struct Invocation {
 struct ActiveRequest {
     model_uid: String,
     progress: f64,
+    started_at: Instant,
+    last_progress_at: Instant,
+    progress_samples: usize,
+    last_progress_interval: f64,
+    seconds_per_progress: Option<f64>,
     invocation: Option<Invocation>,
+}
+
+#[derive(Clone)]
+struct FinishedRequest {
+    model_uid: String,
+    progress: f64,
+    elapsed_seconds: f64,
 }
 
 #[derive(Default)]
 struct RequestState {
     active: HashMap<Arc<str>, ActiveRequest>,
-    finished: HashMap<Arc<str>, f64>,
+    finished: HashMap<Arc<str>, FinishedRequest>,
     finished_order: VecDeque<(Instant, Arc<str>)>,
     finished_id_bytes: usize,
 }
@@ -54,7 +74,41 @@ impl SdapiRequests {
         if let Some(active) = state.active.get(request_id) {
             return active.invocation.as_ref().map(|_| active.progress);
         }
-        state.finished.get(request_id).copied()
+        state.finished.get(request_id).map(|f| f.progress)
+    }
+
+    pub(crate) fn progress_snapshot(&self, request_id: &str) -> Option<RequestProgressSnapshot> {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        state.prune_finished(now, self.retention);
+        if let Some(active) = state.active.get(request_id) {
+            active.invocation.as_ref()?;
+            let elapsed_seconds = now.duration_since(active.started_at).as_secs_f64().max(0.0);
+            let eta_seconds = if let Some(spp) = active.seconds_per_progress {
+                if active.progress_samples >= 2
+                    && active.progress > 0.0
+                    && active.progress < 1.0
+                    && now.duration_since(active.last_progress_at).as_secs_f64()
+                        <= f64::max(30.0, 3.0 * active.last_progress_interval)
+                {
+                    Some((1.0 - active.progress) * spp)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            return Some(RequestProgressSnapshot {
+                progress: active.progress,
+                elapsed_seconds,
+                eta_seconds,
+            });
+        }
+        state.finished.get(request_id).map(|f| RequestProgressSnapshot {
+            progress: f.progress,
+            elapsed_seconds: f.elapsed_seconds,
+            eta_seconds: None,
+        })
     }
 
     pub(crate) async fn invoke(
@@ -81,7 +135,7 @@ impl SdapiRequests {
             match stream.next_event_timeout(remaining).await? {
                 Some(StreamEvent::ChunkJson(chunk)) => {
                     if let Some(progress) = chunk.get("progress").and_then(Value::as_f64) {
-                        registration.update(progress.clamp(0.0, 1.0));
+                        registration.update(progress.clamp(0.0, 0.99));
                     }
                 }
                 Some(StreamEvent::ChunkBinary(_)) => {}
@@ -136,6 +190,66 @@ impl SdapiRequests {
         }
     }
 
+    pub(crate) async fn abort(
+        &self,
+        model_uid: &str,
+        request_id: &str,
+    ) -> Result<&'static str, RuntimeError> {
+        enum AbortLookup {
+            Active(Arc<MultiplexedSession>, u64),
+            AlreadyHandled,
+            NotFound,
+        }
+        let lookup = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(active) = state.active.get_mut(request_id) {
+                if active.model_uid != model_uid {
+                    AbortLookup::NotFound
+                } else if let Some(inv) = active.invocation.as_mut() {
+                    if inv.cancel_requested {
+                        AbortLookup::AlreadyHandled
+                    } else {
+                        inv.cancel_requested = true;
+                        AbortLookup::Active(inv.session.clone(), inv.seq)
+                    }
+                } else {
+                    AbortLookup::NotFound
+                }
+            } else if state
+                .finished
+                .get(request_id)
+                .is_some_and(|f| f.model_uid == model_uid)
+            {
+                AbortLookup::AlreadyHandled
+            } else {
+                AbortLookup::NotFound
+            }
+        };
+
+        match lookup {
+            AbortLookup::NotFound => Ok("NOT_FOUND"),
+            AbortLookup::AlreadyHandled => Ok("NO_OP"),
+            AbortLookup::Active(session, seq) => {
+                let (ack, _) = session.cancel(seq, "client_abort").await?;
+                if ack.request_seq != seq {
+                    return Err(RuntimeError::UnexpectedFrameSeq {
+                        expected: seq,
+                        actual: ack.request_seq,
+                    });
+                }
+                match ack.status.as_str() {
+                    "cancelled_in_flight" | "recorded_early_cancel"
+                        if !ack.generation_invalidated =>
+                    {
+                        Ok("DONE")
+                    }
+                    "already_settled" if !ack.generation_invalidated => Ok("NO_OP"),
+                    _ => Err(RuntimeError::GenerationInvalidated(ack.status)),
+                }
+            }
+        }
+    }
+
     fn register(
         &self,
         model_uid: &str,
@@ -147,12 +261,18 @@ impl SdapiRequests {
                 "Request `{request_id}` is already active"
             )));
         }
+        let now = Instant::now();
         let id: Arc<str> = request_id.into();
         state.active.insert(
             id.clone(),
             ActiveRequest {
                 model_uid: model_uid.to_string(),
                 progress: 0.0,
+                started_at: now,
+                last_progress_at: now,
+                progress_samples: 0,
+                last_progress_interval: 0.0,
+                seconds_per_progress: None,
                 invocation: None,
             },
         );
@@ -219,7 +339,23 @@ impl RequestRegistration<'_> {
     fn update(&self, progress: f64) {
         let mut state = self.owner.state.lock().unwrap();
         let active = state.active.get_mut(&self.id).unwrap();
-        active.progress = active.progress.max(progress);
+        let next_progress = active.progress.max(progress);
+        let change = next_progress - active.progress;
+        let now = Instant::now();
+        if change > 0.0 {
+            let duration = now.duration_since(active.last_progress_at).as_secs_f64();
+            if duration > 0.0 {
+                active.progress_samples += 1;
+                active.last_progress_interval = duration;
+                let sample = duration / change;
+                active.seconds_per_progress = Some(match active.seconds_per_progress {
+                    Some(prev) => 0.3 * sample + 0.7 * prev,
+                    None => sample,
+                });
+            }
+            active.last_progress_at = now;
+        }
+        active.progress = next_progress;
     }
 }
 
@@ -229,9 +365,17 @@ impl Drop for RequestRegistration<'_> {
         if let Some(request) = state.active.remove(&self.id) {
             if request.invocation.is_some() {
                 let now = Instant::now();
+                let elapsed_seconds = now.duration_since(request.started_at).as_secs_f64().max(0.0);
                 // Replacing the key keeps the queue entry's identity tied to this invocation.
                 state.finished.remove(&self.id);
-                state.finished.insert(self.id.clone(), request.progress);
+                state.finished.insert(
+                    self.id.clone(),
+                    FinishedRequest {
+                        model_uid: request.model_uid,
+                        progress: request.progress,
+                        elapsed_seconds,
+                    },
+                );
                 state.finished_order.push_back((now, self.id.clone()));
                 state.finished_id_bytes += self.id.len();
                 state.prune_finished(now, self.owner.retention);
@@ -250,7 +394,14 @@ mod tests {
         let prior_id: Arc<str> = "reused".into();
         let new_id: Arc<str> = "reused".into();
         let mut state = RequestState::default();
-        state.finished.insert(new_id.clone(), 1.0);
+        state.finished.insert(
+            new_id.clone(),
+            FinishedRequest {
+                model_uid: "sd".into(),
+                progress: 1.0,
+                elapsed_seconds: 1.0,
+            },
+        );
         state.finished_id_bytes = prior_id.len() + new_id.len();
         state.finished_order.push_back((issued_at, prior_id));
         state.finished_order.push_back((issued_at, new_id));
@@ -261,7 +412,7 @@ mod tests {
 
         state.prune_finished(issued_at, DEFAULT_PROGRESS_RETENTION);
 
-        assert_eq!(state.finished.get("reused"), Some(&1.0));
+        assert_eq!(state.finished.get("reused").map(|f| f.progress), Some(1.0));
         assert_eq!(state.finished_id_bytes, MAX_RETAINED_ID_BYTES);
     }
 

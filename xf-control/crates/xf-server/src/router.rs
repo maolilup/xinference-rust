@@ -8,10 +8,12 @@ use tower_http::cors::CorsLayer;
 use crate::app_state::SharedState;
 use crate::frontend::ShellStaticRouter;
 use crate::routes::{
-    admin_user_routes, api_key_update_routes, audio_routes, auth_routes, autostart_routes, cache_download_routes,
-    cluster_routes, embedding_rerank_routes, image_routes, llm_routes, metrics_routes,
-    model_lifecycle_routes, model_routes, runtime_log_routes, sdapi_routes, security_routes,
-    settings_routes, video_world_flexible_routes, virtualenv_routes,
+    admin_user_routes, api_key_update_routes, audio_routes, auth_routes, autostart_routes,
+    benchmark_routes, cache_download_routes, cluster_routes, embedding_rerank_routes,
+    image_routes, llm_routes, metrics_routes, model_lifecycle_routes, model_routes,
+    monitor_routes, oidc_routes, ops_routes, realtime_routes, request_routes,
+    runtime_log_routes, sdapi_routes, security_routes, settings_routes,
+    video_world_flexible_routes, virtualenv_routes,
 };
 
 pub fn build_router(state: SharedState) -> Router {
@@ -20,7 +22,11 @@ pub fn build_router(state: SharedState) -> Router {
     let mut app = Router::new()
         // Health & Prometheus metrics
         .route("/status", get(cluster_routes::get_status))
+        .route("/v1/address", get(ops_routes::get_address))
         .route("/metrics", get(metrics_routes::get_metrics))
+        // OIDC browser SSO
+        .route("/api/oidc/authorize", get(oidc_routes::oidc_authorize))
+        .route("/api/oidc/callback", get(oidc_routes::oidc_callback))
         // Auth, setup, keys & users
         .route("/token", post(auth_routes::login_token))
         .route("/v1/cluster/auth", get(auth_routes::get_cluster_auth))
@@ -109,12 +115,61 @@ pub fn build_router(state: SharedState) -> Router {
             "/v1/admin/keys/:key_id/unban-all",
             post(security_routes::unban_key_all),
         )
-        // Cluster, hardware & runtime logs
+        // Cluster, hardware, monitoring & ops
         .route("/v1/cluster/version", get(cluster_routes::get_cluster_version))
-        .route("/v1/cluster/ui_config", get(cluster_routes::get_ui_config))
+        .route("/v1/cluster/ui_config", get(monitor_routes::get_ui_config))
+        .route(
+            "/v1/cluster/monitor_config",
+            get(monitor_routes::get_monitor_config).put(monitor_routes::update_monitor_config),
+        )
+        .route(
+            "/v1/cluster/monitor_config/reset",
+            post(monitor_routes::reset_monitor_config),
+        )
         .route("/v1/cluster/info", get(cluster_routes::get_cluster_info))
         .route("/v1/cluster/devices", get(cluster_routes::get_cluster_devices))
         .route("/v1/workers", get(cluster_routes::get_workers))
+        .route("/v1/supervisor", get(ops_routes::get_supervisor_info))
+        .route("/v1/clusters", delete(ops_routes::abort_cluster))
+        .route("/v1/api/updates", get(ops_routes::get_api_updates))
+        .route("/v1/api/relaunch", post(ops_routes::relaunch_api))
+        .route("/v1/api-relaunches", get(ops_routes::list_api_relaunches))
+        .route(
+            "/v1/api-relaunches/:operation_id",
+            get(ops_routes::get_api_relaunch),
+        )
+        .route(
+            "/v1/supervisor/updates",
+            get(ops_routes::get_supervisor_updates),
+        )
+        .route(
+            "/v1/supervisor/relaunch",
+            post(ops_routes::relaunch_supervisor),
+        )
+        .route(
+            "/v1/supervisor-relaunches",
+            get(ops_routes::list_supervisor_relaunches),
+        )
+        .route(
+            "/v1/supervisor-relaunches/:operation_id",
+            get(ops_routes::get_supervisor_relaunch),
+        )
+        .route(
+            "/v1/workers/:worker_address/updates",
+            get(ops_routes::get_worker_updates),
+        )
+        .route(
+            "/v1/workers/:worker_address/relaunch",
+            post(ops_routes::relaunch_worker),
+        )
+        .route(
+            "/v1/worker-relaunches",
+            get(ops_routes::list_worker_relaunches),
+        )
+        .route(
+            "/v1/worker-relaunches/:operation_id",
+            get(ops_routes::get_worker_relaunch),
+        )
         .route(
             "/v1/cluster/runtime-logs/sources",
             get(runtime_log_routes::list_runtime_log_sources),
@@ -131,6 +186,22 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route("/v1/models/families", get(model_routes::get_model_families))
         .route(
+            "/v1/models/llm/auto-register",
+            post(model_routes::auto_register_llm),
+        )
+        .route(
+            "/v1/models/update_type",
+            post(model_routes::update_model_type),
+        )
+        .route(
+            "/v1/models/update_spec",
+            post(model_routes::update_model_spec),
+        )
+        .route(
+            "/v1/models/vllm-supported",
+            get(model_routes::get_vllm_supported),
+        )
+        .route(
             "/v1/models/prompts",
             get(model_lifecycle_routes::get_builtin_prompts),
         )
@@ -143,9 +214,29 @@ pub fn build_router(state: SharedState) -> Router {
             get(model_lifecycle_routes::list_model_instances),
         )
         .route(
+            "/v1/models/instance",
+            post(model_lifecycle_routes::launch_model_by_version),
+        )
+        .route(
             "/v1/models/:model_uid",
             get(model_lifecycle_routes::describe_model)
                 .delete(model_lifecycle_routes::terminate_model),
+        )
+        .route(
+            "/v1/models/:model_uid/runtime",
+            get(model_lifecycle_routes::get_model_runtime),
+        )
+        .route(
+            "/v1/models/:model_uid/cache_sessions",
+            post(model_lifecycle_routes::update_cache_session),
+        )
+        .route(
+            "/v1/models/:model_uid/requests/:request_id/abort",
+            post(request_routes::abort_model_request),
+        )
+        .route(
+            "/v1/requests/:request_id/progress",
+            get(request_routes::get_request_progress),
         )
         .route(
             "/v1/models/:model_uid/progress",
@@ -161,7 +252,12 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route(
             "/v1/models/:model_uid/replicas",
-            get(model_lifecycle_routes::get_model_replicas),
+            get(model_lifecycle_routes::get_model_replicas)
+                .post(model_lifecycle_routes::add_model_replicas),
+        )
+        .route(
+            "/v1/models/:model_uid/replicas/:replica_id",
+            delete(model_lifecycle_routes::remove_model_replica),
         )
         .route(
             "/v1/models/:model_uid/reload",
@@ -178,7 +274,7 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route(
             "/v1/models/:model_uid/realtime",
-            get(model_routes::realtime_not_implemented),
+            get(realtime_routes::realtime_ws),
         )
         .route(
             "/v1/models/:model_type/:model_name/versions",
@@ -368,6 +464,27 @@ pub fn build_router(state: SharedState) -> Router {
             "/v1/autostart/models/:model_uid",
             delete(autostart_routes::remove_autostart_model),
         )
+        // Single-node benchmark runner
+        .route(
+            "/v1/benchmarks",
+            get(benchmark_routes::list_benchmarks).post(benchmark_routes::create_benchmark),
+        )
+        .route(
+            "/v1/benchmarks/:job_id",
+            get(benchmark_routes::get_benchmark).delete(benchmark_routes::delete_benchmark),
+        )
+        .route(
+            "/v1/benchmarks/:job_id/stop",
+            post(benchmark_routes::stop_benchmark),
+        )
+        .route(
+            "/v1/benchmarks/:job_id/export",
+            get(benchmark_routes::export_benchmark),
+        )
+        .route(
+            "/v1/benchmarks/:job_id/logs",
+            get(benchmark_routes::benchmark_logs),
+        )
         // Supporting UI state stores
         .route(
             "/v1/launch_history",
@@ -400,6 +517,7 @@ pub fn build_router(state: SharedState) -> Router {
 
     if let Some(dist_dir) = frontend_dist.as_deref() {
         let backend_prefixes: HashSet<String> = [
+            "api",
             "v1",
             "token",
             "status",

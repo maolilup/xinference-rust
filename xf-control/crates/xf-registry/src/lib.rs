@@ -1,13 +1,17 @@
+pub mod auto_register_llm;
 mod builtin_catalog;
+pub mod catalog_updater;
 mod custom_storage;
 mod engine_resolver;
 pub mod model_type;
 pub mod registry_facade;
 mod version_builder;
+pub mod vllm_supported;
 
 pub use builtin_catalog::CatalogEntry;
 pub use model_type::ModelType;
 pub use registry_facade::{CatalogStats, RegistryError, RegistryFacade};
+pub use vllm_supported::default_vllm_supported_response;
 
 #[cfg(test)]
 mod tests {

@@ -1,12 +1,21 @@
 pub mod app_state;
 pub mod auth_guard;
+pub mod benchmark_service;
 pub mod frontend;
 pub mod hardware_probe;
+pub mod hosted_supervisor;
+pub mod metrics_registry;
 pub mod multipart_parser;
+pub mod oidc_service;
+pub mod ops_service;
 pub mod router;
 pub mod routes;
 
 pub use app_state::{AppState, SharedState};
+pub use benchmark_service::BenchmarkService;
+pub use metrics_registry::MetricsRegistry;
+pub use oidc_service::OidcService;
+pub use ops_service::OpsService;
 pub use router::build_router;
 
 #[cfg(test)]
@@ -27,10 +36,13 @@ mod tests {
         RateLimitSettings, ResolvedStatePaths,
     };
     use xf_registry::RegistryFacade;
-    use xf_runtime::{DownloadManager, MaintenanceService, ReplicaSupervisor};
-    use xf_store::{AuthFacade, FavoritesStore, LaunchHistoryStore, SystemSettingsStore};
+    use xf_runtime::{AutostartScheduler, DownloadManager, MaintenanceService, ReplicaSupervisor};
+    use xf_store::{
+        AuthFacade, FavoritesStore, LaunchHistoryStore, MonitorConfigStore, SystemSettingsStore,
+    };
 
-    use crate::{build_router, AppState};
+    use crate::routes::cluster_routes::CONTRACT_VERSION;
+    use crate::{build_router, AppState, BenchmarkService, MetricsRegistry, OidcService, OpsService};
 
     async fn read_json(resp: axum::response::Response) -> Value {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -79,7 +91,7 @@ mod tests {
         let auth = AuthFacade::open(&paths, auth_cfg).unwrap();
         let setup_tok = auth.setup_token().unwrap().unwrap();
         let favorites = FavoritesStore::open(&paths.auth_db).unwrap();
-        let history = LaunchHistoryStore::open(&paths.launch_history_db).unwrap();
+        let history = Arc::new(LaunchHistoryStore::open(&paths.launch_history_db).unwrap());
         let settings = Arc::new(SystemSettingsStore::open(&paths.system_settings_file).unwrap());
         let registry = RegistryFacade::load(&paths).unwrap();
         let supervisor = Arc::new(ReplicaSupervisor::new(
@@ -108,16 +120,38 @@ mod tests {
             "127.0.0.1:19997".to_string(),
         ));
 
+        let autostart = Arc::new(AutostartScheduler::new(supervisor.clone(), history.clone()));
+        let monitor_config = Arc::new(MonitorConfigStore::open(&paths.monitor_config_db).unwrap());
+        let metrics = MetricsRegistry::new();
+        let ops = OpsService::open(
+            &paths.xinference_home,
+            "127.0.0.1:19997",
+            CONTRACT_VERSION,
+            settings.clone(),
+            supervisor.clone(),
+        )
+        .unwrap();
+        let oidc = OidcService::new();
+        let benchmarks = BenchmarkService::open(&paths.xinference_home, None).unwrap();
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+
         let state = Arc::new(AppState {
             paths,
             auth,
             favorites,
             history,
             settings,
+            monitor_config,
+            metrics,
+            ops,
+            oidc,
+            benchmarks,
             registry,
             supervisor,
+            autostart,
             downloads,
             maintenance,
+            shutdown_tx,
             started_at: Instant::now(),
             bind_addr: "127.0.0.1:19997".to_string(),
         });
@@ -409,7 +443,7 @@ mod tests {
         );
         assert!(kb.headers().get(header::RETRY_AFTER).is_some());
 
-        // 5. Next.js __shell__ HTML/RSC + backend JSON 404 + realtime 501
+        // 5. Next.js __shell__ HTML/RSC + backend JSON 404 + realtime WebSocket upgrade guard
         let shell = app
             .clone()
             .oneshot(
@@ -436,7 +470,19 @@ mod tests {
         assert_eq!(api_404.status(), StatusCode::NOT_FOUND);
         assert_eq!(read_json(api_404).await, json!({"detail": "Not Found"}));
 
-        let rt_501 = app
+        let oidc_disabled = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/oidc/authorize")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oidc_disabled.status(), StatusCode::NOT_FOUND);
+
+        let rt_upgrade_req = app
             .oneshot(
                 Request::builder()
                     .uri("/v1/models/uid-1/realtime")
@@ -445,6 +491,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(rt_501.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(rt_upgrade_req.status(), StatusCode::BAD_REQUEST);
     }
 }

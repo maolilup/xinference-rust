@@ -2,6 +2,7 @@ pub mod auth;
 pub mod downloads;
 pub mod favorites;
 pub mod history;
+pub mod monitor_config;
 pub mod settings;
 pub mod state_snapshot;
 
@@ -18,9 +19,10 @@ pub use downloads::{
 };
 pub use favorites::FavoritesStore;
 pub use history::{
-    AutostartModelRecord, AutostartSummaryItem, LaunchHistoryEntry, LaunchHistoryError,
-    LaunchHistoryStore, UpsertAutostartInput,
+    validate_model_uid, AutostartModelRecord, AutostartSummaryItem, LaunchHistoryEntry,
+    LaunchHistoryError, LaunchHistoryStore, UpsertAutostartInput,
 };
+pub use monitor_config::{MonitorConfigError, MonitorConfigStore};
 pub use settings::{SystemSettings, SystemSettingsError, SystemSettingsStore};
 pub use state_snapshot::{
     backup_sqlite_file, capture_state_snapshot, checkpoint_sqlite_file,

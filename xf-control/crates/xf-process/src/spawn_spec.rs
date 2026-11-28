@@ -12,6 +12,7 @@ use crate::venv_resolver::ResolvedVenv;
 #[derive(Debug, Clone)]
 pub struct AdapterLaunchConfig {
     pub runtime_id: String,
+    pub model_uid: Option<String>,
     pub generation: u64,
     pub hello_token: String,
     pub control_addr: SocketAddr,
@@ -102,6 +103,13 @@ pub fn build_adapter_spawn_spec(
     if let Some(ref cuda_devs) = launch.cuda_visible_devices {
         env_map.insert("CUDA_VISIBLE_DEVICES".to_string(), cuda_devs.clone());
     }
+    env_map.insert(
+        "XINFERENCE_MODEL_UID".to_string(),
+        launch
+            .model_uid
+            .clone()
+            .unwrap_or_else(|| launch.runtime_id.clone()),
+    );
 
     // Dual-channel handshake & ledger invariants
     env_map.insert("XF_RUNTIME_ID".to_string(), launch.runtime_id.clone());
@@ -166,6 +174,7 @@ mod tests {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345);
         let launch = AdapterLaunchConfig {
             runtime_id: "r0".to_string(),
+            model_uid: Some("demo-rep0".to_string()),
             generation: 1,
             hello_token: "tok".to_string(),
             control_addr: addr,

@@ -16,6 +16,7 @@ use crate::app_state::SharedState;
 use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
 use crate::multipart_parser::{is_multipart_content_type, parse_multipart};
 use crate::routes::model_lifecycle_routes::supervisor_error_to_response;
+use crate::routes::request_routes::invoke_unary_with_metrics;
 
 const AUDIO_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -134,18 +135,14 @@ async fn handle_audio_asr(
         kwargs.insert("timestamp_granularities".into(), json!(granularities));
     }
 
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("audio")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
     let params = json!({
         "model": model_uid,
         "audio_base64": B64.encode(&file.bytes),
         "kwargs": Value::Object(kwargs),
     });
-    match session.invoke_unary(ipc_method, params, AUDIO_TIMEOUT).await {
+    match invoke_unary_with_metrics(&state, model_uid, Some("audio"), ipc_method, params, AUDIO_TIMEOUT).await {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(e) => supervisor_error_to_response(e),
     }
 }
 
@@ -172,17 +169,13 @@ pub async fn create_audio_embedding(
     let Some(file) = form.first_file("file") else {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "detail": "Missing file upload `file`" }))).into_response();
     };
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("audio")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
     let params = json!({
         "model": model_uid,
         "audio_base64": B64.encode(&file.bytes),
     });
-    match session.invoke_unary("audio_embeddings", params, AUDIO_TIMEOUT).await {
+    match invoke_unary_with_metrics(&state, model_uid, Some("audio"), "audio_embeddings", params, AUDIO_TIMEOUT).await {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e.into()),
+        Err(e) => supervisor_error_to_response(e),
     }
 }
 
@@ -256,7 +249,7 @@ pub async fn create_speech(
     if let Err(resp) = check_model_access(principal.as_ref(), &model_uid, Some("audio")) {
         return resp;
     }
-    let (session, _) = match state.supervisor.pick_session(&model_uid, Some("audio")) {
+    let (session, meta) = match state.supervisor.pick_session(&model_uid, Some("audio")) {
         Ok(s) => s,
         Err(e) => return supervisor_error_to_response(e),
     };
@@ -274,28 +267,41 @@ pub async fn create_speech(
         "emo_prompt_speech_base64": emo_prompt_b64,
     });
 
+    let mut guard = state
+        .metrics
+        .begin_request(&model_uid, &meta, &state.bind_addr, stream_mode);
     let mut ipc_stream = match session.invoke_stream("audio_speech", params).await {
         Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e.into()),
+        Err(e) => {
+            guard.mark_error();
+            return supervisor_error_to_response(e.into());
+        }
     };
 
     if stream_mode {
         // Streaming audio: each binary frame arrives <= 64 KiB; dropping the HTTP response
         // drops `ipc_stream` and immediately sends Control `CANCEL` to abort synthesis!
-        let byte_stream = stream::unfold(ipc_stream, |mut st| async move {
+        let byte_stream = stream::unfold((ipc_stream, guard), |(mut st, mut g)| async move {
             loop {
                 match st.next_event().await {
-                    Some(StreamEvent::ChunkBinary(b)) => return Some((Ok::<Bytes, std::io::Error>(b), st)),
+                    Some(StreamEvent::ChunkBinary(b)) => {
+                        return Some((Ok::<Bytes, std::io::Error>(b), (st, g)))
+                    }
                     Some(StreamEvent::ChunkJson(_)) => continue,
                     Some(StreamEvent::End(_)) | None => return None,
                     Some(StreamEvent::Error { message, .. }) => {
+                        g.mark_error();
                         return Some((
                             Err(std::io::Error::new(std::io::ErrorKind::Other, message)),
-                            st,
+                            (st, g),
                         ));
                     }
                     Some(StreamEvent::GenerationInvalidated(r)) => {
-                        return Some((Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, r)), st));
+                        g.mark_error();
+                        return Some((
+                            Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, r)),
+                            (st, g),
+                        ));
                     }
                 }
             }
@@ -315,17 +321,22 @@ pub async fn create_speech(
                 Ok(Some(StreamEvent::ChunkJson(_))) => continue,
                 Ok(Some(StreamEvent::End(_))) => break,
                 Ok(Some(StreamEvent::Error { code, message })) => {
+                    guard.mark_error();
                     return supervisor_error_to_response(
                         xf_runtime::RuntimeError::RemoteError { code, message }.into(),
                     );
                 }
                 Ok(Some(StreamEvent::GenerationInvalidated(r))) => {
+                    guard.mark_error();
                     return supervisor_error_to_response(
                         xf_runtime::RuntimeError::GenerationInvalidated(r).into(),
                     );
                 }
                 Ok(None) => break,
-                Err(e) => return supervisor_error_to_response(e.into()),
+                Err(e) => {
+                    guard.mark_error();
+                    return supervisor_error_to_response(e.into());
+                }
             }
         }
         let mut resp = (StatusCode::OK, Bytes::from(out)).into_response();

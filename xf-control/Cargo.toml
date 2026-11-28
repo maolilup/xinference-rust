@@ -18,7 +18,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 aes-gcm = "0.10"
 anyhow = "1"
-axum = { version = "0.7", features = ["macros"] }
+axum = { version = "0.7", features = ["macros", "ws"] }
 base64 = "0.22"
 bcrypt = "0.15"
 bytes = "1"
@@ -31,6 +31,7 @@ mime_guess = "2"
 nvml-wrapper = "0.10"
 rand = "0.8"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -38,7 +39,8 @@ sha2 = "0.10"
 subtle = "2"
 sysinfo = "0.32"
 thiserror = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "sync", "time", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "signal", "fs", "sync", "time", "io-util"] }
+tokio-tungstenite = "0.24"
 tokio-util = { version = "0.7", features = ["codec"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace"] }

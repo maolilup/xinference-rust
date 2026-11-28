@@ -1,10 +1,11 @@
+use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use xf_runtime::{LaunchModelRequest, SupervisorError};
+use xf_runtime::{AddReplicaRequest, LaunchModelRequest, SupervisorError};
 
 use crate::app_state::SharedState;
 use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
@@ -14,6 +15,7 @@ pub fn supervisor_error_to_response(err: SupervisorError) -> Response {
         SupervisorError::ModelNotFound(_) => StatusCode::NOT_FOUND,
         SupervisorError::BadRequest(_) => StatusCode::BAD_REQUEST,
         SupervisorError::Conflict(_) => StatusCode::CONFLICT,
+        SupervisorError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         SupervisorError::Cancelled(_) => StatusCode::from_u16(499).unwrap_or(StatusCode::CONFLICT),
         SupervisorError::Runtime(re) => match re {
             xf_runtime::RuntimeError::RemoteError { code, .. }
@@ -70,11 +72,104 @@ fn default_true() -> bool {
     true
 }
 
+fn validate_server_owned_launch_fields(
+    state: &SharedState,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(), Response> {
+    if !state.supervisor.allows_test_adapter_overrides()
+        && (obj.contains_key("adapter_mode") || obj.contains_key("require_xinference_v420"))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "detail": "Client-supplied `adapter_mode` and `require_xinference_v420` are forbidden; runtime verification is strictly server-owned."
+            })),
+        )
+            .into_response());
+    }
+
+    if obj.contains_key("virtual_env_dir") || obj.contains_key("model_python_executable") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "detail": "Client-supplied `virtual_env_dir` and `model_python_executable` are forbidden; interpreter selection is strictly server-owned."
+            })),
+        )
+            .into_response());
+    }
+
+    Ok(())
+}
+
+struct ParsedModelVersion {
+    model_name: String,
+    model_size_in_billions: Option<Value>,
+    model_format: Option<String>,
+    quantization: Option<String>,
+    controlnet: Option<String>,
+}
+
+/// Parses `model_version` formatted with `--` matching `xinference/core/utils.py#L453`.
+fn parse_model_version(model_version: &str, model_type: &str) -> Result<ParsedModelVersion, String> {
+    let parts: Vec<&str> = model_version.split("--").collect();
+    if model_type == "LLM" {
+        if parts.len() != 4 || parts.iter().any(|p| p.is_empty()) {
+            return Err(format!(
+                "LLM model_version parses failed! model_version: {model_version}"
+            ));
+        }
+        let size_raw = parts[1];
+        let Some(size_stripped) = size_raw.strip_suffix('B') else {
+            return Err(format!("Cannot parse model_size_in_billions: {size_raw}"));
+        };
+        let size_val = if size_stripped.contains('_') {
+            Value::String(size_stripped.to_string())
+        } else {
+            let n = size_stripped
+                .parse::<i64>()
+                .map_err(|_| format!("Cannot parse model_size_in_billions: {size_raw}"))?;
+            json!(n)
+        };
+        return Ok(ParsedModelVersion {
+            model_name: parts[0].to_string(),
+            model_size_in_billions: Some(size_val),
+            model_format: Some(parts[2].to_string()),
+            quantization: Some(parts[3].to_string()),
+            controlnet: None,
+        });
+    }
+    if matches!(model_type, "embedding" | "rerank" | "world") {
+        if parts[0].is_empty() {
+            return Err(format!("{model_type} model_version parses failed!"));
+        }
+        return Ok(ParsedModelVersion {
+            model_name: parts[0].to_string(),
+            model_size_in_billions: None,
+            model_format: None,
+            quantization: None,
+            controlnet: None,
+        });
+    }
+    if model_type == "image" {
+        if !(1..=2).contains(&parts.len()) || parts[0].is_empty() {
+            return Err("Image model_version parses failed!".to_string());
+        }
+        return Ok(ParsedModelVersion {
+            model_name: parts[0].to_string(),
+            model_size_in_billions: None,
+            model_format: None,
+            quantization: None,
+            controlnet: parts.get(1).filter(|s| !s.is_empty()).map(|s| (*s).to_string()),
+        });
+    }
+    Err(format!("Not supported model_type: {model_type}"))
+}
+
 pub async fn launch_model(
     State(state): State<SharedState>,
     peer: MaybePeerAddr,
     headers: HeaderMap,
-    Query(_q): Query<LaunchQuery>,
+    Query(q): Query<LaunchQuery>,
     Json(raw): Json<Value>,
 ) -> Response {
     if let Err(resp) = require_auth(&state, "POST", "/v1/models", &headers, peer.0, &["models:write"]) {
@@ -87,92 +182,108 @@ pub async fn launch_model(
         )
             .into_response();
     };
-    let Some(model_name) = obj.get("model_name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "detail": "Invalid input. Please specify the `model_name` field." })),
-        )
-            .into_response();
-    };
-    let model_type = obj
-        .get("model_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("LLM")
-        .to_string();
-    let model_engine = obj
-        .get("model_engine")
-        .and_then(|v| v.as_str())
-        .map(String::from);
 
-    if !state.supervisor.allows_test_adapter_overrides()
-        && (obj.contains_key("adapter_mode") || obj.contains_key("require_xinference_v420"))
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "detail": "Client-supplied `adapter_mode` and `require_xinference_v420` are forbidden; runtime verification is strictly server-owned."
-            })),
-        )
-            .into_response();
+    if let Err(resp) = validate_server_owned_launch_fields(&state, obj) {
+        return resp;
     }
 
-    if obj.contains_key("virtual_env_dir") || obj.contains_key("model_python_executable") {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "detail": "Client-supplied `virtual_env_dir` and `model_python_executable` are forbidden; interpreter selection is strictly server-owned."
-            })),
-        )
-            .into_response();
-    }
-
-    let known_keys = [
-        "model_uid",
-        "model_name",
-        "model_type",
-        "model_engine",
-        "model_format",
-        "model_size_in_billions",
-        "quantization",
-        "replica",
-        "n_gpu",
-        "gpu_idx",
-        "download_hub",
-        "model_path",
-        "virtual_env_dir",
-        "adapter_mode",
-        "require_xinference_v420",
-        "max_in_flight",
-        "model_python_executable",
-    ];
-    let mut extra_kwargs = serde_json::Map::new();
-    for (k, v) in obj {
-        if !known_keys.contains(&k.as_str()) {
-            extra_kwargs.insert(k.clone(), v.clone());
+    let req = match LaunchModelRequest::from_json_value(&raw) {
+        Ok(r) => r,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "detail": msg }))).into_response();
         }
-    }
-
-    let req = LaunchModelRequest {
-        model_uid: obj.get("model_uid").and_then(|v| v.as_str()).map(String::from),
-        model_name: model_name.to_string(),
-        model_type,
-        model_engine,
-        model_format: obj.get("model_format").and_then(|v| v.as_str()).map(String::from),
-        model_size_in_billions: obj.get("model_size_in_billions").cloned(),
-        quantization: obj.get("quantization").and_then(|v| v.as_str()).map(String::from),
-        replica: obj.get("replica").and_then(|v| v.as_u64()).map(|n| n as usize),
-        n_gpu: obj.get("n_gpu").cloned(),
-        gpu_idx: obj.get("gpu_idx").cloned(),
-        download_hub: obj.get("download_hub").and_then(|v| v.as_str()).map(String::from),
-        model_path: obj.get("model_path").and_then(|v| v.as_str()).map(String::from),
-        virtual_env_dir: None,
-        adapter_mode: obj.get("adapter_mode").and_then(|v| v.as_str()).map(String::from),
-        require_xinference_v420: obj.get("require_xinference_v420").and_then(|v| v.as_bool()),
-        max_in_flight: obj.get("max_in_flight").and_then(|v| v.as_u64()).map(|n| n as usize),
-        extra_kwargs,
     };
 
-    match state.supervisor.launch_model(req).await {
+    match state.supervisor.start_launch_model(req, q.wait_ready).await {
+        Ok(model_uid) => Json(json!({ "model_uid": model_uid })).into_response(),
+        Err(e) => supervisor_error_to_response(e),
+    }
+}
+
+/// `POST /v1/models/instance` (`models:write`).
+pub async fn launch_model_by_version(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    Query(q): Query<LaunchQuery>,
+    Json(raw): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_auth(
+        &state,
+        "POST",
+        "/v1/models/instance",
+        &headers,
+        peer.0,
+        &["models:write"],
+    ) {
+        return resp;
+    }
+    let Some(obj) = raw.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": "Invalid input. Expected a JSON object." })),
+        )
+            .into_response();
+    };
+
+    if let Err(resp) = validate_server_owned_launch_fields(&state, obj) {
+        return resp;
+    }
+
+    let Some(model_type) = obj
+        .get("model_type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": "Missing required field `model_type`" })),
+        )
+            .into_response();
+    };
+    let Some(model_version) = obj
+        .get("model_version")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": "Missing required field `model_version`" })),
+        )
+            .into_response();
+    };
+
+    let parsed = match parse_model_version(model_version, model_type) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "detail": msg }))).into_response();
+        }
+    };
+
+    let mut launch_obj = obj.clone();
+    launch_obj.remove("model_version");
+    launch_obj.insert("model_name".into(), Value::String(parsed.model_name));
+    if let Some(size) = parsed.model_size_in_billions {
+        launch_obj.insert("model_size_in_billions".into(), size);
+    }
+    if let Some(fmt) = parsed.model_format {
+        launch_obj.insert("model_format".into(), Value::String(fmt));
+    }
+    if let Some(quant) = parsed.quantization {
+        launch_obj.insert("quantization".into(), Value::String(quant));
+    }
+    if let Some(cn) = parsed.controlnet {
+        launch_obj.insert("controlnet".into(), Value::String(cn));
+    }
+
+    let req = match LaunchModelRequest::from_json_value(&Value::Object(launch_obj)) {
+        Ok(r) => r,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "detail": msg }))).into_response();
+        }
+    };
+
+    match state.supervisor.start_launch_model(req, q.wait_ready).await {
         Ok(model_uid) => Json(json!({ "model_uid": model_uid })).into_response(),
         Err(e) => supervisor_error_to_response(e),
     }
@@ -227,21 +338,30 @@ pub async fn get_launch_progress(
         return resp;
     }
     match state.supervisor.get_progress(&model_uid) {
-        Ok(p) => Json(json!({
-            "progress": p.progress,
-            "stage": p.status.to_ascii_lowercase(),
-            "download_files": [],
-            "replicas": [{
-                "replica_id": 0,
-                "replica_model_uid": model_uid,
-                "status": p.status,
-                "progress": p.progress,
-                "stage": p.status.to_ascii_lowercase(),
-                "info": p.message,
+        Ok(p) => {
+            let (progress, stage) = match p.status.as_str() {
+                "READY" => (1.0, "completed"),
+                "ERROR" | "CANCELLING" => (0.0, "failed"),
+                "LOADING" => (p.progress.min(0.99), "loading"),
+                "LAUNCHING" => (p.progress.min(0.99), "launching"),
+                _ => (p.progress.min(0.99), "pending"),
+            };
+            Json(json!({
+                "progress": progress,
+                "stage": stage,
                 "download_files": [],
-            }],
-        }))
-        .into_response(),
+                "replicas": [{
+                    "replica_id": 0,
+                    "replica_model_uid": format!("{model_uid}-rep0"),
+                    "status": p.status,
+                    "progress": progress,
+                    "stage": stage,
+                    "info": p.message,
+                    "download_files": [],
+                }],
+            }))
+            .into_response()
+        }
         Err(_) => Json(json!({
             "progress": 0.0,
             "stage": "pending",
@@ -298,13 +418,15 @@ pub async fn get_model_replicas(
                 .map(|r| {
                     json!({
                         "replica_id": r.replica_id,
-                        "replica_model_uid": r.runtime_id,
+                        "replica_model_uid": r.replica_model_uid,
                         "worker_address": state.bind_addr,
                         "model_address": state.bind_addr,
+                        "accelerators": r.accelerators,
+                        "gpu_idx": r.gpu_idx,
                         "status": r.status,
                         "created_ts": r.created_at as i64,
                         "error_message": Value::Null,
-                        "replica_uid": format!("{model_uid}-rep{}", r.replica_id),
+                        "replica_uid": r.replica_uid,
                         "pid": r.pid,
                     })
                 })
@@ -318,17 +440,93 @@ pub async fn get_model_replicas(
     }
 }
 
+pub async fn add_model_replicas(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    AxumPath(model_uid): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let path = format!("/v1/models/{model_uid}/replicas");
+    if let Err(resp) = require_auth(&state, "POST", &path, &headers, peer.0, &["models:write"]) {
+        return resp;
+    }
+    let raw: Value = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "detail": format!("Invalid JSON body: {e}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let req = match AddReplicaRequest::from_json_value(&raw) {
+        Ok(r) => r,
+        Err(e) => return supervisor_error_to_response(e),
+    };
+    match state
+        .supervisor
+        .add_replicas(&model_uid, req, &state.bind_addr)
+        .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => supervisor_error_to_response(e),
+    }
+}
+
+pub async fn remove_model_replica(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    AxumPath((model_uid, replica_id)): AxumPath<(String, usize)>,
+) -> Response {
+    let path = format!("/v1/models/{model_uid}/replicas/{replica_id}");
+    if let Err(resp) = require_auth(&state, "DELETE", &path, &headers, peer.0, &["models:write"]) {
+        return resp;
+    }
+    match state.supervisor.remove_replica(&model_uid, replica_id).await {
+        Ok(remaining_replicas) => {
+            Json(json!({ "remaining_replicas": remaining_replicas })).into_response()
+        }
+        Err(e) => supervisor_error_to_response(e),
+    }
+}
+
 pub async fn reload_model(
     State(state): State<SharedState>,
     peer: MaybePeerAddr,
     headers: HeaderMap,
     AxumPath(model_uid): AxumPath<String>,
+    body: Bytes,
 ) -> Response {
     let path = format!("/v1/models/{model_uid}/reload");
     if let Err(resp) = require_auth(&state, "POST", &path, &headers, peer.0, &["models:write"]) {
         return resp;
     }
-    match state.supervisor.reload_model(&model_uid).await {
+    let raw: Value = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "detail": format!("Invalid JSON body: {e}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    match state
+        .supervisor
+        .start_reload_model(&model_uid, &raw, Some(state.history.clone()))
+        .await
+    {
         Ok(st) => (StatusCode::ACCEPTED, Json(st)).into_response(),
         Err(e) => supervisor_error_to_response(e),
     }
@@ -357,16 +555,8 @@ pub async fn get_reload_config(
     if let Err(resp) = require_auth(&state, "GET", &path, &headers, peer.0, &["models:list"]) {
         return resp;
     }
-    match state.supervisor.describe_model(&model_uid) {
-        Ok(desc) => Json(json!({
-            "engine": desc.get("model_engine").cloned().unwrap_or(Value::Null),
-            "engine_version": Value::Null,
-            "enabled": true,
-            "parameters": {},
-            "model_config": desc,
-            "can_upgrade_environment": false,
-        }))
-        .into_response(),
+    match state.supervisor.get_reload_config(&model_uid) {
+        Ok(cfg) => Json(cfg).into_response(),
         Err(e) => supervisor_error_to_response(e),
     }
 }
@@ -415,8 +605,91 @@ pub async fn list_model_instances(
     Json(items).into_response()
 }
 
-pub async fn get_builtin_prompts() -> impl IntoResponse {
-    Json(json!({}))
+pub async fn get_builtin_prompts(State(state): State<SharedState>) -> impl IntoResponse {
+    Json(state.registry.builtin_prompts())
+}
+
+/// `GET /v1/models/:model_uid/runtime` (`models:list`).
+pub async fn get_model_runtime(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    AxumPath(model_uid): AxumPath<String>,
+) -> Response {
+    let path = format!("/v1/models/{model_uid}/runtime");
+    if let Err(resp) = require_auth(&state, "GET", &path, &headers, peer.0, &["models:list"]) {
+        return resp;
+    }
+    match state.supervisor.get_model_runtime(&model_uid).await {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => supervisor_error_to_response(e),
+    }
+}
+
+fn validate_cache_session_payload(raw: &Value) -> Result<(), String> {
+    let Some(obj) = raw.as_object() else {
+        return Err("cache_session must be an object".to_string());
+    };
+    let Some(session_id) = obj.get("id").and_then(Value::as_str) else {
+        return Err(
+            "cache_session.id must be a non-blank string of at most 128 characters".to_string(),
+        );
+    };
+    if session_id.trim().is_empty() || session_id.len() > 128 {
+        return Err(
+            "cache_session.id must be a non-blank string of at most 128 characters".to_string(),
+        );
+    }
+    let Some(rev_val) = obj.get("revision") else {
+        return Err("cache_session.revision must be a non-negative integer below 2**63".to_string());
+    };
+    if rev_val.is_f64() || rev_val.as_i64().filter(|&n| n >= 0).is_none() {
+        return Err("cache_session.revision must be a non-negative integer below 2**63".to_string());
+    }
+    let phase = obj.get("phase").and_then(Value::as_str).unwrap_or("");
+    if !matches!(phase, "active" | "waiting" | "finished") {
+        return Err("cache_session.phase must be active, waiting, or finished".to_string());
+    }
+    Ok(())
+}
+
+/// `POST /v1/models/:model_uid/cache_sessions` (`models:read`).
+pub async fn update_cache_session(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    AxumPath(model_uid): AxumPath<String>,
+    Json(raw): Json<Value>,
+) -> Response {
+    let path = format!("/v1/models/{model_uid}/cache_sessions");
+    let principal = match require_auth(&state, "POST", &path, &headers, peer.0, &["models:read"]) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_model_access(principal.as_ref(), &model_uid, Some("LLM")) {
+        return resp;
+    }
+    if let Err(msg) = validate_cache_session_payload(&raw) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "detail": msg }))).into_response();
+    }
+    match state.supervisor.describe_model(&model_uid) {
+        Ok(desc) => {
+            let mtype = desc.get("model_type").and_then(Value::as_str).unwrap_or("");
+            if !mtype.eq_ignore_ascii_case("LLM") {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "detail": format!("Model `{model_uid}` is not an LLM model") })),
+                )
+                    .into_response();
+            }
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "detail": "This model does not support agent cache lifecycle hints" })),
+            )
+                .into_response()
+        }
+        Err(e) => supervisor_error_to_response(e),
+    }
 }
 
 pub async fn recommend_model(

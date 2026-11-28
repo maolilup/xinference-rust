@@ -384,6 +384,62 @@ class ModelEngineHost:
             kwargs = dict(params.get("kwargs") or {})
             return model.transcriptions(audio_bytes, **kwargs)
 
+    def get_runtime_context_length(self) -> Optional[int]:
+        """Query `model.get_runtime_context_length()` and normalize positive non-bool int."""
+        with self.using_model() as model:
+            fn = getattr(model, "get_runtime_context_length", None)
+            if not callable(fn):
+                return None
+            raw = fn()
+            if isinstance(raw, bool):
+                return None
+            if isinstance(raw, int) and raw > 0:
+                return int(raw)
+            try:
+                from xinference.model.llm.context_length import (  # type: ignore
+                    normalize_runtime_positive_int,
+                )
+
+                val = normalize_runtime_positive_int(raw)
+                return int(val) if isinstance(val, int) and not isinstance(val, bool) and val > 0 else None
+            except Exception:
+                return None
+
+    def apply_hot_reload(
+        self, model_config: Dict[str, Any], drain_timeout: float = 300.0
+    ) -> Dict[str, Any]:
+        """Drain active inference calls (up to drain_timeout) and apply in-place config patch."""
+        deadline = time.monotonic() + max(0.1, float(drain_timeout))
+        with self._cond:
+            self._unloading = True
+            try:
+                while self._active_calls > 0:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Timed out draining active calls after {drain_timeout}s"
+                        )
+                    self._cond.wait(timeout=min(0.05, remaining))
+                if self._model is None:
+                    raise RuntimeError("No model loaded")
+                for key, val in model_config.items():
+                    if key == "reasoning_content":
+                        for attr in ("reasoning_content", "_reasoning_content"):
+                            if hasattr(self._model, attr):
+                                setattr(self._model, attr, bool(val))
+                        gen_cfg = getattr(self._model, "_generate_config", None)
+                        if isinstance(gen_cfg, dict):
+                            gen_cfg["reasoning_content"] = bool(val)
+                self._meta.update(model_config)
+                return {
+                    "applied": True,
+                    "weights_reused": True,
+                    "model_config": dict(model_config),
+                }
+            finally:
+                self._unloading = False
+                self._cond.notify_all()
+
     def unload_model(self) -> Dict[str, Any]:
         with self._cond:
             self._unloading = True
