@@ -16,6 +16,7 @@ use crate::resource_reservation::{
     LaunchProgressSnapshot, ModelEventRecord, ResourceCoordinator, ResourceReservationRequest,
 };
 use crate::sdapi_requests::SdapiRequests;
+use crate::venv_provisioner::VenvProvisioner;
 
 #[derive(Debug, Error)]
 pub enum SupervisorError {
@@ -111,6 +112,8 @@ pub struct ReplicaSupervisor {
     /// Instance-owned writable virtualenv directory (server-trusted root).
     writable_virtualenv_dir: PathBuf,
     fallback_python_venv: Option<PathBuf>,
+    venv_provisioner: VenvProvisioner,
+    allow_test_adapter_overrides: bool,
     system_settings: Option<Arc<xf_store::SystemSettingsStore>>,
     generation_counter: AtomicU64,
     coordinator: ResourceCoordinator,
@@ -130,6 +133,11 @@ impl ReplicaSupervisor {
         writable_virtualenv_dir: PathBuf,
         fallback_python_venv: Option<PathBuf>,
     ) -> Self {
+        let venv_provisioner = VenvProvisioner::new(
+            writable_virtualenv_dir.clone(),
+            abi_config.clone(),
+            fallback_python_venv.clone(),
+        );
         Self {
             abi_config,
             ipc_config,
@@ -138,6 +146,8 @@ impl ReplicaSupervisor {
             writable_cache_dir,
             writable_virtualenv_dir,
             fallback_python_venv,
+            venv_provisioner,
+            allow_test_adapter_overrides: false,
             system_settings: None,
             generation_counter: AtomicU64::new(1),
             coordinator: ResourceCoordinator::new(),
@@ -151,6 +161,20 @@ impl ReplicaSupervisor {
     pub fn with_system_settings(mut self, settings: Arc<xf_store::SystemSettingsStore>) -> Self {
         self.system_settings = Some(settings);
         self
+    }
+
+    pub fn with_test_adapter_overrides(mut self, allow: bool) -> Self {
+        self.allow_test_adapter_overrides = allow;
+        self
+    }
+
+    pub fn with_auto_create_venv(mut self, enabled: bool) -> Self {
+        self.venv_provisioner.set_auto_create_venv(enabled);
+        self
+    }
+
+    pub fn allows_test_adapter_overrides(&self) -> bool {
+        self.allow_test_adapter_overrides
     }
 
     pub fn next_generation(&self) -> u64 {
@@ -171,6 +195,20 @@ impl ReplicaSupervisor {
         if req.model_name.trim().is_empty() {
             return Err(SupervisorError::BadRequest(
                 "model_name is required".to_string(),
+            ));
+        }
+        validate_path_segment("model_name", &req.model_name)?;
+        if let Some(ref eng) = req.model_engine {
+            if !eng.trim().is_empty() {
+                validate_path_segment("model_engine", eng)?;
+            }
+        }
+        if !self.allow_test_adapter_overrides
+            && (req.adapter_mode.is_some() || req.require_xinference_v420 == Some(false))
+        {
+            return Err(SupervisorError::BadRequest(
+                "Client-supplied `adapter_mode` and disabling `require_xinference_v420` are forbidden; runtime verification is strictly server-owned."
+                    .to_string(),
             ));
         }
         let model_uid = req
@@ -261,14 +299,27 @@ impl ReplicaSupervisor {
         gpu_indices: &[String],
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<(Vec<ActiveReplica>, Value), SupervisorError> {
-        let resolved_venv = self.resolve_model_venv(req)?;
-        let adapter_mode = req
-            .adapter_mode
-            .clone()
-            .unwrap_or_else(|| "model".to_string());
-        let require_v420 = req
-            .require_xinference_v420
-            .unwrap_or_else(|| adapter_mode != "mock");
+        let (adapter_mode, require_v420) = if self.allow_test_adapter_overrides {
+            let mode = req
+                .adapter_mode
+                .clone()
+                .unwrap_or_else(|| "model".to_string());
+            let require = req
+                .require_xinference_v420
+                .unwrap_or_else(|| mode != "mock");
+            (mode, require)
+        } else {
+            if req.adapter_mode.is_some() || req.require_xinference_v420 == Some(false) {
+                return Err(SupervisorError::BadRequest(
+                    "Client-supplied `adapter_mode` and disabling `require_xinference_v420` are forbidden."
+                        .to_string(),
+                ));
+            }
+            ("model".to_string(), true)
+        };
+        let resolved_venv = self
+            .resolve_or_provision_model_venv(model_uid, req, &adapter_mode, cancel_flag)
+            .await?;
 
         let mut replicas: Vec<ActiveReplica> = Vec::with_capacity(replica_count);
         let mut last_meta = json!({});
@@ -449,16 +500,52 @@ impl ReplicaSupervisor {
         false
     }
 
-    fn resolve_model_venv(&self, req: &LaunchModelRequest) -> Result<ResolvedVenv, SupervisorError> {
+    fn validate_resolved_venv(&self, resolved: &ResolvedVenv) -> Result<(), SupervisorError> {
+        if !self.is_allowed_venv_path(&resolved.venv_root) {
+            return Err(SupervisorError::BadRequest(format!(
+                "Resolved venv `{}` is outside server-allowed virtualenv roots",
+                resolved.venv_root.display()
+            )));
+        }
+        let venv_canon = std::fs::canonicalize(&resolved.venv_root).map_err(|e| {
+            SupervisorError::BadRequest(format!(
+                "Failed to canonicalize venv root `{}`: {e}",
+                resolved.venv_root.display()
+            ))
+        })?;
+        let py_canon = std::fs::canonicalize(&resolved.python_executable).map_err(|e| {
+            SupervisorError::BadRequest(format!(
+                "Failed to canonicalize python executable `{}`: {e}",
+                resolved.python_executable.display()
+            ))
+        })?;
+        if !py_canon.starts_with(&venv_canon) || !py_canon.is_file() {
+            return Err(SupervisorError::BadRequest(format!(
+                "Python executable `{}` escapes venv ownership root `{}`",
+                py_canon.display(),
+                venv_canon.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn try_resolve_existing_model_venv(
+        &self,
+        req: &LaunchModelRequest,
+    ) -> Result<Option<ResolvedVenv>, SupervisorError> {
+        validate_path_segment("model_name", &req.model_name)?;
+        if let Some(ref eng) = req.model_engine {
+            if !eng.trim().is_empty() {
+                validate_path_segment("model_engine", eng)?;
+            }
+        }
+
         if let Some(ref explicit) = req.virtual_env_dir {
             let explicit_path = Path::new(explicit);
-            if !self.is_allowed_venv_path(explicit_path) {
-                return Err(SupervisorError::BadRequest(format!(
-                    "virtual_env_dir `{explicit}` is outside server-allowed virtualenv roots"
-                )));
-            }
-            return ResolvedVenv::resolve(explicit_path, &self.abi_config, true)
-                .map_err(|e| SupervisorError::BadRequest(e.to_string()));
+            let resolved = ResolvedVenv::resolve(explicit_path, &self.abi_config, true)
+                .map_err(|e| SupervisorError::BadRequest(e.to_string()))?;
+            self.validate_resolved_venv(&resolved)?;
+            return Ok(Some(resolved));
         }
 
         let engine_candidates: Vec<String> = match req.model_engine.as_deref() {
@@ -481,32 +568,95 @@ impl ReplicaSupervisor {
                 let eng_dir = model_dir.join(eng);
                 if let Some(venv_path) = pick_latest_python_subdir(&eng_dir) {
                     if let Ok(v) = ResolvedVenv::resolve(&venv_path, &self.abi_config, true) {
-                        return Ok(v);
+                        self.validate_resolved_venv(&v)?;
+                        return Ok(Some(v));
                     }
                 }
             }
             // Also scan any engine directory under `<v4_root>/<model_name>`
             if let Ok(rd) = std::fs::read_dir(&model_dir) {
                 for entry in rd.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if validate_path_segment("model_engine_dir", name).is_err() {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
                     if entry.path().is_dir() {
                         if let Some(venv_path) = pick_latest_python_subdir(&entry.path()) {
                             if let Ok(v) = ResolvedVenv::resolve(&venv_path, &self.abi_config, true)
                             {
-                                return Ok(v);
+                                self.validate_resolved_venv(&v)?;
+                                return Ok(Some(v));
                             }
                         }
                     }
                 }
             }
         }
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    fn resolve_model_venv(&self, req: &LaunchModelRequest) -> Result<ResolvedVenv, SupervisorError> {
+        if let Some(resolved) = self.try_resolve_existing_model_venv(req)? {
+            return Ok(resolved);
+        }
 
         if let Some(ref fallback) = self.fallback_python_venv {
-            return ResolvedVenv::resolve(fallback, &self.abi_config, true)
-                .map_err(|e| SupervisorError::BadRequest(e.to_string()));
+            let resolved = ResolvedVenv::resolve(fallback, &self.abi_config, true)
+                .map_err(|e| SupervisorError::BadRequest(e.to_string()))?;
+            self.validate_resolved_venv(&resolved)?;
+            return Ok(resolved);
         }
 
         Err(SupervisorError::BadRequest(format!(
             "No virtualenv found for model `{}` (engine={:?}) and no fallback venv configured",
+            req.model_name, req.model_engine
+        )))
+    }
+
+    async fn resolve_or_provision_model_venv(
+        &self,
+        model_uid: &str,
+        req: &LaunchModelRequest,
+        adapter_mode: &str,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<ResolvedVenv, SupervisorError> {
+        if let Some(resolved) = self.try_resolve_existing_model_venv(req)? {
+            return Ok(resolved);
+        }
+
+        if self.venv_provisioner.auto_create_enabled() && adapter_mode != "mock" {
+            self.coordinator.update_progress(
+                model_uid,
+                0.05,
+                "LAUNCHING",
+                "Provisioning isolated Python v4 virtualenv on first launch",
+            );
+            let provisioned = self
+                .venv_provisioner
+                .provision_model_venv(
+                    req,
+                    &self.xinference_home,
+                    &self.writable_cache_dir,
+                    cancel_flag,
+                )
+                .await?;
+            self.validate_resolved_venv(&provisioned)?;
+            return Ok(provisioned);
+        }
+
+        if let Some(ref fallback) = self.fallback_python_venv {
+            let resolved = ResolvedVenv::resolve(fallback, &self.abi_config, true)
+                .map_err(|e| SupervisorError::BadRequest(e.to_string()))?;
+            self.validate_resolved_venv(&resolved)?;
+            return Ok(resolved);
+        }
+
+        Err(SupervisorError::BadRequest(format!(
+            "No virtualenv found for model `{}` (engine={:?}) and auto-creation disabled / no fallback venv configured",
             req.model_name, req.model_engine
         )))
     }
@@ -811,6 +961,19 @@ fn parse_gpu_indices(gpu_idx: Option<&Value>) -> Vec<String> {
     }
 }
 
+pub(crate) fn validate_path_segment(label: &str, value: &str) -> Result<(), SupervisorError> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains(['/', '\\', ':', '\0'])
+    {
+        return Err(SupervisorError::BadRequest(format!(
+            "Invalid `{label}` path segment: `{value}`"
+        )));
+    }
+    Ok(())
+}
+
 fn now_ts() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -869,5 +1032,146 @@ mod tests {
             matches!(err, SupervisorError::BadRequest(_)),
             "expected BadRequest for outside venv, got {err:?}"
         );
+    }
+
+    #[test]
+    fn resolve_model_venv_rejects_traversal_and_symlink_escape_during_autodiscovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed_writable = tmp.path().join("writable_venvs");
+        let allowed_shared = tmp.path().join("shared_venvs");
+        let outside_dir = tmp.path().join("outside_abi_base");
+        std::fs::create_dir_all(&allowed_writable).unwrap();
+        std::fs::create_dir_all(&allowed_shared).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let rogue_venv = tmp.path().join("rogue_target");
+        std::fs::create_dir_all(rogue_venv.join("Scripts")).unwrap();
+        std::fs::write(rogue_venv.join("pyvenv.cfg"), "version = 3.12.5\n").unwrap();
+        std::fs::write(rogue_venv.join("Scripts").join("python.exe"), b"").unwrap();
+
+        // Plant a directory junction inside allowed_shared/evil-model/default/3.12.5 -> rogue_target
+        let eng_dir = allowed_shared.join("evil-model").join("default");
+        std::fs::create_dir_all(&eng_dir).unwrap();
+        let junction_path = eng_dir.join("3.12.5");
+        let mk_status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction_path.to_str().unwrap(),
+                rogue_venv.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(mk_status.success(), "mklink /J failed");
+
+        let abi = AbiBaseConfig::from_env(tmp.path().join("py"))
+            .with_virtualenv_root(&allowed_shared)
+            .with_abi_base("3.12", vec![outside_dir.clone()]);
+        let sup = ReplicaSupervisor::new(
+            abi,
+            IpcRuntimeConfig::default(),
+            tmp.path().join("home"),
+            None,
+            tmp.path().join("writable_cache").join("v2"),
+            allowed_writable,
+            None,
+        );
+
+        let traversal_req = LaunchModelRequest {
+            model_uid: None,
+            model_name: "../rogue_target".to_string(),
+            model_type: "LLM".to_string(),
+            model_engine: Some("default".to_string()),
+            model_format: None,
+            model_size_in_billions: None,
+            quantization: None,
+            replica: None,
+            n_gpu: None,
+            gpu_idx: None,
+            download_hub: None,
+            model_path: None,
+            virtual_env_dir: None,
+            adapter_mode: None,
+            require_xinference_v420: None,
+            max_in_flight: None,
+            extra_kwargs: serde_json::Map::new(),
+        };
+        assert!(matches!(
+            sup.resolve_model_venv(&traversal_req).unwrap_err(),
+            SupervisorError::BadRequest(_)
+        ));
+
+        let junction_req = LaunchModelRequest {
+            model_name: "evil-model".to_string(),
+            ..traversal_req.clone()
+        };
+        assert!(matches!(
+            sup.resolve_model_venv(&junction_req).unwrap_err(),
+            SupervisorError::BadRequest(_)
+        ));
+
+        // Direct validation check on forged interpreter path outside venv root
+        let forged_resolved = ResolvedVenv {
+            venv_root: eng_dir.clone(),
+            python_executable: rogue_venv.join("Scripts").join("python.exe"),
+            python_version: "3.12.5".to_string(),
+            python_abi: "3.12".to_string(),
+            base_home: None,
+            include_system_site_packages: false,
+            abi_base_paths: vec![outside_dir],
+        };
+        assert!(matches!(
+            sup.validate_resolved_venv(&forged_resolved).unwrap_err(),
+            SupervisorError::BadRequest(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn launch_model_rejects_client_mock_and_disable_v420_by_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let abi = AbiBaseConfig::from_env(tmp.path().join("py"));
+        let sup = ReplicaSupervisor::new(
+            abi,
+            IpcRuntimeConfig::default(),
+            tmp.path().join("home"),
+            None,
+            tmp.path().join("writable_cache").join("v2"),
+            tmp.path().join("writable_venvs"),
+            None,
+        );
+        let mock_req = LaunchModelRequest {
+            model_uid: Some("bad-mock".to_string()),
+            model_name: "demo".to_string(),
+            model_type: "LLM".to_string(),
+            model_engine: Some("default".to_string()),
+            model_format: None,
+            model_size_in_billions: None,
+            quantization: None,
+            replica: None,
+            n_gpu: None,
+            gpu_idx: None,
+            download_hub: None,
+            model_path: None,
+            virtual_env_dir: None,
+            adapter_mode: Some("mock".to_string()),
+            require_xinference_v420: None,
+            max_in_flight: None,
+            extra_kwargs: serde_json::Map::new(),
+        };
+        assert!(matches!(
+            sup.launch_model(mock_req.clone()).await.unwrap_err(),
+            SupervisorError::BadRequest(_)
+        ));
+
+        let bypass_v420_req = LaunchModelRequest {
+            adapter_mode: None,
+            require_xinference_v420: Some(false),
+            ..mock_req
+        };
+        assert!(matches!(
+            sup.launch_model(bypass_v420_req).await.unwrap_err(),
+            SupervisorError::BadRequest(_)
+        ));
     }
 }

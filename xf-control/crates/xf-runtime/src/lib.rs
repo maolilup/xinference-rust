@@ -7,6 +7,7 @@ pub mod replica_supervisor;
 pub mod resource_reservation;
 mod sdapi_requests;
 pub mod supervisor_facade;
+pub mod venv_provisioner;
 
 pub use download_manager::{DownloadManager, DownloadManagerError, DownloadWorkerConfig};
 pub use dual_channel_session::{DualChannelSession, ReplicaStartOptions, RuntimeError};

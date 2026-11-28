@@ -104,6 +104,18 @@ pub async fn launch_model(
         .and_then(|v| v.as_str())
         .map(String::from);
 
+    if !state.supervisor.allows_test_adapter_overrides()
+        && (obj.contains_key("adapter_mode") || obj.contains_key("require_xinference_v420"))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "detail": "Client-supplied `adapter_mode` and `require_xinference_v420` are forbidden; runtime verification is strictly server-owned."
+            })),
+        )
+            .into_response();
+    }
+
     if obj.contains_key("virtual_env_dir") || obj.contains_key("model_python_executable") {
         return (
             StatusCode::BAD_REQUEST,

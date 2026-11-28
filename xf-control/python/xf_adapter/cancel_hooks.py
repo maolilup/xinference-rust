@@ -8,11 +8,26 @@ from __future__ import annotations
 
 import sys
 import threading
-from typing import Any, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 
 class RequestCancelledError(Exception):
     """Raised cooperatively inside an active inference call when CANCEL arrives."""
+
+
+_HOOK_LOCK = threading.Lock()
+_THREAD_CANCEL_STACKS: Dict[int, List[threading.Event]] = {}
+# Keyed by `id(mod)` -> [mod_ref, removable_handle, refcount]
+_MODULE_HOOKS: Dict[int, List[Any]] = {}
+
+
+def _thread_scoped_pre_hook(_module: Any, _inputs: Any) -> None:
+    events = _THREAD_CANCEL_STACKS.get(threading.get_ident())
+    if not events:
+        return
+    for ev in events:
+        if ev.is_set():
+            raise RequestCancelledError("Cancelled mid-inference via PyTorch forward hook")
 
 
 def _collect_torch_modules(root: Any, max_depth: int = 3) -> List[Any]:
@@ -62,43 +77,68 @@ def _collect_torch_modules(root: Any, max_depth: int = 3) -> List[Any]:
 
 
 class TorchCancelGuard:
-    """Context manager attaching lightweight `register_forward_pre_hook` checks to PyTorch
-    modules so synchronous blocking calls (such as `IndexTTS2.infer(...)`) abort mid-compute
-    within a single forward step when `cancel_event` is set.
-    """
+    """Context manager attaching refcounted thread-scoped `register_forward_pre_hook` checks to
+    PyTorch modules so concurrent requests on a shared model only observe their own thread's
+    `cancel_event` and abort cleanly without cancelling sibling threads."""
 
     def __init__(self, model_wrapper: Any, cancel_event: threading.Event) -> None:
         self._model_wrapper = model_wrapper
         self._cancel_event = cancel_event
-        self._handles: List[Any] = []
+        self._owner_tid: Optional[int] = None
+        self._tracked_mod_ids: List[int] = []
 
     def __enter__(self) -> "TorchCancelGuard":
         if self._cancel_event.is_set():
             raise RequestCancelledError("Cancelled before inference start")
 
         modules = _collect_torch_modules(self._model_wrapper)
-        cancel_ev = self._cancel_event
+        owner_tid = threading.get_ident()
 
-        def _pre_hook(_module: Any, _inputs: Any) -> None:
-            if cancel_ev.is_set():
-                raise RequestCancelledError("Cancelled mid-inference via PyTorch forward hook")
-
-        for mod in modules:
-            reg = getattr(mod, "register_forward_pre_hook", None)
-            if callable(reg):
-                try:
-                    self._handles.append(reg(_pre_hook))
-                except Exception:
-                    pass
+        with _HOOK_LOCK:
+            self._owner_tid = owner_tid
+            _THREAD_CANCEL_STACKS.setdefault(owner_tid, []).append(self._cancel_event)
+            for mod in modules:
+                mid = id(mod)
+                entry = _MODULE_HOOKS.get(mid)
+                if entry is not None:
+                    entry[2] += 1
+                    self._tracked_mod_ids.append(mid)
+                    continue
+                reg = getattr(mod, "register_forward_pre_hook", None)
+                if callable(reg):
+                    try:
+                        handle = reg(_thread_scoped_pre_hook)
+                        _MODULE_HOOKS[mid] = [mod, handle, 1]
+                        self._tracked_mod_ids.append(mid)
+                    except Exception:
+                        pass
         return self
 
     def __exit__(self, _exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
-        for h in self._handles:
-            try:
-                h.remove()
-            except Exception:
-                pass
-        self._handles.clear()
+        with _HOOK_LOCK:
+            if self._owner_tid is not None:
+                stack = _THREAD_CANCEL_STACKS.get(self._owner_tid)
+                if stack:
+                    for idx in range(len(stack) - 1, -1, -1):
+                        if stack[idx] is self._cancel_event:
+                            stack.pop(idx)
+                            break
+                    if not stack:
+                        _THREAD_CANCEL_STACKS.pop(self._owner_tid, None)
+                self._owner_tid = None
+
+            for mid in self._tracked_mod_ids:
+                entry = _MODULE_HOOKS.get(mid)
+                if entry is None:
+                    continue
+                entry[2] -= 1
+                if entry[2] <= 0:
+                    _MODULE_HOOKS.pop(mid, None)
+                    try:
+                        entry[1].remove()
+                    except Exception:
+                        pass
+            self._tracked_mod_ids.clear()
 
 
 def iter_cancellable(

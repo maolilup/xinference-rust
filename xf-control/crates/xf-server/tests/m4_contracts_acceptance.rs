@@ -87,15 +87,18 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
         .join("3.12.5");
     let abi_cfg = AbiBaseConfig::from_env(PathBuf::from(WORKSPACE_ROOT).join("python"))
         .with_abi_base("3.12", vec![PathBuf::from(ABI_312_BASE)]);
-    let supervisor = Arc::new(ReplicaSupervisor::new(
-        abi_cfg,
-        IpcRuntimeConfig::default(),
-        paths.xinference_home.clone(),
-        paths.cache_dir.clone(),
-        paths.writable_cache_dir.clone(),
-        paths.writable_virtualenv_dir.clone(),
-        Some(whisper_venv),
-    ));
+    let supervisor = Arc::new(
+        ReplicaSupervisor::new(
+            abi_cfg,
+            IpcRuntimeConfig::default(),
+            paths.xinference_home.clone(),
+            paths.cache_dir.clone(),
+            paths.writable_cache_dir.clone(),
+            paths.writable_virtualenv_dir.clone(),
+            Some(whisper_venv),
+        )
+        .with_test_adapter_overrides(true),
+    );
     let downloads = Arc::new(
         DownloadManager::open(&paths.download_tasks_db, &paths.writable_cache_dir, "127.0.0.1:19997")
             .unwrap(),
@@ -1072,4 +1075,74 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
 
     // Cleanup all mock models
     supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn http_rejects_client_mock_adapter_and_disable_v420_by_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("xf-home-strict");
+    std::fs::create_dir_all(&home).unwrap();
+    let paths = ResolvedStatePaths::resolve(&home, catalog_dir(), None, None);
+
+    let auth = AuthFacade::open(&paths, AuthRuntimeConfig::from_env(false)).unwrap();
+    let favorites = FavoritesStore::open(&paths.auth_db).unwrap();
+    let history = LaunchHistoryStore::open(&paths.launch_history_db).unwrap();
+    let settings = Arc::new(SystemSettingsStore::open(&paths.system_settings_file).unwrap());
+    let registry = RegistryFacade::load(&paths).unwrap();
+
+    let abi_cfg = AbiBaseConfig::from_env(PathBuf::from(WORKSPACE_ROOT).join("python"));
+    let supervisor = Arc::new(ReplicaSupervisor::new(
+        abi_cfg,
+        IpcRuntimeConfig::default(),
+        paths.xinference_home.clone(),
+        paths.cache_dir.clone(),
+        paths.writable_cache_dir.clone(),
+        paths.writable_virtualenv_dir.clone(),
+        None,
+    ));
+    let downloads = Arc::new(
+        DownloadManager::open(&paths.download_tasks_db, &paths.writable_cache_dir, "127.0.0.1:19997")
+            .unwrap(),
+    );
+    let maintenance = Arc::new(MaintenanceService::new(
+        paths.writable_virtualenv_dir.clone(),
+        None,
+        paths.writable_cache_dir.clone(),
+        None,
+        paths.xinference_home.clone(),
+        "127.0.0.1:19997".to_string(),
+    ));
+    let state = Arc::new(AppState {
+        paths,
+        auth,
+        favorites,
+        history,
+        settings,
+        registry,
+        supervisor,
+        downloads,
+        maintenance,
+        started_at: Instant::now(),
+        bind_addr: "127.0.0.1:19997".to_string(),
+    });
+    let app = build_router(state);
+
+    for bad_body in [
+        json!({"model_name": "demo", "model_type": "LLM", "adapter_mode": "mock"}),
+        json!({"model_name": "demo", "model_type": "LLM", "require_xinference_v420": false}),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/models")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body={bad_body}");
+    }
 }

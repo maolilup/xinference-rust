@@ -236,22 +236,25 @@ def dispatch_real_inference(
         audio_bytes = base64.b64decode(params.get("audio_base64", ""))
         kwargs = dict(params.get("kwargs") or {})
         with TorchCancelGuard(model, cancel_event):
-            return model.transcriptions(audio_bytes, **kwargs)
+            return _resolve_awaitable(model.transcriptions(audio_bytes, **kwargs))
 
     if method == "audio_translations":
         audio_bytes = base64.b64decode(params.get("audio_base64", ""))
         kwargs = dict(params.get("kwargs") or {})
         with TorchCancelGuard(model, cancel_event):
-            return model.translations(audio_bytes, **kwargs)
+            return _resolve_awaitable(model.translations(audio_bytes, **kwargs))
 
     if method == "audio_embeddings":
         audio_bytes = base64.b64decode(params.get("audio_base64", ""))
         kwargs = dict(params.get("kwargs") or {})
         with TorchCancelGuard(model, cancel_event):
-            return model.create_audio_embedding(audio_bytes, **kwargs)
+            embed_fn = getattr(model, "create_embedding", None) or getattr(
+                model, "create_audio_embedding"
+            )
+            return _resolve_awaitable(embed_fn(audio_bytes, **kwargs))
 
     if method == "audio_capabilities":
-        return model.get_audio_capabilities()
+        return _resolve_awaitable(model.get_audio_capabilities())
 
     if method == "audio_speech":
         text_input = params.get("input", "")
@@ -443,7 +446,7 @@ def dispatch_real_inference(
         encoding_format = params.get("encoding_format")
         kwargs = dict(params.get("kwargs") or {})
         with TorchCancelGuard(model, cancel_event):
-            res = model.create_embedding(inp, **kwargs)
+            res = _resolve_awaitable(model.create_embedding(inp, **kwargs))
         if encoding_format == "base64" and isinstance(res, dict):
             return _encode_embeddings_base64(res)
         return res
@@ -451,31 +454,35 @@ def dispatch_real_inference(
     if method == "convert_ids_to_tokens":
         inp = params.get("input")
         kwargs = dict(params.get("kwargs") or {})
-        return model.convert_ids_to_tokens(inp, **kwargs)
+        return _resolve_awaitable(model.convert_ids_to_tokens(inp, **kwargs))
 
     if method == "rerank":
         kwargs = dict(params.get("kwargs") or {})
         with TorchCancelGuard(model, cancel_event):
-            return model.rerank(
-                documents=params.get("documents") or [],
-                query=params.get("query"),
-                top_n=params.get("top_n"),
-                max_chunks_per_doc=params.get("max_chunks_per_doc"),
-                return_documents=bool(params.get("return_documents", False)),
-                return_len=bool(params.get("return_len", False)),
-                **kwargs,
+            return _resolve_awaitable(
+                model.rerank(
+                    documents=params.get("documents") or [],
+                    query=params.get("query"),
+                    top_n=params.get("top_n"),
+                    max_chunks_per_doc=params.get("max_chunks_per_doc"),
+                    return_documents=bool(params.get("return_documents", False)),
+                    return_len=bool(params.get("return_len", False)),
+                    **kwargs,
+                )
             )
 
     # ---------------- IMAGE / OCR ----------------
     if method == "image_generations":
         kwargs = dict(params.get("kwargs") or {})
         with TorchCancelGuard(model, cancel_event):
-            return model.text_to_image(
-                prompt=params.get("prompt", ""),
-                n=int(params.get("n", 1)),
-                size=params.get("size", "1024*1024"),
-                response_format=params.get("response_format", "url"),
-                **kwargs,
+            return _resolve_awaitable(
+                model.text_to_image(
+                    prompt=params.get("prompt", ""),
+                    n=int(params.get("n", 1)),
+                    size=params.get("size", "1024*1024"),
+                    response_format=params.get("response_format", "url"),
+                    **kwargs,
+                )
             )
 
     if method in ("image_variations", "image_edits"):
@@ -489,9 +496,21 @@ def dispatch_real_inference(
         with TorchCancelGuard(model, cancel_event):
             if mask_b64:
                 mask_img = Image.open(io.BytesIO(base64.b64decode(mask_b64)))
-                return model.inpainting(
-                    image=pil_imgs[0],
-                    mask_image=mask_img,
+                return _resolve_awaitable(
+                    model.inpainting(
+                        image=pil_imgs[0],
+                        mask_image=mask_img,
+                        prompt=params.get("prompt"),
+                        negative_prompt=params.get("negative_prompt"),
+                        n=int(params.get("n", 1)),
+                        size=params.get("size"),
+                        response_format=params.get("response_format", "url"),
+                        **kwargs,
+                    )
+                )
+            return _resolve_awaitable(
+                model.image_to_image(
+                    image=img_arg,
                     prompt=params.get("prompt"),
                     negative_prompt=params.get("negative_prompt"),
                     n=int(params.get("n", 1)),
@@ -499,14 +518,6 @@ def dispatch_real_inference(
                     response_format=params.get("response_format", "url"),
                     **kwargs,
                 )
-            return model.image_to_image(
-                image=img_arg,
-                prompt=params.get("prompt"),
-                negative_prompt=params.get("negative_prompt"),
-                n=int(params.get("n", 1)),
-                size=params.get("size"),
-                response_format=params.get("response_format", "url"),
-                **kwargs,
             )
 
     if method == "image_inpainting":
@@ -516,15 +527,17 @@ def dispatch_real_inference(
         mask = Image.open(io.BytesIO(base64.b64decode(params["mask_base64"])))
         kwargs = dict(params.get("kwargs") or {})
         with TorchCancelGuard(model, cancel_event):
-            return model.inpainting(
-                image=img,
-                mask_image=mask,
-                prompt=params.get("prompt"),
-                negative_prompt=params.get("negative_prompt"),
-                n=int(params.get("n", 1)),
-                size=params.get("size") or f"{img.width}*{img.height}",
-                response_format=params.get("response_format", "url"),
-                **kwargs,
+            return _resolve_awaitable(
+                model.inpainting(
+                    image=img,
+                    mask_image=mask,
+                    prompt=params.get("prompt"),
+                    negative_prompt=params.get("negative_prompt"),
+                    n=int(params.get("n", 1)),
+                    size=params.get("size") or f"{img.width}*{img.height}",
+                    response_format=params.get("response_format", "url"),
+                    **kwargs,
+                )
             )
 
     if method == "image_ocr":
@@ -534,14 +547,16 @@ def dispatch_real_inference(
         kwargs = dict(params.get("kwargs") or {})
         img = Image.open(io.BytesIO(raw_bytes))
         with TorchCancelGuard(model, cancel_event):
-            return model.ocr(image=img, **kwargs)
+            return _resolve_awaitable(model.ocr(image=img, **kwargs))
 
     if method == "image_docanalyze":
         raw_bytes = base64.b64decode(params["file_base64"])
         filename = params.get("filename", "doc.pdf")
         kwargs = dict(params.get("kwargs") or {})
         with TorchCancelGuard(model, cancel_event):
-            return model.docanalyze(file_bytes=raw_bytes, filename=filename, **kwargs)
+            return _resolve_awaitable(
+                model.docanalyze(file_bytes=raw_bytes, filename=filename, **kwargs)
+            )
 
     # ---------------- Extended Modalities (M4): SDAPI / ControlNet / Video / World / Flexible ----------------
     if method in ("sdapi_txt2img", "sdapi_img2img"):
