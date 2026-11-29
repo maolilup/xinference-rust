@@ -95,10 +95,19 @@ xf-control/
 
 ## Quick Start (Windows)
 
-Install and start from the repository root. The install was verified with Rust 1.91. Running models requires a Xinference v4.2.0 Python environment. If you already have one, activate it before starting.
+### Install
+
+From the repository root, install from source using Rust 1.91.
 
 ```powershell
 cargo install --path xf-control/crates/xf-server --locked
+```
+
+### Start
+
+Run the following command from the repository root. Running models requires a Xinference v4.2.0 Python environment. If you already have one, activate it before starting.
+
+```powershell
 xf-server
 ```
 

@@ -95,10 +95,19 @@ xf-control/
 
 ## 快速开始（Windows）
 
-在仓库根目录从源码安装并启动。安装使用 Rust 1.91（已验证），运行模型需要 Xinference v4.2.0 Python 环境，已有环境可在启动前激活。
+### 安装
+
+在仓库根目录使用 Rust 1.91 从源码安装。
 
 ```powershell
 cargo install --path xf-control/crates/xf-server --locked
+```
+
+### 启动
+
+在仓库根目录运行以下命令。运行模型需要 Xinference v4.2.0 Python 环境，已有环境可在启动前激活。
+
+```powershell
 xf-server
 ```
 
