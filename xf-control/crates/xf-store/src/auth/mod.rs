@@ -7,8 +7,8 @@ mod persisted_secret;
 pub mod scope_alias;
 
 pub use auth_facade::{
-    AuthError, AuthFacade, AuthRequestContext, AuthenticatedPrincipal, CreatedApiKeyResponse,
-    LoginResponse, ERROR_CODE_IP_BANNED, ERROR_CODE_KEY_BANNED,
+    AuthError, AuthFacade, AuthRequestContext, AuthenticatedPrincipal, BenchmarkCredential,
+    CreatedApiKeyResponse, LoginResponse, ERROR_CODE_IP_BANNED, ERROR_CODE_KEY_BANNED,
 };
 pub use auth_sqlite::{
     ApiKeyRecord, ApiKeyUpdatePatch, AuthDbError, ModelPermission, UserRecord,

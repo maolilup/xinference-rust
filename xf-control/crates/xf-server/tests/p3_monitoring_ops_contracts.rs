@@ -17,7 +17,9 @@ use xf_config::{AbiBaseConfig, AuthRuntimeConfig, IpcRuntimeConfig, ResolvedStat
 use xf_registry::RegistryFacade;
 use xf_runtime::{AutostartScheduler, DownloadManager, MaintenanceService, ReplicaSupervisor};
 use xf_server::routes::cluster_routes::CONTRACT_VERSION;
-use xf_server::{build_router, AppState, BenchmarkService, MetricsRegistry, OidcService, OpsService};
+use xf_server::{
+    build_router, AppState, BenchmarkService, MetricsRegistry, OidcService, OpsService,
+};
 use xf_store::{
     AuthFacade, FavoritesStore, LaunchHistoryStore, MonitorConfigStore, SystemSettingsStore,
 };
@@ -54,7 +56,11 @@ async fn read_json(resp: axum::response::Response) -> (StatusCode, Value) {
     (status, v)
 }
 
-fn build_test_state(home: &Path, auth_enabled: bool) -> (Arc<AppState>, Router, String) {
+fn build_test_state(
+    home: &Path,
+    auth_enabled: bool,
+    oidc: Arc<OidcService>,
+) -> (Arc<AppState>, Router, String) {
     let paths = ResolvedStatePaths::resolve(home, catalog_dir(), None, None);
     let auth = AuthFacade::open(&paths, AuthRuntimeConfig::from_env(auth_enabled)).unwrap();
     let setup_tok = auth.setup_token().unwrap().unwrap_or_default();
@@ -119,7 +125,7 @@ fn build_test_state(home: &Path, auth_enabled: bool) -> (Arc<AppState>, Router, 
         monitor_config,
         metrics,
         ops,
-        oidc: OidcService::new(),
+        oidc,
         benchmarks,
         registry,
         supervisor,
@@ -152,7 +158,11 @@ async fn send_req(
         }
         None => Body::empty(),
     };
-    let resp = app.clone().oneshot(b.body(req_body).unwrap()).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(b.body(req_body).unwrap())
+        .await
+        .unwrap();
     read_json(resp).await
 }
 
@@ -172,7 +182,39 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("xf-p3-home");
     fs::create_dir_all(&home).unwrap();
-    let (state, app, setup_tok) = build_test_state(&home, true);
+    let worker_journal = home.join("worker-relaunches.json");
+    fs::write(
+        &worker_journal,
+        json!({
+            "version": 1,
+            "operations": {
+                "upstream-operation": {
+                    "operation_id": "upstream-operation",
+                    "source_worker": "127.0.0.1:19997",
+                    "source_incarnation": "upstream-source",
+                    "target_worker": "127.0.0.1:20000",
+                    "target_incarnation": "upstream-target",
+                    "python_executable": null,
+                    "status": "succeeded",
+                    "created_at": 1.0,
+                    "finished_at": 2.0
+                },
+                "legacy-operation": {
+                    "operation_id": "legacy-operation",
+                    "request_id": "wk-1",
+                    "source_worker": "127.0.0.1:19997",
+                    "source_pid": 123,
+                    "source_version": "4.2.0",
+                    "requested_version": "4.3.0",
+                    "status": "starting",
+                    "created_at": 3.0
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (state, app, setup_tok) = build_test_state(&home, true, OidcService::new());
 
     // Setup + login admin
     let (st_setup, _) = send_req(
@@ -203,7 +245,8 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
     let jwt = body_login["access_token"].as_str().unwrap().to_string();
 
     // 1. monitor_config.db CRUD + public ui_config + reopen persistence
-    let (st_unauth, _) = send_req(&app, Method::GET, "/v1/cluster/monitor_config", None, None).await;
+    let (st_unauth, _) =
+        send_req(&app, Method::GET, "/v1/cluster/monitor_config", None, None).await;
     assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
 
     let (st_ui0, ui0) = send_req(&app, Method::GET, "/v1/cluster/ui_config", None, None).await;
@@ -298,9 +341,44 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
     .await;
     assert_eq!(st_chat, StatusCode::OK);
 
+    for (key_config, expected_status) in [
+        (
+            json!({
+                "name": "restricted-metrics",
+                "model_permissions": [{"permission_type": "model_id", "permission_value": "allowed-model"}]
+            }),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            json!({"name": "expired-metrics", "expires_at": "2000-01-01T00:00:00"}),
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let (created_status, key) = send_req(
+            &app, Method::POST, "/v1/admin/keys", Some(&jwt), Some(key_config),
+        ).await;
+        assert_eq!(created_status, StatusCode::CREATED);
+        let (status, _) = send_req(
+            &app,
+            Method::POST,
+            "/v1/chat/completions",
+            key["key"].as_str(),
+            Some(json!({
+                "model": "prom-llm",
+                "messages": [{"role": "user", "content": "hello metrics"}]
+            })),
+        ).await;
+        assert_eq!(status, expected_status);
+    }
+
     let m_resp = app
         .clone()
-        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     let (st_metrics, metrics_text, metrics_ctype) = read_body_text(m_resp).await;
@@ -322,12 +400,29 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
         "xinference:output_tokens_total_counter{",
         "xinference:generate_tokens_total{",
         "xinference:time_to_first_token_seconds_count{",
+        "xinference:api_keys_active_total 1\n",
+        "xinference:api_keys_expired_total 1\n",
     ] {
         assert!(
             metrics_text.contains(needle),
             "missing `{needle}` in /metrics:\n{metrics_text}"
         );
     }
+    let key_metric_rows: Vec<_> = metrics_text
+        .lines()
+        .filter(|line| line.starts_with("xinference:api_key_requests_total{"))
+        .collect();
+    assert_eq!(key_metric_rows, [concat!(
+        "xinference:api_key_requests_total{model_id=\"prom-llm\",model_name=\"qwen2.5-instruct\",model_type=\"LLM\",",
+        "user=\"admin\",api_key_name=\"restricted-metrics\",status=\"denied\"} 1",
+    )]);
+    let duration_labels = r#"model_id="prom-llm",model_name="qwen2.5-instruct",model_type="LLM""#;
+    assert!(metrics_text.contains(&format!(
+        "xinference:api_key_request_duration_seconds_count{{{duration_labels}}} 1\n"
+    )));
+    assert!(metrics_text.contains(&format!(
+        "xinference:api_key_request_duration_seconds_bucket{{{duration_labels},le=\"+Inf\"}} 1\n"
+    )));
 
     // 3. /v1/address & /v1/supervisor
     let (st_addr, body_addr) = send_req(&app, Method::GET, "/v1/address", None, None).await;
@@ -338,7 +433,7 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
     assert_eq!(st_sup, StatusCode::OK);
     assert_eq!(body_sup["supervisor_ip"], "127.0.0.1:19997");
 
-    // 4. Unhosted 409 + Local Worker updates & relaunch against local mock PEP 503 index
+    // 4. Unhosted 409, Worker update checks and Worker journal recovery.
     let pypi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pypi_addr = pypi_listener.local_addr().unwrap();
     let pypi_app = Router::new().route("/simple/xinference/", get(mock_pypi_simple));
@@ -375,7 +470,11 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
         (Method::GET, "/v1/supervisor-relaunches", None),
     ] {
         let (st, _) = send_req(&app, method, path, Some(&jwt), body).await;
-        assert_eq!(st, StatusCode::CONFLICT, "unhosted {path} should return 409");
+        assert_eq!(
+            st,
+            StatusCode::CONFLICT,
+            "unhosted {path} should return 409"
+        );
     }
 
     let (st_bad_wk, _) = send_req(
@@ -426,11 +525,18 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
         Method::POST,
         "/v1/workers/127.0.0.1:19997/relaunch",
         Some(&jwt),
-        Some(json!({ "request_id": "wk-1", "version": "4.3.0" })),
+        Some(json!({ "request_id": "wk-new", "version": "4.3.0" })),
     )
     .await;
-    assert_eq!(st_wk_rel, StatusCode::ACCEPTED, "worker relaunch: {wk_rel}");
-    let wk_op_id = wk_rel["operation_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        st_wk_rel,
+        StatusCode::BAD_REQUEST,
+        "worker relaunch: {wk_rel}"
+    );
+    assert!(wk_rel["detail"]
+        .as_str()
+        .unwrap()
+        .contains("independent relaunch"));
 
     let (st_wk_idem, wk_idem) = send_req(
         &app,
@@ -441,7 +547,9 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
     )
     .await;
     assert_eq!(st_wk_idem, StatusCode::ACCEPTED);
-    assert_eq!(wk_idem["operation_id"], wk_op_id);
+    assert_eq!(wk_idem["operation_id"], "legacy-operation");
+    assert_eq!(wk_idem["status"], "failed");
+    assert!(wk_idem["finished_at"].is_number());
 
     let (st_wk_conflict, _) = send_req(
         &app,
@@ -453,31 +561,30 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
     .await;
     assert_eq!(st_wk_conflict, StatusCode::CONFLICT);
 
-    let mut wk_done = false;
-    for _ in 0..40 {
-        let (st, job) = send_req(
-            &app,
-            Method::GET,
-            &format!("/v1/worker-relaunches/{wk_op_id}"),
-            Some(&jwt),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        if job["status"] == "succeeded" {
-            assert_eq!(job["source_worker"], "127.0.0.1:19997");
-            assert_eq!(job["target_worker"], "127.0.0.1:19997");
-            assert_eq!(job["target_version"], "4.3.0");
-            wk_done = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    let journal: Value = serde_json::from_slice(&fs::read(worker_journal).unwrap()).unwrap();
+    let records = journal["operations"].as_object().unwrap();
+    assert_eq!(records.len(), 2);
+    let legacy = &records["legacy-operation"];
+    assert_eq!(legacy["status"], "failed");
+    for field in ["source_incarnation", "target_worker", "python_executable"] {
+        assert_eq!(legacy.get(field), Some(&Value::Null));
     }
-    assert!(wk_done, "worker relaunch should reach succeeded");
-    assert!(home.join("worker-relaunches.json").is_file());
+    let (st_wk_get, upstream) = send_req(
+        &app,
+        Method::GET,
+        "/v1/worker-relaunches/upstream-operation",
+        Some(&jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st_wk_get, StatusCode::OK);
+    assert_eq!(upstream["status"], "succeeded");
+    assert_eq!(upstream["target_incarnation"], "upstream-target");
+    assert!(upstream.get("source_pid").is_none());
 
     let shutdown_rx = state.shutdown_tx.subscribe();
-    let (st_abort, body_abort) = send_req(&app, Method::DELETE, "/v1/clusters", Some(&jwt), None).await;
+    let (st_abort, body_abort) =
+        send_req(&app, Method::DELETE, "/v1/clusters", Some(&jwt), None).await;
     assert_eq!(st_abort, StatusCode::OK);
     assert_eq!(body_abort["result"], true);
     assert!(*shutdown_rx.borrow());
@@ -508,6 +615,8 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
             "XINFERENCE_UPGRADE_INDEX_URL",
             format!("http://{pypi_addr}/simple"),
         )
+        .env_remove("XF_HOSTED_UPGRADE_EXECUTABLE")
+        .env_remove("XF_HOSTED_UPGRADE_VERSION")
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -518,26 +627,23 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
         .unwrap();
     let base_url = format!("http://127.0.0.1:{hosted_port}");
 
-    let mut ready = false;
+    let mut up_resp: Option<Value> = None;
     for _ in 0..80 {
-        if let Ok(r) = client.get(format!("{base_url}/status")).send().await {
-            if r.status().is_success() {
-                ready = true;
+        if let Ok(response) = client
+            .get(format!("{base_url}/v1/api/updates"))
+            .send()
+            .await
+        {
+            if response.status().is_success() {
+                up_resp = Some(response.json().await.unwrap());
                 break;
             }
+            assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(ready, "hosted xf-server did not become ready on {base_url}");
-
-    let up_resp: Value = client
-        .get(format!("{base_url}/v1/api/updates"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let up_resp =
+        up_resp.unwrap_or_else(|| panic!("hosted xf-server did not become ready on {base_url}"));
     assert_eq!(up_resp["latest_version"], "4.3.0");
     assert_eq!(up_resp["update_available"], true);
 
@@ -551,9 +657,20 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
         .unwrap();
     assert_eq!(sup_up_resp["latest_version"], "4.3.0");
 
+    let unavailable_upgrade = client
+        .post(format!("{base_url}/v1/api/relaunch"))
+        .json(&json!({ "request_id": "api-upgrade-1", "version": "4.3.0" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unavailable_upgrade.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+
     let rel_resp = client
         .post(format!("{base_url}/v1/api/relaunch"))
-        .json(&json!({ "request_id": "api-rel-1", "version": "4.3.0" }))
+        .json(&json!({ "request_id": "api-rel-1" }))
         .send()
         .await
         .unwrap();
@@ -574,7 +691,8 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
                 if job["status"] == "succeeded" {
                     let target_pid = job["target_pid"].as_u64().unwrap();
                     assert_ne!(target_pid, source_pid);
-                    assert_eq!(job["target_version"], "4.3.0");
+                    assert_eq!(job["source_version"], CONTRACT_VERSION);
+                    assert_eq!(job["target_version"], CONTRACT_VERSION);
                     api_succeeded = true;
                     break;
                 }
@@ -585,7 +703,11 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
     }
     assert!(api_succeeded, "hosted api relaunch did not reach succeeded");
 
-    let post_status = client.get(format!("{base_url}/status")).send().await.unwrap();
+    let post_status = client
+        .get(format!("{base_url}/status"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(post_status.status(), reqwest::StatusCode::OK);
 
     let abort_resp = client

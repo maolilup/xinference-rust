@@ -13,6 +13,7 @@ use xf_store::{
     ERROR_CODE_KEY_BANNED,
 };
 
+use crate::api_key_metrics_middleware::note_model_access;
 use crate::app_state::SharedState;
 
 /// Optional peer socket address extractor.
@@ -193,14 +194,24 @@ pub fn require_auth(
         .map_err(|e| auth_error_to_response(e, required_scopes))
 }
 
-/// Enforce `v4.2.0` API key `model_permissions` (`all` / `model_type` / `model_id`).
-/// JWT user sessions bypass per-key model restrictions.
+/// Enforce `v4.2.0` model permissions for API keys and benchmark credentials.
 pub fn check_model_access(
     principal: Option<&AuthenticatedPrincipal>,
     model_uid: &str,
     model_type: Option<&str>,
 ) -> Result<(), Response> {
-    let Some(AuthenticatedPrincipal::ApiKey { api_key, .. }) = principal else {
+    if let Some(AuthenticatedPrincipal::Benchmark { model_uid: target, .. }) = principal {
+        return if target == model_uid && model_type.is_none_or(|kind| kind == "LLM") {
+            Ok(())
+        } else {
+            Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "detail": format!("Benchmark credential does not have access to model: {model_uid}") })),
+            )
+                .into_response())
+        };
+    }
+    let Some(AuthenticatedPrincipal::ApiKey { user, api_key }) = principal else {
         return Ok(());
     };
     let allowed = api_key.model_permissions.iter().any(|p| match p.permission_type.as_str() {
@@ -209,6 +220,7 @@ pub fn check_model_access(
         "model_id" => p.permission_value.as_deref() == Some(model_uid),
         _ => false,
     });
+    note_model_access(model_uid, model_type, &user.username, &api_key.name, allowed);
     if allowed {
         Ok(())
     } else {

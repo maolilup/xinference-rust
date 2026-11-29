@@ -8,6 +8,7 @@ to exit cleanly while allowing concurrent multiplexed calls when `max_in_flight 
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import gc
 import importlib
@@ -16,7 +17,15 @@ import sys
 import threading
 import time
 import types
-from typing import Any, Dict, Iterator
+from typing import Any, Dict, Iterator, Optional
+
+from .realtime_host import (
+    MockRealtimeAdapter,
+    RealtimeEndpointError,
+    RealtimeRuntimeHost,
+    supports_realtime,
+)
+from .request_ledger import RequestRejectedError
 
 
 def _wrap_cache_method_two_tier(cls: Any) -> None:
@@ -302,19 +311,26 @@ def _create_single_modality_instance(params: Dict[str, Any]) -> Any:
 class ModelEngineHost:
     """Loads and hosts a v4.2.0 model instance directly without Xoscar Actor/SubPool."""
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._cond = threading.Condition(self._lock)
+    def __init__(self, max_in_flight: int = 1, *, mock: bool = False) -> None:
+        self._lifecycle_lock = threading.Lock()
+        self._cond = threading.Condition()
         self._model: Any = None
+        self._mock_model = MockRealtimeAdapter() if mock else None
         self._meta: Dict[str, Any] = {}
+        self._max_in_flight = max_in_flight
         self._active_calls: int = 0
-        self._unloading: bool = False
+        self._active_realtime = 0
+        self._reconfiguring = False
+        self._quarantined = False
+        self._realtime = RealtimeRuntimeHost()
 
-    def load_model(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        with self._cond:
+    def load_model(
+        self, params: Dict[str, Any], *, cancel_event=None, emit_progress=None
+    ) -> Dict[str, Any]:
+        with self._lifecycle_lock, self._cond:
             if self._model is not None:
                 raise RuntimeError("A model is already loaded in this adapter process")
-            if self._unloading:
+            if self._quarantined:
                 raise RuntimeError("Adapter is currently unloading")
             t0 = time.perf_counter()
             _ensure_builtin_registered(
@@ -323,11 +339,17 @@ class ModelEngineHost:
                 model_engine=params.get("model_engine"),
             )
             t1 = time.perf_counter()
-            created = _create_single_modality_instance(params)
-            t2 = time.perf_counter()
-            model = created[0] if isinstance(created, tuple) else created
-            model.load()
-            t3 = time.perf_counter()
+            progress_context = contextlib.nullcontext()
+            if emit_progress is not None and cancel_event is not None:
+                from .launch_download_progress import report_model_downloads
+
+                progress_context = report_model_downloads(cancel_event, emit_progress)
+            with progress_context:
+                created = _create_single_modality_instance(params)
+                t2 = time.perf_counter()
+                model = created[0] if isinstance(created, tuple) else created
+                model.load()
+                t3 = time.perf_counter()
 
             cuda_allocated_mib = None
             device_str = getattr(model, "_device", None)
@@ -340,9 +362,14 @@ class ModelEngineHost:
             except Exception:
                 pass
 
-            model_spec = getattr(model, "model_spec", None)
-            abilities = list(getattr(model_spec, "model_ability", []) or [])
-            ctx_len = getattr(model_spec, "context_length", None)
+            family = getattr(model, "model_family", None)
+            spec = getattr(model, "model_spec", None)
+            abilities = getattr(family, "model_ability", None)
+            if abilities is None:
+                abilities = getattr(spec, "model_ability", None)
+            ctx_len = getattr(family, "context_length", None)
+            if ctx_len is None:
+                ctx_len = getattr(spec, "context_length", None)
 
             self._model = model
             self._meta = {
@@ -351,7 +378,7 @@ class ModelEngineHost:
                 "model_name": params["model_name"],
                 "model_engine": params.get("model_engine"),
                 "model_class": type(model).__name__,
-                "model_ability": abilities,
+                "model_ability": list(abilities or []),
                 "context_length": ctx_len,
                 "device": str(device_str) if device_str is not None else None,
                 "register_ms": round((t1 - t0) * 1000.0, 2),
@@ -365,19 +392,70 @@ class ModelEngineHost:
     @contextlib.contextmanager
     def using_model(self) -> Iterator[Any]:
         with self._cond:
-            if self._unloading:
-                raise RuntimeError("Model is unloading")
-            if self._model is None:
+            if self._reconfiguring or self._quarantined or self._realtime.draining:
+                raise RequestRejectedError("replica_busy", "Model is draining")
+            model = self._model if self._model is not None else self._mock_model
+            if model is None:
                 raise RuntimeError("No model loaded")
+            if self._active_calls + self._active_realtime >= self._max_in_flight:
+                raise RequestRejectedError("replica_busy", "Model request limit reached")
             self._active_calls += 1
-            model = self._model
         try:
-            yield model
+            if model is not self._mock_model and supports_realtime(model):
+                with self._realtime.file_inference():
+                    with self._cond:
+                        if self._quarantined or self._realtime.draining:
+                            raise RequestRejectedError("replica_busy", "Model is draining")
+                    yield model
+            else:
+                yield model
         finally:
             with self._cond:
                 self._active_calls -= 1
                 if self._active_calls == 0:
                     self._cond.notify_all()
+
+    def issue_realtime_endpoint(
+        self, model_uid: str, replica_model_uid: str, subject: str, task: str
+    ) -> Dict[str, Any]:
+        with self._lifecycle_lock:
+            if self._quarantined or self._realtime.draining:
+                raise RealtimeEndpointError("endpoint_unavailable", "Realtime endpoint is draining")
+            model = self._mock_model if self._mock_model is not None else self._model
+            if model is None:
+                raise RealtimeEndpointError("endpoint_unavailable", "No model loaded")
+            return self._realtime.issue_endpoint(
+                model=model,
+                model_uid=model_uid,
+                replica_model_uid=replica_model_uid,
+                subject=subject,
+                task=task,
+                admission=self._admit_realtime,
+            )
+
+    def _admit_realtime(self) -> bool:
+        handler = asyncio.current_task()
+        assert handler is not None
+        with self._cond:
+            if self._reconfiguring or self._quarantined:
+                return False
+            if self._active_calls + self._active_realtime >= self._max_in_flight:
+                return False
+            self._active_realtime += 1
+            # Upstream settles native invocation and session cleanup before this task exits.
+            handler.add_done_callback(self._release_realtime)
+        return True
+
+    def _release_realtime(self, _handler: asyncio.Task) -> None:
+        with self._cond:
+            self._active_realtime -= 1
+            self._cond.notify_all()
+
+    def stop_realtime(self) -> None:
+        with self._lifecycle_lock:
+            with self._cond:
+                self._quarantined = True
+            self._realtime.stop()
 
     def transcribe(self, params: Dict[str, Any], audio_bytes: bytes) -> Any:
         with self.using_model() as model:
@@ -409,46 +487,58 @@ class ModelEngineHost:
         self, model_config: Dict[str, Any], drain_timeout: float = 300.0
     ) -> Dict[str, Any]:
         """Drain active inference calls (up to drain_timeout) and apply in-place config patch."""
+        desired = model_config.get("reasoning_content")
+        if set(model_config) != {"reasoning_content"} or type(desired) is not bool:
+            raise ValueError("Hot reload requires a boolean reasoning_content setting")
         deadline = time.monotonic() + max(0.1, float(drain_timeout))
-        with self._cond:
-            self._unloading = True
+        with self._lifecycle_lock, self._cond:
+            if self._quarantined or self._realtime.draining:
+                raise RuntimeError("Model is draining")
+            model = self._model
+            if model is None:
+                raise RuntimeError("No model loaded")
+            reload = getattr(model, "reload", None)
+            get_config = getattr(model, "get_reload_config", None)
+            if not callable(reload) or not callable(get_config):
+                raise ValueError("This model does not support hot reload")
+            self._reconfiguring = True
             try:
-                while self._active_calls > 0:
+                while self._active_calls or self._active_realtime:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise TimeoutError(
-                            f"Timed out draining active calls after {drain_timeout}s"
+                        raise RequestRejectedError(
+                            "replica_busy", f"Timed out draining active calls after {drain_timeout}s"
                         )
-                    self._cond.wait(timeout=min(0.05, remaining))
-                if self._model is None:
-                    raise RuntimeError("No model loaded")
-                for key, val in model_config.items():
-                    if key == "reasoning_content":
-                        for attr in ("reasoning_content", "_reasoning_content"):
-                            if hasattr(self._model, attr):
-                                setattr(self._model, attr, bool(val))
-                        gen_cfg = getattr(self._model, "_generate_config", None)
-                        if isinstance(gen_cfg, dict):
-                            gen_cfg["reasoning_content"] = bool(val)
-                self._meta.update(model_config)
+                    self._cond.wait(timeout=remaining)
+                if "reasoning_content" not in get_config().get("hot_parameters", ()):
+                    raise ValueError("This model does not support reasoning-content parsing")
+                reload(model_config, lambda _stage: None)
+                applied = get_config().get("model_config", {}).get("reasoning_content")
+                actual = getattr(getattr(model, "reasoning_parser", None), "reasoning_content", None)
+                if applied is not desired or actual is not desired:
+                    raise RuntimeError("The engine did not apply reasoning_content to its parser")
+                self._meta["reasoning_content"] = applied
                 return {
                     "applied": True,
                     "weights_reused": True,
-                    "model_config": dict(model_config),
+                    "model_config": {"reasoning_content": applied},
                 }
             finally:
-                self._unloading = False
+                self._reconfiguring = False
                 self._cond.notify_all()
 
     def unload_model(self) -> Dict[str, Any]:
-        with self._cond:
-            self._unloading = True
-            while self._active_calls > 0:
-                self._cond.wait(timeout=0.05)
-            t0 = time.perf_counter()
-            self._model = None
-            self._meta = {}
-            self._unloading = False
+        with self._lifecycle_lock:
+            with self._cond:
+                self._quarantined = True
+            # Until stop succeeds, both the runtime and the model remain owned.
+            self._realtime.stop()
+            with self._cond:
+                while self._active_calls or self._active_realtime:
+                    self._cond.wait()
+                t0 = time.perf_counter()
+                self._model = None
+                self._meta = {}
             gc.collect()
             try:
                 torch_mod = sys.modules.get("torch")
@@ -457,5 +547,7 @@ class ModelEngineHost:
                     torch_mod.cuda.ipc_collect()
             except Exception:
                 pass
+            with self._cond:
+                self._quarantined = False
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             return {"status": "unloaded", "unload_inner_ms": elapsed_ms}

@@ -77,6 +77,11 @@ impl AutostartScheduler {
         self.wakeup.notify_one();
     }
 
+    pub fn on_configuration_changed(&self, model_uid: &str) {
+        self.states.lock().unwrap().remove(model_uid);
+        self.trigger();
+    }
+
     /// Spawn the background autostart reconciliation loop (for `xf-server` runtime and explicit autostart tests).
     pub fn spawn_background(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let this = Arc::clone(self);
@@ -208,9 +213,9 @@ impl AutostartScheduler {
             match self.supervisor.start_launch_model(req, true).await {
                 Ok(_) => {
                     let mut guard = self.states.lock().unwrap();
-                    let st = guard
-                        .entry(uid.clone())
-                        .or_insert_with(|| AutostartEntryState::new(&uid));
+                    let Some(st) = guard.get_mut(&uid) else {
+                        continue;
+                    };
                     st.status = "active".to_string();
                     st.attempts = 0;
                     st.last_started_ts = Some(now_ts());
@@ -222,9 +227,9 @@ impl AutostartScheduler {
                     let err_str = err.to_string();
                     let reached_limit = {
                         let mut guard = self.states.lock().unwrap();
-                        let st = guard
-                            .entry(uid.clone())
-                            .or_insert_with(|| AutostartEntryState::new(&uid));
+                        let Some(st) = guard.get_mut(&uid) else {
+                            continue;
+                        };
                         st.status = "error".to_string();
                         st.last_error = Some(err_str.clone());
                         st.message = if st.attempts >= rec.max_retries {

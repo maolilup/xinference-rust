@@ -1,10 +1,17 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, RwLock, RwLockReadGuard};
 use std::thread;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::catalog_updater::{
+    lock_downloaded_catalog, prepare_downloaded_catalog, replace_downloaded_catalog,
+    stage_downloaded_catalog,
+};
+use crate::catalog_validation::record_name;
 use crate::model_type::ModelType;
 use crate::registry_facade::RegistryError;
 
@@ -16,14 +23,133 @@ pub struct CatalogEntry {
     pub raw: Value,
 }
 
-pub(crate) struct BuiltinLoadOutput {
-    pub entries: Vec<CatalogEntry>,
-    pub json_files_loaded: usize,
+pub(crate) struct BuiltinCatalog {
+    packaged_dir: PathBuf,
+    downloaded_dir: PathBuf,
+    entries: RwLock<Vec<CatalogEntry>>,
+    publication: Mutex<()>,
+}
+
+impl BuiltinCatalog {
+    pub(crate) fn load(
+        packaged_dir: PathBuf,
+        downloaded_dir: PathBuf,
+    ) -> Result<(Self, usize), RegistryError> {
+        let builtin = load_builtin_catalog(&packaged_dir)?;
+        let entries = overlay_downloaded_builtins(builtin.entries, &downloaded_dir, None);
+        Ok((
+            Self {
+                packaged_dir,
+                downloaded_dir,
+                entries: RwLock::new(entries),
+                publication: Mutex::new(()),
+            },
+            builtin.json_files_loaded,
+        ))
+    }
+
+    pub(crate) fn entries(&self) -> RwLockReadGuard<'_, Vec<CatalogEntry>> {
+        self.entries.read().unwrap()
+    }
+
+    pub(crate) fn reload(&self) -> Result<(), RegistryError> {
+        let _publication = self.publication.lock().unwrap();
+        let entries = self.prepare_snapshot(None)?;
+        *self.entries.write().unwrap() = entries;
+        Ok(())
+    }
+
+    pub(crate) fn publish(
+        &self,
+        model_type: ModelType,
+        data: Value,
+        model_name: Option<&str>,
+    ) -> Result<(), RegistryError> {
+        let _publication = self.publication.lock().unwrap();
+        let target = downloaded_catalog_path(&self.downloaded_dir, model_type);
+        let _file_lock = lock_downloaded_catalog(&target)?;
+        let records = prepare_downloaded_catalog(&target, model_type, data, model_name)?;
+        let staged = stage_downloaded_catalog(&target, &records)?;
+        let updated = self.prepare_snapshot(Some((model_type, records)))?;
+
+        // Build the full snapshot first. Readers can resume once disk and memory are committed.
+        let mut entries = self.entries.write().unwrap();
+        replace_downloaded_catalog(staged, &target)?;
+        *entries = updated;
+        Ok(())
+    }
+
+    fn prepare_snapshot(
+        &self,
+        candidate: Option<(ModelType, Vec<Value>)>,
+    ) -> Result<Vec<CatalogEntry>, RegistryError> {
+        let builtin = load_builtin_catalog(&self.packaged_dir)?;
+        Ok(overlay_downloaded_builtins(
+            builtin.entries,
+            &self.downloaded_dir,
+            candidate,
+        ))
+    }
+}
+
+fn downloaded_catalog_path(root: &Path, model_type: ModelType) -> PathBuf {
+    let name = model_type.dir_name();
+    root.join(name).join(format!("{name}_models.json"))
+}
+
+fn overlay_downloaded_builtins(
+    mut base: Vec<CatalogEntry>,
+    downloaded_dir: &Path,
+    mut candidate: Option<(ModelType, Vec<Value>)>,
+) -> Vec<CatalogEntry> {
+    for model_type in ModelType::ALL {
+        let items = if candidate
+            .as_ref()
+            .is_some_and(|(kind, _)| *kind == model_type)
+        {
+            candidate.take().unwrap().1
+        } else {
+            let file = downloaded_catalog_path(downloaded_dir, model_type);
+            let Ok(text) = fs::read_to_string(file) else {
+                continue;
+            };
+            let Ok(items) = serde_json::from_str::<Vec<Value>>(&text) else {
+                continue;
+            };
+            items
+        };
+
+        let mut downloaded_names = HashSet::new();
+        let mut additions = Vec::new();
+        for item in items {
+            if let Some(name) = record_name(&item).filter(|name| !name.is_empty()) {
+                downloaded_names.insert(name.to_string());
+                additions.push(CatalogEntry {
+                    model_type,
+                    model_name: name.to_string(),
+                    is_builtin: true,
+                    raw: item,
+                });
+            }
+        }
+        if !additions.is_empty() {
+            base.retain(|entry| {
+                !(entry.model_type == model_type && downloaded_names.contains(&entry.model_name))
+            });
+            base.extend(additions);
+        }
+    }
+    base
+}
+
+struct BuiltinLoadOutput {
+    entries: Vec<CatalogEntry>,
+    json_files_loaded: usize,
 }
 
 /// Load all built-in categorized JSON files in parallel across model categories to minimize
 /// cold NTFS metadata latency on Windows.
-pub(crate) fn load_builtin_catalog(model_dir: &Path) -> Result<BuiltinLoadOutput, RegistryError> {
+fn load_builtin_catalog(model_dir: &Path) -> Result<BuiltinLoadOutput, RegistryError> {
     let mut file_tasks: Vec<(ModelType, PathBuf)> = Vec::new();
     for mt in ModelType::ALL {
         let models_subdir = model_dir.join(mt.dir_name()).join("models");

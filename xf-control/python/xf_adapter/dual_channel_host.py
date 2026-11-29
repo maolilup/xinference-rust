@@ -30,7 +30,7 @@ from .framing import (
 )
 from .inference_handlers import dispatch_mock_inference, dispatch_real_inference
 from .model_engine import ModelEngineHost
-from .realtime_host import RealtimeRuntimeHost
+from .realtime_host import RealtimeEndpointError
 from .request_ledger import (
     GenerationInvalidatedError,
     InFlightEntry,
@@ -74,8 +74,7 @@ class DualChannelHost:
             cancel_wait_ms=cancel_wait_ms,
             max_in_flight=max_in_flight,
         )
-        self._engine = ModelEngineHost()
-        self._realtime = RealtimeRuntimeHost()
+        self._engine = ModelEngineHost(max_in_flight, mock=adapter_mode == "mock")
         self._stop_event = threading.Event()
         self._control_send_lock = threading.Lock()
         self._data_send_lock = threading.Lock()
@@ -302,12 +301,17 @@ class DualChannelHost:
                     )
             elif method == "load_model":
                 self._record_exec(seq)
-                res = self._engine.load_model(params)
+                def emit_progress(progress: Dict[str, Any]) -> None:
+                    with self._data_send_lock:
+                        send_json_frame(self._data_sock, FRAME_CHUNK, seq, progress)
+
+                res = self._engine.load_model(
+                    params, cancel_event=entry.cancel_event, emit_progress=emit_progress,
+                )
                 with self._data_send_lock:
                     send_json_frame(self._data_sock, FRAME_END, seq, {"result": res})
             elif method == "unload_model":
                 self._record_exec(seq)
-                self._realtime.stop()
                 res = self._engine.unload_model()
                 with self._data_send_lock:
                     send_json_frame(self._data_sock, FRAME_END, seq, {"result": res})
@@ -317,25 +321,7 @@ class DualChannelHost:
                 replica_uid = os.environ.get("XINFERENCE_MODEL_UID") or f"{model_uid}-rep0"
                 subject = str(params.get("subject") or "")
                 task = str(params.get("task") or "audio.transcription")
-                if self._adapter_mode == "mock":
-                    res = self._realtime.issue_endpoint(
-                        model=None,
-                        model_uid=model_uid,
-                        replica_model_uid=replica_uid,
-                        subject=subject,
-                        task=task,
-                        is_mock=True,
-                    )
-                else:
-                    with self._engine.using_model() as model:
-                        res = self._realtime.issue_endpoint(
-                            model=model,
-                            model_uid=model_uid,
-                            replica_model_uid=replica_uid,
-                            subject=subject,
-                            task=task,
-                            is_mock=False,
-                        )
+                res = self._engine.issue_realtime_endpoint(model_uid, replica_uid, subject, task)
                 with self._data_send_lock:
                     send_json_frame(self._data_sock, FRAME_END, seq, {"result": res})
             elif method == "get_runtime_context_length":
@@ -361,8 +347,6 @@ class DualChannelHost:
                 with self._data_send_lock:
                     send_json_frame(self._data_sock, FRAME_END, seq, {"result": res})
             else:
-                self._record_exec(seq)
-
                 def _emit_json(chunk_obj: Dict[str, Any]) -> None:
                     with self._data_send_lock:
                         send_json_frame(self._data_sock, FRAME_CHUNK, seq, chunk_obj)
@@ -371,23 +355,13 @@ class DualChannelHost:
                     with self._data_send_lock:
                         send_binary_chunk(self._data_sock, seq, chunk_bytes)
 
-                if self._adapter_mode == "mock":
-                    mock_res = dispatch_mock_inference(
-                        method, params, entry.cancel_event, _emit_json, _emit_binary
-                    )
-                    if mock_res is None:
-                        with self._data_send_lock:
-                            send_json_frame(
-                                self._data_sock,
-                                FRAME_ERROR,
-                                seq,
-                                {"code": "unknown_method", "message": f"Unknown method: {method}"},
-                            )
+                with self._engine.using_model() as model:
+                    self._record_exec(seq)
+                    if self._adapter_mode == "mock":
+                        res = dispatch_mock_inference(
+                            method, params, entry.cancel_event, _emit_json, _emit_binary
+                        )
                     else:
-                        with self._data_send_lock:
-                            send_json_frame(self._data_sock, FRAME_END, seq, {"result": mock_res})
-                else:
-                    with self._engine.using_model() as model:
                         res = dispatch_real_inference(
                             model,
                             method,
@@ -396,7 +370,15 @@ class DualChannelHost:
                             _emit_json,
                             _emit_binary,
                         )
-                    with self._data_send_lock:
+                with self._data_send_lock:
+                    if self._adapter_mode == "mock" and res is None:
+                        send_json_frame(
+                            self._data_sock,
+                            FRAME_ERROR,
+                            seq,
+                            {"code": "unknown_method", "message": f"Unknown method: {method}"},
+                        )
+                    else:
                         send_json_frame(self._data_sock, FRAME_END, seq, {"result": res})
         except RequestCancelledError as ce:
             cancelled = True
@@ -414,7 +396,10 @@ class DualChannelHost:
             pass
         except Exception as exc:
             try:
-                err_code = "bad_request" if isinstance(exc, ValueError) else "execution_error"
+                if isinstance(exc, (RealtimeEndpointError, RequestRejectedError)):
+                    err_code = exc.code
+                else:
+                    err_code = "bad_request" if isinstance(exc, ValueError) else "execution_error"
                 with self._data_send_lock:
                     send_json_frame(
                         self._data_sock,
@@ -508,7 +493,7 @@ class DualChannelHost:
                 ctrl_thread.join(timeout=0.5)
             self._stop_event.set()
             try:
-                self._realtime.stop()
+                self._engine.stop_realtime()
             except Exception:
                 pass
             for sock in (self._data_sock, self._control_sock):

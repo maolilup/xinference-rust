@@ -1,4 +1,4 @@
-use chrono::{Duration, NaiveDateTime, Utc};
+use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use serde::Serialize;
 use thiserror::Error;
 use xf_config::{AuthRuntimeConfig, RateLimitLayerConfig, ResolvedStatePaths};
@@ -16,6 +16,11 @@ use crate::auth::persisted_secret::load_or_create_persisted_secret;
 use crate::auth::scope_alias::{
     normalize_scopes, API_KEY_ALLOWED_SCOPES, INITIAL_ADMIN_PERMISSIONS,
 };
+
+mod benchmark_credentials;
+
+pub use benchmark_credentials::{BenchmarkCredential, BenchmarkIdentity};
+use benchmark_credentials::BenchmarkCredentials;
 
 pub const ERROR_CODE_IP_BANNED: &str = "ip_banned";
 pub const ERROR_CODE_KEY_BANNED: &str = "key_banned";
@@ -46,13 +51,16 @@ pub enum AuthenticatedPrincipal {
         user: UserRecord,
         api_key: ApiKeyRecord,
     },
+    Benchmark {
+        user: UserRecord,
+        model_uid: String,
+    },
 }
 
 impl AuthenticatedPrincipal {
     pub fn user(&self) -> &UserRecord {
         match self {
-            Self::JwtUser { user } => user,
-            Self::ApiKey { user, .. } => user,
+            Self::JwtUser { user } | Self::ApiKey { user, .. } | Self::Benchmark { user, .. } => user,
         }
     }
 
@@ -104,6 +112,7 @@ pub struct AuthFacade {
     jwt: JwtSigner,
     encryption_key: [u8; 32],
     rate_limiter: IpKeyRateLimiter,
+    benchmark_credentials: BenchmarkCredentials,
     config: AuthRuntimeConfig,
 }
 
@@ -125,6 +134,7 @@ impl AuthFacade {
             jwt: JwtSigner::new(jwt_secret, config.access_token_expire_minutes),
             encryption_key: derive_encryption_key(&enc_key_str),
             rate_limiter: IpKeyRateLimiter::new(config.rate_limit.clone()),
+            benchmark_credentials: BenchmarkCredentials::default(),
             config,
         })
     }
@@ -516,6 +526,18 @@ impl AuthFacade {
         Ok(self.db.list_api_keys(user_id)?)
     }
 
+    /// Return the current counts of active and expired enabled API keys, respectively.
+    pub fn api_key_counts(&self) -> Result<(usize, usize), AuthError> {
+        let expirations = self.db.enabled_api_key_expirations()?;
+        let now = Utc::now();
+        let expired = expirations
+            .iter()
+            .flatten()
+            .filter(|expires_at| is_expired_at(expires_at, now))
+            .count();
+        Ok((expirations.len() - expired, expired))
+    }
+
     pub fn get_api_key_by_id(&self, key_id: i64) -> Result<Option<ApiKeyRecord>, AuthError> {
         Ok(self.db.get_api_key_by_id(key_id)?)
     }
@@ -646,8 +668,11 @@ impl AuthFacade {
             ));
         };
 
-        // 2. API key lookup by SHA-256 hash.
+        // Job credentials and API keys are looked up by SHA-256 hash.
         let key_hash = sha256_hex(token);
+        if let Some(result) = self.authenticate_benchmark_credential(ctx, &key_hash) {
+            return result;
+        }
         if let Some(api_key) = self.db.get_api_key_by_hash(&key_hash)? {
             let is_expired = api_key
                 .expires_at
@@ -741,7 +766,7 @@ impl AuthFacade {
         let user = self
             .db
             .get_user_by_id(claims.user_id)?
-            .filter(|u| u.enabled)
+            .filter(|u| u.enabled && u.token_version == claims.token_version)
             .ok_or_else(|| AuthError::Unauthorized("Could not validate credentials".into()))?;
 
         if user.must_change_password && !is_own_password_change(ctx.method, ctx.path, user.id) {
@@ -820,14 +845,18 @@ fn check_user_scopes(user_permissions: &[String], required: &[&str]) -> Result<(
 }
 
 fn is_expired_iso(iso: &str) -> bool {
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso) {
-        return Utc::now() > dt.with_timezone(&Utc);
+    is_expired_at(iso, Utc::now())
+}
+
+fn is_expired_at(iso: &str, now: DateTime<Utc>) -> bool {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(iso) {
+        return now > dt.with_timezone(&Utc);
     }
     if let Ok(naive) = NaiveDateTime::parse_from_str(iso, "%Y-%m-%dT%H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(iso, "%Y-%m-%dT%H:%M:%S"))
         .or_else(|_| NaiveDateTime::parse_from_str(iso, "%Y-%m-%d %H:%M:%S"))
     {
-        return Utc::now().naive_utc() > naive;
+        return now.naive_utc() > naive;
     }
     false
 }

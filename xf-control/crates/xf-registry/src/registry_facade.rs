@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -11,10 +10,9 @@ use xf_config::ResolvedStatePaths;
 use crate::auto_register_llm::{
     build_llm_registration_from_local_config, collect_allowed_register_roots,
 };
-use crate::builtin_catalog::{load_builtin_catalog, CatalogEntry};
+use crate::builtin_catalog::{BuiltinCatalog, CatalogEntry};
 use crate::catalog_updater::{
-    fetch_remote_catalog, resolve_catalog_download_url, store_downloaded_catalog,
-    validate_catalog_model_name,
+    fetch_remote_catalog, resolve_catalog_download_url, validate_catalog_model_name,
 };
 use crate::custom_storage::{path_exists_readonly, CustomModelStorage};
 use crate::engine_resolver::resolve_engines;
@@ -50,64 +48,21 @@ pub struct CatalogStats {
 }
 
 pub struct RegistryFacade {
-    builtin_catalog_dir: PathBuf,
-    downloaded_builtin_dir: PathBuf,
     register_roots: Vec<PathBuf>,
     catalog_download_url: RwLock<Option<String>>,
-    builtin_entries: RwLock<Vec<CatalogEntry>>,
+    builtin_catalog: Arc<BuiltinCatalog>,
     custom_entries: RwLock<Vec<CatalogEntry>>,
     custom_storage: CustomModelStorage,
     cache_root: Option<PathBuf>,
     stats: CatalogStats,
 }
 
-fn overlay_downloaded_builtins(
-    mut base: Vec<CatalogEntry>,
-    downloaded_builtin_dir: &Path,
-) -> Vec<CatalogEntry> {
-    for mt in ModelType::ALL {
-        let dir_name = mt.dir_name();
-        let file = downloaded_builtin_dir
-            .join(dir_name)
-            .join(format!("{dir_name}_models.json"));
-        let Ok(text) = fs::read_to_string(&file) else {
-            continue;
-        };
-        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        let mut downloaded_names = HashSet::new();
-        let mut additions = Vec::new();
-        for item in items {
-            if let Some(name) = item
-                .get("model_name")
-                .or_else(|| item.get("model_family"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                downloaded_names.insert(name.to_string());
-                additions.push(CatalogEntry {
-                    model_type: mt,
-                    model_name: name.to_string(),
-                    is_builtin: true,
-                    raw: item,
-                });
-            }
-        }
-        if !additions.is_empty() {
-            base.retain(|e| !(e.model_type == mt && downloaded_names.contains(&e.model_name)));
-            base.extend(additions);
-        }
-    }
-    base
-}
-
 impl RegistryFacade {
     pub fn load(paths: &ResolvedStatePaths) -> Result<Self, RegistryError> {
         let start = std::time::Instant::now();
         let downloaded_builtin_dir = paths.custom_model_v2_dir.join("builtin");
-        let builtin = load_builtin_catalog(&paths.builtin_catalog_dir)?;
-        let merged_builtins = overlay_downloaded_builtins(builtin.entries, &downloaded_builtin_dir);
+        let (builtin_catalog, json_files_loaded) =
+            BuiltinCatalog::load(paths.builtin_catalog_dir.clone(), downloaded_builtin_dir)?;
 
         let custom_storage = CustomModelStorage::new(
             paths.custom_model_dir.clone(),
@@ -115,6 +70,7 @@ impl RegistryFacade {
         );
         let custom_entries = custom_storage.load_all()?;
 
+        let merged_builtins = builtin_catalog.entries();
         let mut unique_models_by_type = BTreeMap::new();
         for mt in ModelType::ALL {
             let mut names = HashSet::new();
@@ -129,11 +85,12 @@ impl RegistryFacade {
         }
 
         let stats = CatalogStats {
-            json_files_loaded: builtin.json_files_loaded,
+            json_files_loaded,
             raw_entries_loaded: merged_builtins.len(),
             unique_models_by_type,
             load_elapsed_ms: start.elapsed().as_millis(),
         };
+        drop(merged_builtins);
 
         let mut register_roots = vec![
             paths.custom_model_dir.clone(),
@@ -144,11 +101,9 @@ impl RegistryFacade {
         }
 
         Ok(Self {
-            builtin_catalog_dir: paths.builtin_catalog_dir.clone(),
-            downloaded_builtin_dir,
             register_roots,
             catalog_download_url: RwLock::new(None),
-            builtin_entries: RwLock::new(merged_builtins),
+            builtin_catalog: Arc::new(builtin_catalog),
             custom_entries: RwLock::new(custom_entries),
             custom_storage,
             cache_root: paths.cache_dir.clone(),
@@ -161,26 +116,13 @@ impl RegistryFacade {
     }
 
     pub fn reload_builtin_catalog(&self) -> Result<(), RegistryError> {
-        let builtin = load_builtin_catalog(&self.builtin_catalog_dir)?;
-        let merged = overlay_downloaded_builtins(builtin.entries, &self.downloaded_builtin_dir);
-        *self.builtin_entries.write().unwrap() = merged;
-        Ok(())
+        self.builtin_catalog.reload()
     }
 
     pub async fn update_model_type(&self, model_type_str: &str) -> Result<String, RegistryError> {
         let mt = ModelType::parse(model_type_str)
             .ok_or_else(|| RegistryError::UnsupportedModelType(model_type_str.to_string()))?;
-        let base_url = resolve_catalog_download_url(
-            self.catalog_download_url.read().unwrap().as_deref(),
-        );
-        let data = fetch_remote_catalog(&base_url, mt, None).await?;
-        let type_lower = mt.dir_name();
-        let target_path = self
-            .downloaded_builtin_dir
-            .join(type_lower)
-            .join(format!("{type_lower}_models.json"));
-        store_downloaded_catalog(&target_path, data, None)?;
-        self.reload_builtin_catalog()?;
+        self.refresh_catalog(mt, None).await?;
         Ok(mt.dir_name().to_string())
     }
 
@@ -192,18 +134,24 @@ impl RegistryFacade {
         let mt = ModelType::parse(model_type_str)
             .ok_or_else(|| RegistryError::UnsupportedModelType(model_type_str.to_string()))?;
         let clean_name = validate_catalog_model_name(model_name)?;
+        self.refresh_catalog(mt, Some(clean_name)).await?;
+        Ok((mt.dir_name().to_string(), clean_name.to_string()))
+    }
+
+    async fn refresh_catalog(
+        &self,
+        mt: ModelType,
+        model_name: Option<&str>,
+    ) -> Result<(), RegistryError> {
         let base_url = resolve_catalog_download_url(
             self.catalog_download_url.read().unwrap().as_deref(),
         );
-        let data = fetch_remote_catalog(&base_url, mt, Some(clean_name)).await?;
-        let type_lower = mt.dir_name();
-        let target_path = self
-            .downloaded_builtin_dir
-            .join(type_lower)
-            .join(format!("{type_lower}_models.json"));
-        store_downloaded_catalog(&target_path, data, Some(clean_name))?;
-        self.reload_builtin_catalog()?;
-        Ok((mt.dir_name().to_string(), clean_name.to_string()))
+        let data = fetch_remote_catalog(&base_url, mt, model_name).await?;
+        let builtin_catalog = Arc::clone(&self.builtin_catalog);
+        let model_name = model_name.map(str::to_owned);
+        tokio::task::spawn_blocking(move || builtin_catalog.publish(mt, data, model_name.as_deref()))
+            .await
+            .map_err(std::io::Error::other)?
     }
 
     pub fn auto_register_llm(&self, model_path: &str, model_family: &str) -> Result<Value, RegistryError> {
@@ -219,7 +167,7 @@ impl RegistryFacade {
     }
 
     pub fn builtin_prompts_map(&self) -> HashMap<String, Map<String, Value>> {
-        let builtins = self.builtin_entries.read().unwrap();
+        let builtins = self.builtin_catalog.entries();
         let mut out: HashMap<String, Map<String, Value>> = HashMap::new();
         for entry in builtins.iter().filter(|e| e.model_type == ModelType::Llm) {
             if out.contains_key(&entry.model_name) {
@@ -281,7 +229,7 @@ impl RegistryFacade {
     ) -> Result<Vec<Value>, RegistryError> {
         let mt = ModelType::parse(model_type_str)
             .ok_or_else(|| RegistryError::UnsupportedModelType(model_type_str.to_string()))?;
-        let builtins = self.builtin_entries.read().unwrap();
+        let builtins = self.builtin_catalog.entries();
         let custom = self.custom_entries.read().unwrap();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
@@ -335,7 +283,7 @@ impl RegistryFacade {
     ) -> Result<Value, RegistryError> {
         let mt = ModelType::parse(model_type_str)
             .ok_or_else(|| RegistryError::UnsupportedModelType(model_type_str.to_string()))?;
-        let builtins = self.builtin_entries.read().unwrap();
+        let builtins = self.builtin_catalog.entries();
         let custom = self.custom_entries.read().unwrap();
         let found = builtins
             .iter()
@@ -370,9 +318,8 @@ impl RegistryFacade {
             .to_string();
 
         if self
-            .builtin_entries
-            .read()
-            .unwrap()
+            .builtin_catalog
+            .entries()
             .iter()
             .any(|e| e.model_type == mt && e.model_name == model_name)
         {
@@ -408,9 +355,8 @@ impl RegistryFacade {
         let mt = ModelType::parse(model_type_str)
             .ok_or_else(|| RegistryError::UnsupportedModelType(model_type_str.to_string()))?;
         if self
-            .builtin_entries
-            .read()
-            .unwrap()
+            .builtin_catalog
+            .entries()
             .iter()
             .any(|e| e.model_type == mt && e.model_name == model_name)
         {
@@ -438,7 +384,7 @@ impl RegistryFacade {
     ) -> Result<Vec<Value>, RegistryError> {
         let mt = ModelType::parse(model_type_str)
             .ok_or_else(|| RegistryError::UnsupportedModelType(model_type_str.to_string()))?;
-        let builtins = self.builtin_entries.read().unwrap();
+        let builtins = self.builtin_catalog.entries();
         let custom = self.custom_entries.read().unwrap();
         let matching: Vec<&CatalogEntry> = builtins
             .iter()
@@ -461,7 +407,7 @@ impl RegistryFacade {
                 .ok_or_else(|| RegistryError::UnsupportedModelType(s.to_string()))?,
             None => ModelType::Llm,
         };
-        let builtins = self.builtin_entries.read().unwrap();
+        let builtins = self.builtin_catalog.entries();
         let custom = self.custom_entries.read().unwrap();
         let matching: Vec<&CatalogEntry> = builtins
             .iter()
@@ -475,7 +421,7 @@ impl RegistryFacade {
     }
 
     pub fn builtin_families(&self) -> Value {
-        let builtins = self.builtin_entries.read().unwrap();
+        let builtins = self.builtin_catalog.entries();
         let mut out = Map::new();
         for mt in ModelType::ALL {
             let mut families: Vec<String> = builtins

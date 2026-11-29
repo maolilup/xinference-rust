@@ -1,3 +1,4 @@
+mod api_key_metrics_middleware;
 pub mod app_state;
 pub mod auth_guard;
 pub mod benchmark_service;

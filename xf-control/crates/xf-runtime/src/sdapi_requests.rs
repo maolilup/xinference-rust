@@ -4,12 +4,14 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
+use tokio::sync::Notify;
 
 use crate::{MultiplexedSession, RuntimeError, StreamEvent, SupervisorError};
 
 const DEFAULT_PROGRESS_RETENTION: Duration = Duration::from_secs(300);
 const MAX_RETAINED_REQUESTS: usize = 4096;
 const MAX_RETAINED_ID_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_ABORT_BLOCK_SECONDS: i64 = 30;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RequestProgressSnapshot {
@@ -33,6 +35,8 @@ struct ActiveRequest {
     last_progress_interval: f64,
     seconds_per_progress: Option<f64>,
     invocation: Option<Invocation>,
+    abort_before_dispatch: Arc<Notify>,
+    aborted: bool,
 }
 
 #[derive(Clone)]
@@ -48,6 +52,7 @@ struct RequestState {
     finished: HashMap<Arc<str>, FinishedRequest>,
     finished_order: VecDeque<(Instant, Arc<str>)>,
     finished_id_bytes: usize,
+    blocked_until: HashMap<(String, String), Instant>,
 }
 
 pub(crate) struct SdapiRequests {
@@ -124,8 +129,28 @@ impl SdapiRequests {
             return Ok(session.invoke_unary(method, params, wait).await?);
         };
         let registration = self.register(model_uid, request_id)?;
-        let mut stream = session.invoke_stream(method, params).await?;
-        registration.bind(session.clone(), stream.request_seq());
+        let permit = tokio::select! {
+            biased;
+            _ = registration.abort_before_dispatch.notified() => {
+                return Err(request_aborted(request_id).into());
+            }
+            result = session.reserve_data_slot() => result?,
+        };
+        // Claim the invocation while holding the same lock used by abort.
+        let mut stream = {
+            let mut state = self.state.lock().unwrap();
+            let active = state.active.get_mut(&registration.id).unwrap();
+            if active.aborted {
+                return Err(request_aborted(request_id).into());
+            }
+            let stream = session.commit_invoke_with_permit(permit, None, method, params)?;
+            active.invocation = Some(Invocation {
+                session: session.clone(),
+                seq: stream.request_seq(),
+                cancel_requested: false,
+            });
+            stream
+        };
         let deadline = Instant::now() + wait;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -194,7 +219,8 @@ impl SdapiRequests {
         &self,
         model_uid: &str,
         request_id: &str,
-    ) -> Result<&'static str, RuntimeError> {
+        block_seconds: i64,
+    ) -> Result<&'static str, SupervisorError> {
         enum AbortLookup {
             Active(Arc<MultiplexedSession>, u64),
             AlreadyHandled,
@@ -202,6 +228,21 @@ impl SdapiRequests {
         }
         let lookup = {
             let mut state = self.state.lock().unwrap();
+            let now = Instant::now();
+            state.blocked_until.retain(|_, until| *until > now);
+            if block_seconds > 0 {
+                let until = now.checked_add(Duration::from_secs(block_seconds as u64))
+                    .ok_or_else(|| SupervisorError::BadRequest("block_duration is too large".into()))?;
+                let key = (model_uid.to_string(), request_id.to_string());
+                if !state.blocked_until.contains_key(&key)
+                    && (state.blocked_until.len() >= MAX_RETAINED_REQUESTS
+                        || state.blocked_until.keys().map(|(model, id)| model.len() + id.len()).sum::<usize>()
+                            .saturating_add(key.0.len() + key.1.len()) > MAX_RETAINED_ID_BYTES)
+                {
+                    return Err(SupervisorError::ServiceUnavailable("Request cancel ledger is full".into()));
+                }
+                state.blocked_until.insert(key, until);
+            }
             if let Some(active) = state.active.get_mut(request_id) {
                 if active.model_uid != model_uid {
                     AbortLookup::NotFound
@@ -213,7 +254,9 @@ impl SdapiRequests {
                         AbortLookup::Active(inv.session.clone(), inv.seq)
                     }
                 } else {
-                    AbortLookup::NotFound
+                    active.aborted = true;
+                    active.abort_before_dispatch.notify_one();
+                    AbortLookup::AlreadyHandled
                 }
             } else if state
                 .finished
@@ -235,7 +278,7 @@ impl SdapiRequests {
                     return Err(RuntimeError::UnexpectedFrameSeq {
                         expected: seq,
                         actual: ack.request_seq,
-                    });
+                    }.into());
                 }
                 match ack.status.as_str() {
                     "cancelled_in_flight" | "recorded_early_cancel"
@@ -244,7 +287,7 @@ impl SdapiRequests {
                         Ok("DONE")
                     }
                     "already_settled" if !ack.generation_invalidated => Ok("NO_OP"),
-                    _ => Err(RuntimeError::GenerationInvalidated(ack.status)),
+                    _ => Err(RuntimeError::GenerationInvalidated(ack.status).into()),
                 }
             }
         }
@@ -256,13 +299,18 @@ impl SdapiRequests {
         request_id: &str,
     ) -> Result<RequestRegistration<'_>, SupervisorError> {
         let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        state.blocked_until.retain(|_, until| *until > now);
+        if state.blocked_until.contains_key(&(model_uid.to_string(), request_id.to_string())) {
+            return Err(request_aborted(request_id).into());
+        }
         if state.active.contains_key(request_id) {
             return Err(SupervisorError::Conflict(format!(
                 "Request `{request_id}` is already active"
             )));
         }
-        let now = Instant::now();
         let id: Arc<str> = request_id.into();
+        let abort_before_dispatch = Arc::new(Notify::new());
         state.active.insert(
             id.clone(),
             ActiveRequest {
@@ -274,9 +322,11 @@ impl SdapiRequests {
                 last_progress_interval: 0.0,
                 seconds_per_progress: None,
                 invocation: None,
+                abort_before_dispatch: abort_before_dispatch.clone(),
+                aborted: false,
             },
         );
-        Ok(RequestRegistration { owner: self, id })
+        Ok(RequestRegistration { owner: self, id, abort_before_dispatch })
     }
 
     fn claim_interrupt(
@@ -295,6 +345,13 @@ impl SdapiRequests {
         }
         invocation.cancel_requested = true;
         Some((invocation.session.clone(), invocation.seq))
+    }
+}
+
+fn request_aborted(request_id: &str) -> RuntimeError {
+    RuntimeError::RemoteError {
+        code: "cancelled".into(),
+        message: format!("The request has been aborted: {request_id}"),
     }
 }
 
@@ -323,19 +380,10 @@ impl RequestState {
 struct RequestRegistration<'a> {
     owner: &'a SdapiRequests,
     id: Arc<str>,
+    abort_before_dispatch: Arc<Notify>,
 }
 
 impl RequestRegistration<'_> {
-    fn bind(&self, session: Arc<MultiplexedSession>, seq: u64) {
-        let mut state = self.owner.state.lock().unwrap();
-        let active = state.active.get_mut(&self.id).unwrap();
-        active.invocation = Some(Invocation {
-            session,
-            seq,
-            cancel_requested: false,
-        });
-    }
-
     fn update(&self, progress: f64) {
         let mut state = self.owner.state.lock().unwrap();
         let active = state.active.get_mut(&self.id).unwrap();

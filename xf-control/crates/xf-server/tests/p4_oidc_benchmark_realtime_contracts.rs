@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -74,6 +75,33 @@ impl Drop for EnvGuard {
     fn drop(&mut self) {
         std::env::remove_var(self.0);
     }
+}
+
+async fn assert_realtime_error(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    code: &str,
+    detail: &str,
+    close_code: u16,
+) {
+    let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let event: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(event, json!({ "event": "error", "code": code, "detail": detail }));
+    let close = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let WsMsg::Close(Some(frame)) = close else {
+        panic!("expected WebSocket close after the error event, got {close:?}");
+    };
+    assert_eq!(u16::from(frame.code), close_code);
+    assert!(frame.reason.is_empty());
 }
 
 #[derive(Clone)]
@@ -228,7 +256,11 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
     });
 
     // Build live xf-server with auth enabled + fallback venv for benchmark & realtime.
-    let auth = AuthFacade::open(&paths, AuthRuntimeConfig::from_env(true)).unwrap();
+    std::env::set_var("XINFERENCE_ALLOWED_IPS", "127.0.0.0/8, 192.0.2.10");
+    let _allowed_ips_guard = EnvGuard("XINFERENCE_ALLOWED_IPS");
+    let mut auth_config = AuthRuntimeConfig::from_env(true);
+    auth_config.trusted_proxies.insert("127.0.0.1".into());
+    let auth = AuthFacade::open(&paths, auth_config).unwrap();
     let setup_tok = auth.setup_token().unwrap().unwrap();
     let favorites = FavoritesStore::open(&paths.auth_db).unwrap();
     let history = Arc::new(LaunchHistoryStore::open(&paths.launch_history_db).unwrap());
@@ -275,14 +307,13 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
         supervisor.clone(),
     )
     .unwrap();
-    let oidc = OidcService::new();
-    oidc.set_config_override(Some(OidcConfig {
+    let oidc = OidcService::from_config(OidcConfig {
         enabled: true,
         issuer: idp_issuer,
         client_id: "xf-client".into(),
         client_secret: "xf-secret".into(),
         redirect_uri: format!("{base_url}/api/oidc/callback"),
-    }));
+    }, auth.config().auth_enabled).unwrap();
     let benchmarks =
         BenchmarkService::open(&paths.xinference_home, Some(PathBuf::from(FALLBACK_VENV))).unwrap();
 
@@ -313,7 +344,7 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
     });
     let app = build_router(state.clone());
     let server_handle = tokio::spawn(async move {
-        let _ = axum::serve(xf_listener, app)
+        let _ = axum::serve(xf_listener, app.into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.wait_for(|&v| v).await;
             })
@@ -723,6 +754,30 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
     let _origin_guard = EnvGuard("XINFERENCE_REALTIME_ALLOWED_ORIGINS");
     let ws_url = format!("ws://{xf_addr}/v1/models/p4-audio/realtime");
 
+    let mut bad_ip_req = ws_url.clone().into_client_request().unwrap();
+    bad_ip_req
+        .headers_mut()
+        .insert("Origin", "https://allowed.example".parse().unwrap());
+    bad_ip_req
+        .headers_mut()
+        .insert("X-Forwarded-For", "198.51.100.20".parse().unwrap());
+    match tokio_tungstenite::connect_async(bad_ip_req).await {
+        Err(tungstenite::Error::Http(resp)) => assert_eq!(resp.status().as_u16(), 403),
+        other => panic!("expected client IP denial before Bearer auth, got: {other:?}"),
+    }
+
+    let mut allowed_ip_req = ws_url.clone().into_client_request().unwrap();
+    allowed_ip_req
+        .headers_mut()
+        .insert("Origin", "https://allowed.example".parse().unwrap());
+    allowed_ip_req
+        .headers_mut()
+        .insert("X-Forwarded-For", "192.0.2.10".parse().unwrap());
+    match tokio_tungstenite::connect_async(allowed_ip_req).await {
+        Err(tungstenite::Error::Http(resp)) => assert_eq!(resp.status().as_u16(), 401),
+        other => panic!("expected Bearer auth after client IP admission, got: {other:?}"),
+    }
+
     // 3a. Disallowed Origin rejected at HTTP handshake with 403
     let mut bad_origin_req = ws_url.clone().into_client_request().unwrap();
     bad_origin_req
@@ -751,10 +806,30 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
         .send(WsMsg::Text(json!({ "event": "input.end" }).to_string().into()))
         .await
         .unwrap();
-    let msg1 = ws_bad.next().await.unwrap().unwrap();
-    let err_ev: Value = serde_json::from_str(msg1.to_text().unwrap()).unwrap();
-    assert_eq!(err_ev["event"], "error");
-    assert_eq!(err_ev["code"], "invalid_state");
+    assert_realtime_error(&mut ws_bad, "invalid_state", "First message must be session.start", 1008).await;
+
+    let mut unsupported_req = ws_url.clone().into_client_request().unwrap();
+    unsupported_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {admin_jwt}").parse().unwrap(),
+    );
+    let (mut ws_unsupported, _) = tokio_tungstenite::connect_async(unsupported_req).await.unwrap();
+    ws_unsupported
+        .send(WsMsg::Text(
+            json!({
+                "event": "session.start",
+                "protocol_version": 1,
+                "task": "audio.unsupported",
+                "input": {}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert_realtime_error(
+        &mut ws_unsupported, "unsupported_task", "Model does not support this task", 1008,
+    ).await;
 
     // 3c. Full session.start -> PCM16 binary -> transcription.delta -> input.end -> closed
     let mut good_req = ws_url.clone().into_client_request().unwrap();
@@ -825,8 +900,8 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
     }
     assert!(saw_delta && saw_completed && saw_closed);
 
-    // 3d. Oversized frame (> 65536 bytes) rejected with close 1009 / capacity error
-    let mut big_req = ws_url.into_client_request().unwrap();
+    // 3d. Oversized messages return an error event followed by close 1009.
+    let mut big_req = ws_url.clone().into_client_request().unwrap();
     big_req
         .headers_mut()
         .insert("Origin", "https://allowed.example".parse().unwrap());
@@ -849,27 +924,22 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
         ))
         .await
         .unwrap();
-    let _ = ws_big.next().await.unwrap().unwrap();
+    let started = ws_big.next().await.unwrap().unwrap();
+    let event: Value = serde_json::from_str(started.to_text().unwrap()).unwrap();
+    assert_eq!(event["event"], "session.started");
     ws_big.send(WsMsg::Binary(vec![0u8; 65537].into())).await.unwrap();
-    let mut got_1009_or_capacity_reject = false;
-    for _ in 0..4 {
-        match tokio::time::timeout(Duration::from_secs(5), ws_big.next()).await {
-            Ok(Some(Ok(WsMsg::Close(Some(cf))))) if u16::from(cf.code) == 1009 => {
-                got_1009_or_capacity_reject = true;
-                break;
-            }
-            Ok(Some(Err(tungstenite::Error::Protocol(_)))) | Ok(None) => {
-                got_1009_or_capacity_reject = true;
-                break;
-            }
-            Ok(Some(Ok(WsMsg::Close(_)))) => {
-                got_1009_or_capacity_reject = true;
-                break;
-            }
-            _ => {}
-        }
-    }
-    assert!(got_1009_or_capacity_reject);
+    assert_realtime_error(&mut ws_big, "message_too_large", "Media frame exceeds limit", 1009).await;
+
+    let mut big_control_req = ws_url.into_client_request().unwrap();
+    big_control_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {admin_jwt}").parse().unwrap(),
+    );
+    let (mut ws_big_control, _) = tokio_tungstenite::connect_async(big_control_req).await.unwrap();
+    ws_big_control.send(WsMsg::Text("x".repeat(65537).into())).await.unwrap();
+    assert_realtime_error(
+        &mut ws_big_control, "message_too_large", "Control message exceeds limit", 1009,
+    ).await;
 
     // Cleanup models and servers cleanly
     assert_eq!(

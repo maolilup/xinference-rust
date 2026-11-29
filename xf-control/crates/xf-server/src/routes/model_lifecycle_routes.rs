@@ -261,7 +261,6 @@ pub async fn launch_model_by_version(
     };
 
     let mut launch_obj = obj.clone();
-    launch_obj.remove("model_version");
     launch_obj.insert("model_name".into(), Value::String(parsed.model_name));
     if let Some(size) = parsed.model_size_in_billions {
         launch_obj.insert("model_size_in_billions".into(), size);
@@ -337,39 +336,7 @@ pub async fn get_launch_progress(
     if let Err(resp) = require_auth(&state, "GET", &path, &headers, peer.0, &["models:read"]) {
         return resp;
     }
-    match state.supervisor.get_progress(&model_uid) {
-        Ok(p) => {
-            let (progress, stage) = match p.status.as_str() {
-                "READY" => (1.0, "completed"),
-                "ERROR" | "CANCELLING" => (0.0, "failed"),
-                "LOADING" => (p.progress.min(0.99), "loading"),
-                "LAUNCHING" => (p.progress.min(0.99), "launching"),
-                _ => (p.progress.min(0.99), "pending"),
-            };
-            Json(json!({
-                "progress": progress,
-                "stage": stage,
-                "download_files": [],
-                "replicas": [{
-                    "replica_id": 0,
-                    "replica_model_uid": format!("{model_uid}-rep0"),
-                    "status": p.status,
-                    "progress": progress,
-                    "stage": stage,
-                    "info": p.message,
-                    "download_files": [],
-                }],
-            }))
-            .into_response()
-        }
-        Err(_) => Json(json!({
-            "progress": 0.0,
-            "stage": "pending",
-            "download_files": [],
-            "replicas": [],
-        }))
-        .into_response(),
-    }
+    Json(state.supervisor.get_launch_progress_details(&model_uid)).into_response()
 }
 
 pub async fn cancel_launch_model(
@@ -382,7 +349,7 @@ pub async fn cancel_launch_model(
     if let Err(resp) = require_auth(&state, "POST", &path, &headers, peer.0, &["models:write"]) {
         return resp;
     }
-    match state.supervisor.cancel_launch(&model_uid) {
+    match state.supervisor.cancel_launch(&model_uid).await {
         Ok(()) => Json(Value::Null).into_response(),
         Err(e) => supervisor_error_to_response(e),
     }
@@ -586,14 +553,14 @@ pub async fn list_model_instances(
             json!({
                 "model_name": i.model_name,
                 "model_uid": i.model_uid,
-                "model_version": i.model_format,
+                "model_version": i.model_version,
                 "model_ability": [],
                 "replica": i.replica,
                 "status": i.status,
                 "instance_created_ts": 0,
                 "n_worker": 1,
                 "replica_statuses": [],
-                "can_cancel_launch": false,
+                "can_cancel_launch": state.supervisor.can_cancel_launch(&i.model_uid),
             })
         })
         .collect();

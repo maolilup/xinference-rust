@@ -3,26 +3,11 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::app_state::SharedState;
 use crate::auth_guard::{require_auth, MaybePeerAddr};
-use crate::ops_service::{validate_relaunch_body, OpsError};
-use crate::routes::cluster_routes::CONTRACT_VERSION;
-
-fn parse_optional_json_value(bytes: &[u8]) -> Result<Value, OpsError> {
-    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        return Ok(json!({}));
-    }
-    let v: Value = serde_json::from_slice(bytes)
-        .map_err(|_| OpsError::BadRequest("Invalid JSON request body".into()))?;
-    if !v.is_object() {
-        return Err(OpsError::BadRequest(
-            "Expected python_executable, request_id and/or version".into(),
-        ));
-    }
-    Ok(v)
-}
+use crate::ops_service::parse_relaunch_body;
 
 /// `GET /v1/address` (public).
 pub async fn get_address(State(state): State<SharedState>) -> impl IntoResponse {
@@ -35,7 +20,14 @@ pub async fn get_supervisor_info(
     peer: MaybePeerAddr,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, "GET", "/v1/supervisor", &headers, peer.0, &["admin"]) {
+    if let Err(resp) = require_auth(
+        &state,
+        "GET",
+        "/v1/supervisor",
+        &headers,
+        peer.0,
+        &["admin"],
+    ) {
         return resp;
     }
     Json(json!({ "supervisor_ip": state.bind_addr })).into_response()
@@ -47,8 +39,14 @@ pub async fn abort_cluster(
     peer: MaybePeerAddr,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, "DELETE", "/v1/clusters", &headers, peer.0, &["admin"])
-    {
+    if let Err(resp) = require_auth(
+        &state,
+        "DELETE",
+        "/v1/clusters",
+        &headers,
+        peer.0,
+        &["admin"],
+    ) {
         return resp;
     }
     state.downloads.shutdown_all();
@@ -96,11 +94,8 @@ pub async fn relaunch_api(
     ) {
         return resp;
     }
-    if let Err(e) = validate_relaunch_body(&body, CONTRACT_VERSION) {
-        return e.into_response();
-    }
-    let opts = match parse_optional_json_value(&body) {
-        Ok(v) => v,
+    let opts = match parse_relaunch_body(&body) {
+        Ok(opts) => json!({ "request_id": opts.request_id, "version": opts.version }),
         Err(e) => return e.into_response(),
     };
     match state.ops.host_request("relaunch", opts).await {
@@ -168,7 +163,11 @@ pub async fn get_supervisor_updates(
     ) {
         return resp;
     }
-    match state.ops.host_request("supervisor-updates", json!({})).await {
+    match state
+        .ops
+        .host_request("supervisor-updates", json!({}))
+        .await
+    {
         Ok(v) => Json(v).into_response(),
         Err(e) => e.into_response(),
     }
@@ -191,11 +190,8 @@ pub async fn relaunch_supervisor(
     ) {
         return resp;
     }
-    if let Err(e) = validate_relaunch_body(&body, CONTRACT_VERSION) {
-        return e.into_response();
-    }
-    let opts = match parse_optional_json_value(&body) {
-        Ok(v) => v,
+    let opts = match parse_relaunch_body(&body) {
+        Ok(opts) => json!({ "request_id": opts.request_id, "version": opts.version }),
         Err(e) => return e.into_response(),
     };
     match state.ops.host_request("supervisor-relaunch", opts).await {

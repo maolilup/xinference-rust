@@ -146,13 +146,13 @@ def _call_llm_chat(
 
 
 def _call_world_generation(
-    model: Any, params: Dict[str, Any], cancel_event: threading.Event
+    model: Any, params: Dict[str, Any], cancel_event: threading.Event, emit_json
 ) -> Any:
     generation_config = dict(params.get("generation_config", {}))
     model_kwargs = dict(params.get("extra_body", {}))
     kwargs_request_id = model_kwargs.pop("request_id", None)
     config_request_id = generation_config.pop("request_id", None)
-    request_id = kwargs_request_id or config_request_id or uuid.uuid4().hex
+    request_id = params.get("request_id") or kwargs_request_id or config_request_id or uuid.uuid4().hex
 
     finished = threading.Event()
     abort_request = getattr(model, "abort_request", None)
@@ -177,16 +177,18 @@ def _call_world_generation(
         if callable(abort_request):
             watcher = threading.Thread(target=relay_cancel, name="world-cancel")
             watcher.start()
-        result = _resolve_awaitable(
-            model.world_generate(
-                params["prompt"],
-                params.get("image"),
-                params.get("video"),
-                generation_config,
-                model_kwargs,
-                request_id=request_id,
+        with SdapiProgressor(request_id, cancel_event, emit_json) as progressor:
+            result = _resolve_awaitable(
+                model.world_generate(
+                    params["prompt"],
+                    params.get("image"),
+                    params.get("video"),
+                    generation_config,
+                    model_kwargs,
+                    request_id=request_id,
+                    progressor=progressor,
+                )
             )
-        )
     except (Exception, asyncio.CancelledError) as exc:
         if isinstance(exc, asyncio.CancelledError) or cancel_event.is_set():
             raise RequestCancelledError(
@@ -202,6 +204,11 @@ def _call_world_generation(
     if cancel_event.is_set():
         raise RequestCancelledError(f"World request {request_id} was cancelled")
     return result
+
+
+def _media_progress(params, kwargs, cancel_event, emit_json):
+    request_id = kwargs.pop("request_id", None)
+    return SdapiProgressor(params.get("request_id") or request_id, cancel_event, emit_json)
 
 
 async def _await_sdapi_generation(operation: Any, cancel_event: threading.Event) -> Any:
@@ -423,6 +430,7 @@ def dispatch_real_inference(
 
     if method == "anthropic_count_tokens":
         from xinference.api.protocols.anthropic import parse_anthropic_request  # type: ignore
+        from .request_ledger import RequestRejectedError
 
         raw_body = dict(params.get("body") or {})
         raw_body["stream"] = False
@@ -431,26 +439,27 @@ def dispatch_real_inference(
         cfg = canonical.to_openai_body()
         cfg.pop("model", None)
         cfg.pop("messages", None)
-        clean_cfg = {k: v for k, v in cfg.items() if not k.startswith("_") and v is not None}
+        messages = canonical.messages
+        try:
+            prepare = getattr(model, "async_prepare_anthropic_request", None) or getattr(
+                model, "prepare_anthropic_request", None
+            )
+            if callable(prepare):
+                prepared = _resolve_awaitable(prepare(messages, cfg))
+                if prepared["input_tokens"] != 0:
+                    return {"input_tokens": prepared["input_tokens"]}
+                messages = prepared["messages"]
+                cfg = prepared["generate_config"]
 
-        # Match v4.2.0 `count_tokens(messages, generate_config)` signature first.
-        count_fn = getattr(model, "count_tokens", None)
-        if callable(count_fn):
-            try:
-                n = _resolve_awaitable(count_fn(canonical.messages, clean_cfg))
-                if isinstance(n, (int, float)) and int(n) > 0:
-                    return {"input_tokens": int(n)}
-            except (NotImplementedError, TypeError):
-                pass
-        text_blob = json.dumps(canonical.messages, ensure_ascii=False)
-        tok = getattr(model, "_tokenizer", None)
-        if tok is not None and hasattr(tok, "encode"):
-            return {"input_tokens": len(tok.encode(text_blob))}
-        llm_obj = getattr(model, "_llm", None)
-        if llm_obj is not None and hasattr(llm_obj, "tokenize"):
-            return {"input_tokens": len(llm_obj.tokenize(text_blob.encode("utf-8")))}
-        # Fallback conservative token count (~4 chars/token)
-        return {"input_tokens": max(1, (len(text_blob) + 3) // 4)}
+            count = getattr(model, "async_count_tokens", None) or getattr(
+                model, "count_tokens", None
+            )
+            if not callable(count):
+                raise NotImplementedError("This engine does not expose chat token counting")
+            return {"input_tokens": _resolve_awaitable(count(messages, cfg))}
+        except NotImplementedError as exc:
+            # Benchmark calibration falls back to chat usage on HTTP 501.
+            raise RequestRejectedError("not_implemented", str(exc)) from exc
 
     # ---------------- EMBEDDING / RERANK ----------------
     if method == "embeddings":
@@ -486,7 +495,8 @@ def dispatch_real_inference(
     # ---------------- IMAGE / OCR ----------------
     if method == "image_generations":
         kwargs = dict(params.get("kwargs") or {})
-        with TorchCancelGuard(model, cancel_event):
+        with TorchCancelGuard(model, cancel_event), _media_progress(params, kwargs, cancel_event, emit_json) as progressor:
+            kwargs["progressor"] = progressor
             return _resolve_awaitable(
                 model.text_to_image(
                     prompt=params.get("prompt", ""),
@@ -505,7 +515,8 @@ def dispatch_real_inference(
         img_arg: Any = pil_imgs[0] if len(pil_imgs) == 1 else pil_imgs
         mask_b64 = params.get("mask_base64")
         kwargs = dict(params.get("kwargs") or {})
-        with TorchCancelGuard(model, cancel_event):
+        with TorchCancelGuard(model, cancel_event), _media_progress(params, kwargs, cancel_event, emit_json) as progressor:
+            kwargs["progressor"] = progressor
             if mask_b64:
                 mask_img = Image.open(io.BytesIO(base64.b64decode(mask_b64)))
                 return _resolve_awaitable(
@@ -538,7 +549,8 @@ def dispatch_real_inference(
         img = Image.open(io.BytesIO(base64.b64decode(params["image_base64"])))
         mask = Image.open(io.BytesIO(base64.b64decode(params["mask_base64"])))
         kwargs = dict(params.get("kwargs") or {})
-        with TorchCancelGuard(model, cancel_event):
+        with TorchCancelGuard(model, cancel_event), _media_progress(params, kwargs, cancel_event, emit_json) as progressor:
+            kwargs["progressor"] = progressor
             return _resolve_awaitable(
                 model.inpainting(
                     image=img,
@@ -614,8 +626,8 @@ def dispatch_real_inference(
 
     if method == "video_text_to_video":
         kwargs = dict(params.get("kwargs") or {})
-        kwargs.pop("request_id", None)
-        with TorchCancelGuard(model, cancel_event):
+        with TorchCancelGuard(model, cancel_event), _media_progress(params, kwargs, cancel_event, emit_json) as progressor:
+            kwargs["progressor"] = progressor
             res = _resolve_awaitable(
                 model.text_to_video(
                     params["prompt"],
@@ -630,10 +642,10 @@ def dispatch_real_inference(
 
         img = Image.open(io.BytesIO(base64.b64decode(params["image_base64"])))
         kwargs = dict(params.get("kwargs") or {})
-        kwargs.pop("request_id", None)
         if (video_base64 := params.get("video_base64")) is not None:
             kwargs["video"] = base64.b64decode(video_base64)
-        with TorchCancelGuard(model, cancel_event):
+        with TorchCancelGuard(model, cancel_event), _media_progress(params, kwargs, cancel_event, emit_json) as progressor:
+            kwargs["progressor"] = progressor
             res = _resolve_awaitable(
                 model.image_to_video(
                     img,
@@ -651,8 +663,8 @@ def dispatch_real_inference(
         first_img = Image.open(io.BytesIO(base64.b64decode(params["first_frame_base64"])))
         last_img = Image.open(io.BytesIO(base64.b64decode(params["last_frame_base64"])))
         kwargs = dict(params.get("kwargs") or {})
-        kwargs.pop("request_id", None)
-        with TorchCancelGuard(model, cancel_event):
+        with TorchCancelGuard(model, cancel_event), _media_progress(params, kwargs, cancel_event, emit_json) as progressor:
+            kwargs["progressor"] = progressor
             res = _resolve_awaitable(
                 model.firstlastframe_to_video(
                     first_img,
@@ -666,7 +678,7 @@ def dispatch_real_inference(
             return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
 
     if method == "world_generations":
-        res = _call_world_generation(model, params, cancel_event)
+        res = _call_world_generation(model, params, cancel_event, emit_json)
         return json.loads(res) if isinstance(res, (str, bytes, bytearray)) else res
 
     if method == "flexible_infer":

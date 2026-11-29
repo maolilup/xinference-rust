@@ -1,5 +1,7 @@
 use std::collections::HashSet;
+use std::net::IpAddr;
 
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
 use crate::rate_limit_config::RateLimitSettings;
@@ -15,6 +17,8 @@ pub struct AuthRuntimeConfig {
     pub refresh_token_expire_days: i64,
     pub password_min_length: usize,
     pub trusted_proxies: HashSet<String>,
+    #[serde(default)]
+    allowed_ips: Vec<IpNet>,
     pub rate_limit: RateLimitSettings,
 }
 
@@ -40,13 +44,36 @@ impl AuthRuntimeConfig {
             .map(String::from)
             .collect();
 
+        let allowed_ips = std::env::var("XINFERENCE_ALLOWED_IPS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter_map(|entry| {
+                // Upstream defaults a bare entry to /32 and rejects CIDRs with host bits.
+                let network = if entry.contains('/') {
+                    entry.parse::<IpNet>().ok()?
+                } else {
+                    IpNet::new(entry.parse().ok()?, 32).ok()?
+                };
+                (network.addr() == network.network()).then_some(network)
+            })
+            .collect();
+
         Self {
             auth_enabled,
             access_token_expire_minutes,
             refresh_token_expire_days: DEFAULT_REFRESH_TOKEN_EXPIRE_DAYS,
             password_min_length,
             trusted_proxies,
+            allowed_ips,
             rate_limit: RateLimitSettings::from_env(),
         }
+    }
+
+    pub fn is_ip_allowed(&self, ip: &str) -> bool {
+        self.allowed_ips.is_empty()
+            || ip
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| self.allowed_ips.iter().any(|network| network.contains(&ip)))
     }
 }

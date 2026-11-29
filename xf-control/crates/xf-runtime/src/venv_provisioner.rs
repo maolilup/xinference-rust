@@ -346,6 +346,7 @@ mod tests {
             model_name: name.to_string(),
             model_type: "embedding".to_string(),
             model_engine: engine.map(String::from),
+            model_version: None,
             model_format: None,
             model_size_in_billions: None,
             quantization: None,

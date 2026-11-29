@@ -555,6 +555,12 @@ async fn handle_anthropic_count_tokens(
             }
             resp
         }
+        Err(xf_runtime::RuntimeError::RemoteError { code, message }) if code == "not_implemented" => {
+            anthropic_error(StatusCode::NOT_IMPLEMENTED, "api_error", message, &req_id)
+        }
+        Err(xf_runtime::RuntimeError::RemoteError { code, message }) if code == "bad_request" => {
+            anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", message, &req_id)
+        }
         Err(e) => anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string(), &req_id),
     }
 }

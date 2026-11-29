@@ -8,6 +8,7 @@ use rand::RngCore;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 use thiserror::Error;
+use tokio::sync::{oneshot, watch};
 use xf_config::{AbiBaseConfig, IpcRuntimeConfig};
 use xf_process::{JobShutdownSummary, ResolvedVenv};
 use xf_store::{validate_model_uid, LaunchHistoryStore};
@@ -25,6 +26,8 @@ use crate::resource_reservation::{
 };
 use crate::sdapi_requests::{RequestProgressSnapshot, SdapiRequests};
 use crate::venv_provisioner::VenvProvisioner;
+
+const DEFAULT_CANCEL_LAUNCH_TIMEOUT_SECONDS: u64 = 60;
 
 #[derive(Debug, Error)]
 pub enum SupervisorError {
@@ -55,6 +58,7 @@ pub struct LaunchModelRequest {
     pub model_name: String,
     pub model_type: String,
     pub model_engine: Option<String>,
+    pub model_version: Option<String>,
     pub model_format: Option<String>,
     pub model_size_in_billions: Option<Value>,
     pub quantization: Option<String>,
@@ -82,6 +86,7 @@ const LAUNCH_KNOWN_KEYS: &[&str] = &[
     "model_name",
     "model_type",
     "model_engine",
+    "model_version",
     "model_format",
     "model_size_in_billions",
     "quantization",
@@ -152,6 +157,7 @@ impl LaunchModelRequest {
                 .get("model_engine")
                 .and_then(Value::as_str)
                 .map(String::from),
+            model_version: obj.get("model_version").and_then(Value::as_str).map(String::from),
             model_format: obj
                 .get("model_format")
                 .and_then(Value::as_str)
@@ -271,6 +277,7 @@ pub struct ModelInstanceDto {
     pub model_name: String,
     pub model_type: String,
     pub model_engine: Option<String>,
+    pub model_version: Option<String>,
     pub model_format: Option<String>,
     pub quantization: Option<String>,
     pub replica: usize,
@@ -335,6 +342,24 @@ impl ActiveModelRecord {
 /// Coordinates full single-node model lifecycle: resource reservation & rollback,
 /// venv discovery/provisioning, dual-channel multiplexed sessions, replica scaling,
 /// hot reload, and launch cancellation.
+struct ReloadTask {
+    cancel: Arc<AtomicBool>,
+    finished: oneshot::Receiver<()>,
+}
+
+struct LaunchCancellation {
+    cancel: Arc<AtomicBool>,
+    finished: watch::Receiver<Option<bool>>,
+}
+
+type LaunchPreparation = (
+    String,
+    Vec<ReplicaGpuPlan>,
+    ReservationGuard,
+    Arc<AtomicBool>,
+    watch::Sender<Option<bool>>,
+);
+
 pub struct ReplicaSupervisor {
     abi_config: AbiBaseConfig,
     ipc_config: IpcRuntimeConfig,
@@ -351,13 +376,14 @@ pub struct ReplicaSupervisor {
     host_gpus_override: Option<Vec<String>>,
     system_settings: Option<Arc<xf_store::SystemSettingsStore>>,
     generation_counter: AtomicU64,
+    cancel_launch_timeout: Duration,
     coordinator: ResourceCoordinator,
     sdapi_requests: SdapiRequests,
     models: RwLock<HashMap<String, Arc<RwLock<ActiveModelRecord>>>>,
     pending_launches: RwLock<HashMap<String, ModelInstanceDto>>,
-    launch_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    launch_cancels: Mutex<HashMap<String, LaunchCancellation>>,
     model_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    reload_tasks: Mutex<HashSet<String>>,
+    reload_tasks: Mutex<HashMap<String, ReloadTask>>,
     reload_status: Mutex<HashMap<String, Value>>,
 }
 
@@ -389,13 +415,19 @@ impl ReplicaSupervisor {
             host_gpus_override: None,
             system_settings: None,
             generation_counter: AtomicU64::new(1),
+            cancel_launch_timeout: Duration::from_secs(
+                std::env::var("XINFERENCE_CANCEL_LAUNCH_TIMEOUT")
+                    .ok()
+                    .and_then(|raw| raw.parse().ok())
+                    .unwrap_or(DEFAULT_CANCEL_LAUNCH_TIMEOUT_SECONDS),
+            ),
             coordinator: ResourceCoordinator::new(),
             sdapi_requests: SdapiRequests::new(),
             models: RwLock::new(HashMap::new()),
             pending_launches: RwLock::new(HashMap::new()),
             launch_cancels: Mutex::new(HashMap::new()),
             model_locks: Mutex::new(HashMap::new()),
-            reload_tasks: Mutex::new(HashSet::new()),
+            reload_tasks: Mutex::new(HashMap::new()),
             reload_status: Mutex::new(HashMap::new()),
         }
     }
@@ -432,6 +464,10 @@ impl ReplicaSupervisor {
         &self.abi_config
     }
 
+    pub fn model_virtualenv_enabled(&self) -> bool {
+        self.venv_provisioner.auto_create_enabled()
+    }
+
     pub fn fallback_python_venv(&self) -> Option<&Path> {
         self.fallback_python_venv.as_deref()
     }
@@ -458,8 +494,7 @@ impl ReplicaSupervisor {
     fn validate_and_reserve_launch(
         &self,
         req: &LaunchModelRequest,
-    ) -> Result<(String, Vec<ReplicaGpuPlan>, ReservationGuard, Arc<AtomicBool>), SupervisorError>
-    {
+    ) -> Result<LaunchPreparation, SupervisorError> {
         if req.model_name.trim().is_empty() {
             return Err(SupervisorError::BadRequest(
                 "model_name is required".to_string(),
@@ -525,12 +560,20 @@ impl ReplicaSupervisor {
                 exclusive_gpu,
             })
             .map_err(SupervisorError::Conflict)?;
+        self.coordinator.plan_replica_progress(
+            &model_uid,
+            gpu_plans.iter().map(|p| (p.replica_id, p.replica_model_uid.clone())),
+        );
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (finished_tx, finished_rx) = watch::channel(None);
         self.launch_cancels
             .lock()
             .unwrap()
-            .insert(model_uid.clone(), cancel_flag.clone());
+            .insert(model_uid.clone(), LaunchCancellation {
+                cancel: cancel_flag.clone(),
+                finished: finished_rx,
+            });
         self.pending_launches.write().unwrap().insert(
             model_uid.clone(),
             ModelInstanceDto {
@@ -538,6 +581,7 @@ impl ReplicaSupervisor {
                 model_name: req.model_name.clone(),
                 model_type: req.model_type.clone(),
                 model_engine: req.model_engine.clone(),
+                model_version: req.model_version.clone(),
                 model_format: req.model_format.clone(),
                 quantization: req.quantization.clone(),
                 replica: replica_count,
@@ -545,15 +589,18 @@ impl ReplicaSupervisor {
                 pids: Vec::new(),
             },
         );
-        Ok((model_uid, gpu_plans, guard, cancel_flag))
+        Ok((model_uid, gpu_plans, guard, cancel_flag, finished_tx))
     }
 
     /// Launch a model replica (or `replica` copies) waiting for completion (`wait_ready=true`).
     pub async fn launch_model(&self, req: LaunchModelRequest) -> Result<String, SupervisorError> {
-        let (model_uid, gpu_plans, guard, cancel_flag) =
+        let (model_uid, gpu_plans, guard, cancel_flag, finished) =
             self.validate_and_reserve_launch(&req)?;
-        self.execute_prepared_launch(model_uid, req, gpu_plans, guard, cancel_flag, false)
-            .await
+        let outcome = self
+            .execute_prepared_launch(model_uid, req, gpu_plans, guard, cancel_flag, false)
+            .await;
+        finished.send_replace(Some(matches!(&outcome, Err(SupervisorError::Cancelled(_)))));
+        outcome
     }
 
     /// Launch a model either blocking until ready (`wait_ready=true`) or asynchronously in
@@ -563,21 +610,24 @@ impl ReplicaSupervisor {
         req: LaunchModelRequest,
         wait_ready: bool,
     ) -> Result<String, SupervisorError> {
-        let (model_uid, gpu_plans, guard, cancel_flag) =
+        let (model_uid, gpu_plans, guard, cancel_flag, finished) =
             self.validate_and_reserve_launch(&req)?;
-        if wait_ready {
-            return self
-                .execute_prepared_launch(model_uid, req, gpu_plans, guard, cancel_flag, false)
-                .await;
-        }
         let sup = Arc::clone(self);
         let ret_uid = model_uid.clone();
-        tokio::spawn(async move {
-            let _ = sup
-                .execute_prepared_launch(model_uid, req, gpu_plans, guard, cancel_flag, true)
+        let task = tokio::spawn(async move {
+            let outcome = sup
+                .execute_prepared_launch(model_uid, req, gpu_plans, guard, cancel_flag, !wait_ready)
                 .await;
+            finished.send_replace(Some(matches!(&outcome, Err(SupervisorError::Cancelled(_)))));
+            outcome
         });
-        Ok(ret_uid)
+        if wait_ready {
+            task.await.map_err(|e| SupervisorError::ServiceUnavailable(
+                format!("Model launch task failed: {e}"),
+            ))?
+        } else {
+            Ok(ret_uid)
+        }
     }
 
     async fn execute_prepared_launch(
@@ -593,7 +643,26 @@ impl ReplicaSupervisor {
             .launch_model_inner(&model_uid, &req, &gpu_plans, &cancel_flag)
             .await;
 
-        self.launch_cancels.lock().unwrap().remove(&model_uid);
+        let cancelled = {
+            let mut cancels = self.launch_cancels.lock().unwrap();
+            cancels.remove(&model_uid);
+            cancel_flag.load(Ordering::SeqCst)
+        };
+        let result = match result {
+            Ok((replicas, ..)) if cancelled => {
+                let mut cleanup_error = None;
+                for replica in replicas {
+                    if let Err(error) = replica.session.shutdown().await {
+                        cleanup_error.get_or_insert(error);
+                    }
+                }
+                Err(cleanup_error.map_or_else(
+                    || SupervisorError::Cancelled(model_uid.clone()),
+                    SupervisorError::Runtime,
+                ))
+            }
+            other => other,
+        };
 
         match result {
             Ok((replicas, metadata, resolved_venv, adapter_mode, require_v420)) => {
@@ -635,8 +704,8 @@ impl ReplicaSupervisor {
                 Ok(model_uid)
             }
             Err(err) => {
-                // `guard` drops here -> automatically rolls back UID and GPU reservations!
-                if keep_error_instance {
+                let cancelled = matches!(&err, SupervisorError::Cancelled(_));
+                if keep_error_instance && !cancelled {
                     let mut p = self.pending_launches.write().unwrap();
                     if let Some(dto) = p.get_mut(&model_uid) {
                         dto.status = "ERROR".to_string();
@@ -644,6 +713,12 @@ impl ReplicaSupervisor {
                 } else {
                     self.pending_launches.write().unwrap().remove(&model_uid);
                 }
+                self.coordinator.update_progress(
+                    &model_uid,
+                    0.0,
+                    if cancelled { "CANCELLED" } else { "ERROR" },
+                    if cancelled { "Model launch cancelled" } else { "Model launch failed" },
+                );
                 self.coordinator.record_event(
                     &model_uid,
                     "ERROR",
@@ -671,10 +746,16 @@ impl ReplicaSupervisor {
 
         for (idx, plan) in gpu_plans.iter().enumerate() {
             if cancel_flag.load(Ordering::SeqCst) {
+                let mut cleanup_error = None;
                 for r in replicas {
-                    let _ = r.session.shutdown().await;
+                    if let Err(error) = r.session.shutdown().await {
+                        cleanup_error.get_or_insert(error);
+                    }
                 }
-                return Err(SupervisorError::Cancelled(model_uid.to_string()));
+                return Err(cleanup_error.map_or_else(
+                    || SupervisorError::Cancelled(model_uid.to_string()),
+                    SupervisorError::Runtime,
+                ));
             }
             let frac = (idx as f64 + 0.2) / (gpu_plans.len() as f64);
             self.coordinator.update_progress(
@@ -692,8 +773,7 @@ impl ReplicaSupervisor {
                     &resolved_venv,
                     &adapter_mode,
                     require_v420,
-                    gpu_plans.len(),
-                    idx,
+                    Some((idx, gpu_plans.len())),
                     cancel_flag,
                 )
                 .await
@@ -702,9 +782,13 @@ impl ReplicaSupervisor {
                     last_meta = meta;
                     replicas.push(active_rep);
                 }
-                Err(err) => {
+                Err(mut err) => {
                     for r in replicas {
-                        let _ = r.session.shutdown().await;
+                        if let Err(error) = r.session.shutdown().await {
+                            if matches!(&err, SupervisorError::Cancelled(_)) {
+                                err = SupervisorError::Runtime(error);
+                            }
+                        }
                     }
                     return Err(err);
                 }
@@ -715,6 +799,7 @@ impl ReplicaSupervisor {
             "model_type": req.model_type,
             "model_name": req.model_name,
             "model_engine": req.model_engine,
+            "model_version": req.model_version,
             "model_format": req.model_format,
             "model_size_in_billions": req.model_size_in_billions,
             "quantization": req.quantization,
@@ -760,8 +845,7 @@ impl ReplicaSupervisor {
         resolved_venv: &ResolvedVenv,
         adapter_mode: &str,
         require_v420: bool,
-        total_replicas: usize,
-        progress_idx: usize,
+        launch_progress: Option<(usize, usize)>,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<(ActiveReplica, Value), SupervisorError> {
         let mut ipc = self.ipc_config.clone();
@@ -798,7 +882,7 @@ impl ReplicaSupervisor {
         };
 
         if cancel_flag.load(Ordering::SeqCst) {
-            let _ = session.shutdown().await;
+            session.shutdown().await?;
             return Err(SupervisorError::Cancelled(model_uid.to_string()));
         }
 
@@ -812,13 +896,17 @@ impl ReplicaSupervisor {
             .or_else(|| req.model_engine.clone());
 
         let last_meta = if adapter_mode != "mock" {
-            self.coordinator.update_progress(
-                model_uid,
-                (progress_idx as f64 + 0.5) / (total_replicas.max(1) as f64),
-                "LOADING",
-                &format!("Loading model weights in replica {}", plan.replica_id),
-            );
-            {
+            if let Some((progress_idx, total_replicas)) = launch_progress {
+                let info = format!("Loading model weights in replica {}", plan.replica_id);
+                self.coordinator.update_progress(
+                    model_uid,
+                    (progress_idx as f64 + 0.5) / total_replicas.max(1) as f64,
+                    "LOADING",
+                    &info,
+                );
+                self.coordinator.mark_replica_progress(
+                    model_uid, plan.replica_id, "LOADING", "loading", 0.0, Some(&info),
+                );
                 let mut p = self.pending_launches.write().unwrap();
                 if let Some(dto) = p.get_mut(model_uid) {
                     dto.status = "LOADING".to_string();
@@ -826,10 +914,22 @@ impl ReplicaSupervisor {
             }
             let load_params =
                 self.build_load_model_params(model_uid, req, eff_engine.as_deref(), &merged_kwargs);
-            match session
-                .invoke_unary("load_model", load_params, Duration::from_secs(300))
-                .await
-            {
+            let loaded_with_progress = session.invoke_unary_reporting(
+                "load_model", load_params, Duration::from_secs(300), |chunk| {
+                    if launch_progress.is_some() {
+                        self.coordinator.report_replica_download(model_uid, plan.replica_id, chunk);
+                    }
+                },
+            );
+            let loaded = tokio::select! {
+                biased;
+                _ = wait_until_cancelled(cancel_flag) => {
+                    session.shutdown().await?;
+                    return Err(SupervisorError::Cancelled(model_uid.to_string()));
+                }
+                result = loaded_with_progress => result,
+            };
+            match loaded {
                 Ok(meta) => meta,
                 Err(e) => {
                     let _ = session.shutdown().await;
@@ -861,6 +961,11 @@ impl ReplicaSupervisor {
             }
             Value::Object(mock_meta)
         };
+        if launch_progress.is_some() {
+            self.coordinator.mark_replica_progress(
+                model_uid, plan.replica_id, "READY", "completed", 1.0, None,
+            );
+        }
 
         let engine_cfg = extract_replica_engine_config(eff_engine.as_deref(), &merged_kwargs);
         let active_rep = ActiveReplica {
@@ -1056,9 +1161,9 @@ impl ReplicaSupervisor {
         adapter_mode: &str,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<ResolvedVenv, SupervisorError> {
-        // Explicit `enable_virtual_env: false` skips per-model v4 venv discovery & creation
-        // and runs in the server fallback base Python environment (`worker.py#L4264`).
-        if req.enable_virtual_env == Some(false) {
+        // Follow the request override or the server default before any per-model venv lookup.
+        let enabled = req.enable_virtual_env.unwrap_or_else(|| self.model_virtualenv_enabled());
+        if !enabled {
             if let Some(ref fallback) = self.fallback_python_venv {
                 let resolved = ResolvedVenv::resolve(fallback, &self.abi_config, true)
                     .map_err(|e| SupervisorError::BadRequest(e.to_string()))?;
@@ -1066,7 +1171,7 @@ impl ReplicaSupervisor {
                 return Ok(resolved);
             }
             return Err(SupervisorError::BadRequest(format!(
-                "enable_virtual_env=false requested for `{}` but no fallback venv is configured",
+                "Model virtualenv is disabled for `{}` but no server fallback is configured",
                 req.model_name
             )));
         }
@@ -1075,13 +1180,7 @@ impl ReplicaSupervisor {
             return Ok(resolved);
         }
 
-        let should_provision = match req.enable_virtual_env {
-            Some(true) => true,
-            Some(false) => false,
-            None => self.venv_provisioner.auto_create_enabled(),
-        };
-
-        if should_provision && adapter_mode != "mock" {
+        if adapter_mode != "mock" {
             self.coordinator.update_progress(
                 model_uid,
                 0.05,
@@ -1121,8 +1220,24 @@ impl ReplicaSupervisor {
         let lock = self.model_lock(model_uid);
         let _model_guard = lock.lock().await;
 
+        let reload = self.reload_tasks.lock().unwrap().remove(model_uid);
+        if let Some(reload) = reload {
+            reload.cancel.store(true, Ordering::SeqCst);
+            let _ = reload.finished.await;
+        }
+        self.reload_status.lock().unwrap().remove(model_uid);
+
         let entry = self.models.write().unwrap().remove(model_uid);
         let Some(rec_arc) = entry else {
+            let mut pending = self.pending_launches.write().unwrap();
+            if pending.get(model_uid).is_some_and(|instance| instance.status == "ERROR") {
+                pending.remove(model_uid);
+                return Ok(JobShutdownSummary {
+                    forced_terminate: false,
+                    active_processes_after: 0,
+                    wait_elapsed_ms: 0.0,
+                });
+            }
             return Err(SupervisorError::ModelNotFound(model_uid.to_string()));
         };
         self.pending_launches.write().unwrap().remove(model_uid);
@@ -1160,32 +1275,51 @@ impl ReplicaSupervisor {
             }
         }
 
+        if let Some(err) = first_err {
+            return Err(SupervisorError::Runtime(err));
+        }
         self.coordinator
             .release_committed(model_uid, &gpu_indices, exclusive_gpu);
         self.coordinator
             .record_event(model_uid, "INFO", format!("Terminated model {model_uid}"));
-
-        if let Some(err) = first_err {
-            return Err(SupervisorError::Runtime(err));
-        }
         Ok(last_summary)
     }
 
-    pub fn cancel_launch(&self, model_uid: &str) -> Result<(), SupervisorError> {
-        if let Some(flag) = self.launch_cancels.lock().unwrap().get(model_uid) {
-            flag.store(true, Ordering::SeqCst);
+    pub async fn cancel_launch(&self, model_uid: &str) -> Result<(), SupervisorError> {
+        let mut finished = {
+            let launches = self.launch_cancels.lock().unwrap();
+            let launch = launches.get(model_uid).ok_or_else(|| {
+                SupervisorError::BadRequest(format!("No initial launch in progress for model {model_uid}"))
+            })?;
+            launch.cancel.store(true, Ordering::SeqCst);
             self.coordinator.update_progress(
                 model_uid,
                 0.0,
                 "CANCELLING",
                 "Cancel requested by client",
             );
-            Ok(())
-        } else {
-            Err(SupervisorError::ModelNotFound(format!(
-                "No in-progress launch for `{model_uid}`"
-            )))
+            launch.finished.clone()
+        };
+        let stopped = tokio::time::timeout(self.cancel_launch_timeout, async {
+            let status = finished.wait_for(Option::is_some).await;
+            status.is_ok_and(|value| *value == Some(true))
+        })
+        .await
+        .unwrap_or(false);
+        if !stopped {
+            return Err(SupervisorError::ServiceUnavailable(format!(
+                "Initial launch did not confirm cancellation for {model_uid}"
+            )));
         }
+        Ok(())
+    }
+
+    pub fn can_cancel_launch(&self, model_uid: &str) -> bool {
+        self.launch_cancels
+            .lock()
+            .unwrap()
+            .get(model_uid)
+            .is_some_and(|launch| !launch.cancel.load(Ordering::SeqCst))
     }
 
     pub fn instance_status(&self, model_uid: &str) -> Option<String> {
@@ -1231,6 +1365,7 @@ impl ReplicaSupervisor {
                         model_name: rec.model_name.clone(),
                         model_type: rec.model_type.clone(),
                         model_engine: rec.model_engine.clone(),
+                        model_version: rec.launch_req.model_version.clone(),
                         model_format: rec.model_format.clone(),
                         quantization: rec.quantization.clone(),
                         replica: rec.replicas.len(),
@@ -1253,6 +1388,10 @@ impl ReplicaSupervisor {
         self.coordinator
             .get_progress(model_uid)
             .ok_or_else(|| SupervisorError::ModelNotFound(model_uid.to_string()))
+    }
+
+    pub fn get_launch_progress_details(&self, model_uid: &str) -> Value {
+        self.coordinator.launch_progress_details(model_uid)
     }
 
     pub fn get_sdapi_progress(&self, request_id: &str) -> Option<f64> {
@@ -1282,11 +1421,11 @@ impl ReplicaSupervisor {
         &self,
         model_uid: &str,
         request_id: &str,
+        block_seconds: i64,
     ) -> Result<&'static str, SupervisorError> {
-        if !self.models.read().unwrap().contains_key(model_uid) {
-            return Err(SupervisorError::ModelNotFound(model_uid.to_string()));
-        }
-        Ok(self.sdapi_requests.abort(model_uid, request_id).await?)
+        let known_model = self.models.read().unwrap().contains_key(model_uid);
+        let result = self.sdapi_requests.abort(model_uid, request_id, block_seconds).await?;
+        Ok(if known_model { result } else { "NO_OP" })
     }
 
     pub async fn get_model_runtime(&self, model_uid: &str) -> Result<Value, SupervisorError> {
@@ -1418,7 +1557,7 @@ impl ReplicaSupervisor {
         let lock = self.model_lock(model_uid);
         let _model_guard = lock.lock().await;
 
-        if self.reload_tasks.lock().unwrap().contains(model_uid) {
+        if self.reload_tasks.lock().unwrap().contains_key(model_uid) {
             return Err(SupervisorError::Conflict(
                 "Model reload is in progress; cannot scale replicas".to_string(),
             ));
@@ -1460,16 +1599,26 @@ impl ReplicaSupervisor {
         if let Some(ref eng) = req.model_engine {
             base_launch_req.model_engine = Some(eng.clone());
         }
-        if let Some(ref ng) = req.n_gpu {
-            base_launch_req.n_gpu = Some(ng.clone());
-        }
+        let scale_gpu_count = req.n_gpu.clone().or_else(|| {
+            let original = base_launch_req.n_gpu.as_ref();
+            let explicit_count = match base_launch_req.gpu_idx.as_ref() {
+                Some(Value::Array(devices)) if !devices.is_empty() => Some(devices.len()),
+                Some(Value::Number(_)) => Some(1),
+                _ => None,
+            };
+            match (original, explicit_count) {
+                (None | Some(Value::String(_)), Some(count)) => Some(json!(count)),
+                (other, _) => other.cloned(),
+            }
+        });
+        base_launch_req.n_gpu = scale_gpu_count.clone();
 
         let host_gpus = self.effective_host_gpus();
         let plans = plan_replica_gpus(
             model_uid,
             req.replica,
             next_id,
-            req.n_gpu.as_ref(),
+            scale_gpu_count.as_ref(),
             None,
             req.replica_config.as_ref(),
             true, // Online replica scale normalizes n_gpu=0 to CPU-only matching supervisor.py#L5970
@@ -1485,6 +1634,10 @@ impl ReplicaSupervisor {
         self.coordinator
             .reserve_gpus_for_existing(model_uid, &new_gpus, exclusive_gpu)
             .map_err(SupervisorError::Conflict)?;
+        self.coordinator.plan_replica_progress(
+            model_uid,
+            plans.iter().map(|p| (p.replica_id, p.replica_model_uid.clone())),
+        );
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let mut added: Vec<ActiveReplica> = Vec::with_capacity(plans.len());
@@ -1497,8 +1650,7 @@ impl ReplicaSupervisor {
                     &resolved_venv,
                     &adapter_mode,
                     require_v420,
-                    plans.len(),
-                    idx,
+                    Some((idx, plans.len())),
                     &cancel_flag,
                 )
                 .await
@@ -1514,6 +1666,12 @@ impl ReplicaSupervisor {
                     }
                     self.coordinator
                         .release_gpu_slice(model_uid, &new_gpus, exclusive_gpu);
+                    for plan in &plans {
+                        self.coordinator.mark_replica_progress(
+                            model_uid, plan.replica_id, "ERROR", "failed", 0.0,
+                            Some("Replica scale-up failed"),
+                        );
+                    }
                     return Err(err);
                 }
             }
@@ -1566,7 +1724,7 @@ impl ReplicaSupervisor {
         let lock = self.model_lock(model_uid);
         let _model_guard = lock.lock().await;
 
-        if self.reload_tasks.lock().unwrap().contains(model_uid) {
+        if self.reload_tasks.lock().unwrap().contains_key(model_uid) {
             return Err(SupervisorError::Conflict(
                 "Model reload is in progress; cannot remove replica".to_string(),
             ));
@@ -1600,7 +1758,8 @@ impl ReplicaSupervisor {
             .session
             .invoke_unary("unload_model", json!({}), Duration::from_secs(5))
             .await;
-        let _ = removed_rep.session.shutdown().await;
+        removed_rep.session.shutdown().await?;
+        self.coordinator.remove_replica_progress(model_uid, replica_id);
 
         if remaining == 0 {
             self.coordinator
@@ -1639,7 +1798,7 @@ impl ReplicaSupervisor {
         body: &Value,
         history: Option<Arc<LaunchHistoryStore>>,
     ) -> Result<Value, SupervisorError> {
-        if self.reload_tasks.lock().unwrap().contains(model_uid) {
+        if self.reload_tasks.lock().unwrap().contains_key(model_uid) {
             return Err(SupervisorError::Conflict(
                 "This model already has a reload in progress".to_string(),
             ));
@@ -1648,7 +1807,7 @@ impl ReplicaSupervisor {
         let model_lock = self.model_lock(model_uid);
         let _model_guard = model_lock.lock().await;
 
-        if self.reload_tasks.lock().unwrap().contains(model_uid) {
+        if self.reload_tasks.lock().unwrap().contains_key(model_uid) {
             return Err(SupervisorError::Conflict(
                 "This model already has a reload in progress".to_string(),
             ));
@@ -1743,10 +1902,15 @@ impl ReplicaSupervisor {
             "replicas": initial_replicas,
         });
 
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (finished_tx, finished_rx) = oneshot::channel();
         self.reload_tasks
             .lock()
             .unwrap()
-            .insert(model_uid.to_string());
+            .insert(model_uid.to_string(), ReloadTask {
+                cancel: cancel_flag.clone(),
+                finished: finished_rx,
+            });
         self.reload_status
             .lock()
             .unwrap()
@@ -1767,11 +1931,15 @@ impl ReplicaSupervisor {
                 .unwrap_or_else(Map::new);
             let mut any_error = false;
             let patch = validated.model_config.clone();
+            let drain_wait = Duration::from_secs_f64(validated.drain_timeout);
             for (k, v) in &patch {
                 base_launch_req.extra_kwargs.insert(k.clone(), v.clone());
             }
 
             for (idx, snap) in snapshots.iter().enumerate() {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    break;
+                }
                 // Verify active topology matches before touching next replica
                 let current_uids: Option<Vec<String>> = {
                     let g = sup.models.read().unwrap();
@@ -1825,16 +1993,16 @@ impl ReplicaSupervisor {
                         "drain_timeout": validated.drain_timeout,
                     });
                     let timeout_dur = Duration::from_secs_f64(validated.drain_timeout.max(1.0));
-                    match snap
-                        .session
-                        .invoke_unary("apply_hot_reload_config", params, timeout_dur)
-                        .await
-                    {
-                        Ok(res) => {
-                            weights_reused = res
-                                .get("weights_reused")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(true);
+                    let applied = tokio::select! {
+                        biased;
+                        _ = wait_until_cancelled(&cancel_flag) => break,
+                        result = snap.session.invoke_unary("apply_hot_reload_config", params, timeout_dur) => result,
+                    };
+                    match applied {
+                        Ok(res) if res.get("applied").and_then(Value::as_bool) == Some(true)
+                            && res.get("weights_reused").and_then(Value::as_bool) == Some(true) =>
+                        {
+                            weights_reused = true;
                             replica_ok = true;
                             let g = sup.models.read().unwrap();
                             if let Some(rec_arc) = g.get(&uid) {
@@ -1842,13 +2010,17 @@ impl ReplicaSupervisor {
                                 if let Some(rep) = rec
                                     .replicas
                                     .iter_mut()
-                                    .find(|r| r.replica_model_uid == snap.replica_model_uid)
+                                    .find(|r| Arc::ptr_eq(&r.session, &snap.session))
                                 {
                                     for (k, v) in &patch {
                                         rep.engine_config.insert(k.clone(), v.clone());
                                     }
                                 }
                             }
+                        }
+                        Ok(_) => {
+                            replica_err = "Adapter did not confirm applying the hot reload".into();
+                            replica_restored = snap.session.is_healthy();
                         }
                         Err(e) => {
                             replica_err = e.to_string();
@@ -1871,7 +2043,6 @@ impl ReplicaSupervisor {
                         model_engine: snap.model_engine.clone(),
                         engine_config: rep_cfg,
                     };
-                    let cancel_flag = Arc::new(AtomicBool::new(false));
                     match sup
                         .resolve_or_provision_model_venv(&uid, &rep_req, &adapter_mode, &cancel_flag)
                         .await
@@ -1886,8 +2057,7 @@ impl ReplicaSupervisor {
                                     &venv_to_use,
                                     &adapter_mode,
                                     require_v420,
-                                    snapshots.len(),
-                                    idx,
+                                    None,
                                     &cancel_flag,
                                 )
                                 .await
@@ -1905,9 +2075,10 @@ impl ReplicaSupervisor {
                                             if let Some(slot) = rec
                                                 .replicas
                                                 .iter_mut()
-                                                .find(|r| r.replica_model_uid == snap.replica_model_uid)
+                                                .find(|r| Arc::ptr_eq(&r.session, &snap.session))
                                             {
                                                 let old = slot.session.clone();
+                                                old.begin_retirement();
                                                 *slot = new_rep;
                                                 SwapOutcome::Swapped(old)
                                             } else {
@@ -1919,15 +2090,44 @@ impl ReplicaSupervisor {
                                     };
                                     match outcome {
                                         SwapOutcome::Swapped(old) => {
-                                            let _ = old
-                                                .invoke_unary(
-                                                    "unload_model",
-                                                    json!({}),
-                                                    Duration::from_secs(5),
-                                                )
-                                                .await;
-                                            let _ = old.shutdown().await;
-                                            replica_ok = true;
+                                            st_map.insert("stage".into(), json!("draining"));
+                                            if let Some(row) = st_map.get_mut("replicas")
+                                                .and_then(Value::as_array_mut)
+                                                .and_then(|rows| rows.get_mut(idx))
+                                                .and_then(Value::as_object_mut)
+                                            {
+                                                row.insert("stage".into(), json!("draining"));
+                                            }
+                                            sup.reload_status.lock().unwrap().insert(
+                                                uid.clone(), Value::Object(st_map.clone()),
+                                            );
+                                            tokio::select! {
+                                                biased;
+                                                _ = wait_until_cancelled(&cancel_flag) => {}
+                                                _ = old.wait_for_engine_responses() => {}
+                                                _ = tokio::time::sleep(drain_wait) => {
+                                                    sup.coordinator.record_event(
+                                                        &uid, "WARNING",
+                                                        "Reload retirement is still waiting for admitted requests",
+                                                    );
+                                                    tokio::select! {
+                                                        _ = wait_until_cancelled(&cancel_flag) => {}
+                                                        _ = old.wait_for_engine_responses() => {}
+                                                    }
+                                                }
+                                            }
+                                            if !cancel_flag.load(Ordering::SeqCst) {
+                                                tokio::select! {
+                                                    _ = wait_until_cancelled(&cancel_flag) => {}
+                                                    _ = old.invoke_unary(
+                                                        "unload_model", json!({}), drain_wait,
+                                                    ) => {}
+                                                }
+                                            }
+                                            match old.shutdown().await {
+                                                Ok(_) => replica_ok = true,
+                                                Err(e) => replica_err = e.to_string(),
+                                            }
                                         }
                                         SwapOutcome::MissingModel(new_rep) => {
                                             replica_err =
@@ -1982,7 +2182,10 @@ impl ReplicaSupervisor {
                 }
             }
 
-            if !any_error {
+            if cancel_flag.load(Ordering::SeqCst) {
+                st_map.insert("status".into(), json!("cancelled"));
+                st_map.insert("stage".into(), json!("cancelled"));
+            } else if !any_error {
                 let g = sup.models.read().unwrap();
                 if let Some(rec_arc) = g.get(&uid) {
                     let mut rec = rec_arc.write().unwrap();
@@ -2007,6 +2210,7 @@ impl ReplicaSupervisor {
                 .unwrap()
                 .insert(uid.clone(), Value::Object(st_map));
             sup.reload_tasks.lock().unwrap().remove(&uid);
+            let _ = finished_tx.send(());
         });
 
         Ok(initial_status)
@@ -2135,6 +2339,7 @@ mod tests {
             model_name: "demo".to_string(),
             model_type: "LLM".to_string(),
             model_engine: Some("llama.cpp".to_string()),
+            model_version: None,
             model_format: None,
             model_size_in_billions: None,
             quantization: None,
@@ -2207,6 +2412,7 @@ mod tests {
             model_name: "../rogue_target".to_string(),
             model_type: "LLM".to_string(),
             model_engine: Some("default".to_string()),
+            model_version: None,
             model_format: None,
             model_size_in_billions: None,
             quantization: None,
@@ -2271,6 +2477,7 @@ mod tests {
             model_name: "demo".to_string(),
             model_type: "LLM".to_string(),
             model_engine: Some("default".to_string()),
+            model_version: None,
             model_format: None,
             model_size_in_billions: None,
             quantization: None,

@@ -39,8 +39,10 @@ class WorldHandlerTests(unittest.TestCase):
                 self.active = None
 
             def world_generate(
-                self, prompt, image, video, generation_config, model_kwargs, /, *, request_id
+                self, prompt, image, video, generation_config, model_kwargs, /, *,
+                request_id, progressor
             ):
+                progressor.set_progress(0.02, "Starting real runner")
                 return dict(
                     prompt=prompt,
                     image=image,
@@ -52,6 +54,7 @@ class WorldHandlerTests(unittest.TestCase):
                 )
 
         model = World()
+        chunks = []
         result = dispatch(
             model,
             "world_generations",
@@ -63,6 +66,7 @@ class WorldHandlerTests(unittest.TestCase):
                 "extra_body": {"seed": 7, "request_id": "extra-id"},
                 "user": "client-user",
             },
+            emit_json=chunks.append,
         )
         self.assertEqual(result, {
             "prompt": "ocean cliff",
@@ -74,6 +78,7 @@ class WorldHandlerTests(unittest.TestCase):
             "registered": True,
         })
         self.assertIsNone(model.active)
+        self.assertEqual(chunks[0]["progress"], 0.02)
 
     def test_world_aborts_an_active_runner_and_unregisters_after_cancellation(self):
         class World:
@@ -87,7 +92,9 @@ class WorldHandlerTests(unittest.TestCase):
                 self.aborted = request_id
                 self.abort_complete.set()
 
-            def world_generate(self, prompt, image, video, config, model_kwargs, request_id):
+            def world_generate(
+                self, prompt, image, video, config, model_kwargs, request_id, progressor
+            ):
                 cancel_event.set()
                 if self.abort_complete.wait(2):
                     raise RuntimeError("runner exited")
@@ -110,20 +117,25 @@ class WorldHandlerTests(unittest.TestCase):
 class VideoAndFlexibleHandlerTests(unittest.TestCase):
     def test_text_to_video_does_not_send_request_id_to_the_raw_backend(self):
         class Video:
-            async def text_to_video(self, prompt, n, /, *, fps):
+            async def text_to_video(self, prompt, n, /, *, fps, progressor):
+                assert progressor.request_id == "transport"
+                progressor.set_progress(0.25)
+                progressor.set_progress(0.75)
                 return {"prompt": prompt, "n": n, "fps": fps}
 
+        chunks = []
         result = dispatch(Video(), "video_text_to_video", {
             "prompt": ["wake", "waves"],
             "n": 2,
             "kwargs": {"request_id": "transport", "fps": 12},
-        })
+        }, emit_json=chunks.append)
         self.assertEqual(result, {"prompt": ["wake", "waves"], "n": 2, "fps": 12})
+        self.assertEqual(chunks, [{"progress": 0.25}, {"progress": 0.75}, {"progress": 1.0}])
 
     @unittest.skipUnless(importlib.util.find_spec("PIL"), "Pillow is needed for image uploads")
     def test_image_to_video_passes_the_uploaded_video_as_bytes(self):
         class Video:
-            def image_to_video(self, image, prompt, n, /, *, negative_prompt, video):
+            def image_to_video(self, image, prompt, n, /, *, negative_prompt, video, progressor):
                 return {
                     "size": image.size, "prompt": prompt, "n": n,
                     "negative_prompt": negative_prompt, "has_video": video == b"sample video",
@@ -144,7 +156,9 @@ class VideoAndFlexibleHandlerTests(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("PIL"), "Pillow is needed for image uploads")
     def test_flf_to_video_dispatches_to_the_raw_firstlastframe_method(self):
         class Video:
-            def firstlastframe_to_video(self, first, last, prompt, n, /, *, negative_prompt):
+            def firstlastframe_to_video(
+                self, first, last, prompt, n, /, *, negative_prompt, progressor
+            ):
                 return {"frames": [first.size, last.size], "prompt": prompt, "n": n,
                         "negative_prompt": negative_prompt}
 
@@ -169,6 +183,35 @@ class VideoAndFlexibleHandlerTests(unittest.TestCase):
             "kwargs": {"confidence": 0.8, "request_id": "transport"},
         })
         self.assertEqual(result, {"image": "encoded-image", "confidence": 0.8})
+
+
+class ImageHandlerTests(unittest.TestCase):
+    def test_real_image_reports_steps_and_stops_on_user_cancel(self):
+        class Image:
+            async def text_to_image(self, *, progressor, **kwargs):
+                assert progressor.request_id == "tracked"
+                progressor.set_progress(0.2)
+                progressor.set_progress(0.4)
+                self.fail_if_still_running()
+
+            def fail_if_still_running(self):
+                raise AssertionError("The runner passed a cancelled step")
+
+        cancel_event = threading.Event()
+        chunks = []
+
+        def cancel_after_first_step(chunk):
+            chunks.append(chunk)
+            cancel_event.set()
+
+        with self.assertRaises(RequestCancelledError):
+            dispatch(
+                Image(), "image_generations",
+                {"request_id": "tracked", "kwargs": {"request_id": "legacy"}},
+                cancel_event=cancel_event,
+                emit_json=cancel_after_first_step,
+            )
+        self.assertEqual(chunks, [{"progress": 0.2}])
 
 
 class SdapiHandlerTests(unittest.TestCase):

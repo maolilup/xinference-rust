@@ -3,6 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use serde_json::Value;
+
+use crate::launch_progress::{progress_details, LaunchReplicaProgress};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelEventRecord {
@@ -28,9 +31,10 @@ pub struct ResourceReservationRequest {
 #[derive(Debug)]
 struct ReservationInner {
     reserved_uids: HashSet<String>,
-    exclusive_gpus: HashMap<String, String>,
+    exclusive_gpus: HashMap<String, (String, usize)>,
     shared_gpu_counts: HashMap<String, usize>,
     progress: HashMap<String, LaunchProgressSnapshot>,
+    replica_progress: HashMap<String, Vec<LaunchReplicaProgress>>,
     events: HashMap<String, Vec<ModelEventRecord>>,
 }
 
@@ -55,6 +59,7 @@ impl ResourceCoordinator {
                 exclusive_gpus: HashMap::new(),
                 shared_gpu_counts: HashMap::new(),
                 progress: HashMap::new(),
+                replica_progress: HashMap::new(),
                 events: HashMap::new(),
             })),
         }
@@ -75,6 +80,7 @@ impl ResourceCoordinator {
         }
         reserve_gpu_slots(&mut st, &req.model_uid, &req.gpu_indices, req.exclusive_gpu)?;
         st.reserved_uids.insert(req.model_uid.clone());
+        st.replica_progress.remove(&req.model_uid);
         st.progress.insert(
             req.model_uid.clone(),
             LaunchProgressSnapshot {
@@ -111,6 +117,66 @@ impl ResourceCoordinator {
                 message: message.to_string(),
             },
         );
+        let stage = match status {
+            "ERROR" => "failed",
+            "CANCELLED" => "cancelled",
+            _ => return,
+        };
+        if let Some(replicas) = st.replica_progress.get_mut(model_uid) {
+            let now = now_ts();
+            for replica in replicas {
+                replica.set(status, stage, 0.0, Some(message), now);
+            }
+        }
+    }
+
+    pub(crate) fn plan_replica_progress(
+        &self,
+        model_uid: &str,
+        replicas: impl IntoIterator<Item = (usize, String)>,
+    ) {
+        let mut st = self.inner.lock().unwrap();
+        let rows = st.replica_progress.entry(model_uid.to_owned()).or_default();
+        for (replica_id, replica_uid) in replicas {
+            rows.retain(|row| row.replica_id != replica_id);
+            rows.push(LaunchReplicaProgress::starting(replica_id, replica_uid));
+        }
+        rows.sort_by(|a, b| a.replica_model_uid.cmp(&b.replica_model_uid));
+    }
+
+    pub(crate) fn mark_replica_progress(
+        &self,
+        model_uid: &str,
+        replica_id: usize,
+        status: &str,
+        stage: &str,
+        progress: f64,
+        info: Option<&str>,
+    ) {
+        if let Some(row) = self.inner.lock().unwrap().replica_progress.get_mut(model_uid)
+            .and_then(|rows| rows.iter_mut().find(|row| row.replica_id == replica_id))
+        {
+            row.set(status, stage, progress, info, now_ts());
+        }
+    }
+
+    pub(crate) fn report_replica_download(&self, model_uid: &str, replica_id: usize, chunk: &Value) {
+        if let Some(row) = self.inner.lock().unwrap().replica_progress.get_mut(model_uid)
+            .and_then(|rows| rows.iter_mut().find(|row| row.replica_id == replica_id))
+        {
+            row.report_download(chunk, now_ts());
+        }
+    }
+
+    pub(crate) fn remove_replica_progress(&self, model_uid: &str, replica_id: usize) {
+        if let Some(rows) = self.inner.lock().unwrap().replica_progress.get_mut(model_uid) {
+            rows.retain(|row| row.replica_id != replica_id);
+        }
+    }
+
+    pub(crate) fn launch_progress_details(&self, model_uid: &str) -> Value {
+        let st = self.inner.lock().unwrap();
+        progress_details(st.replica_progress.get(model_uid).map(Vec::as_slice).unwrap_or_default())
     }
 
     pub fn record_event(&self, model_uid: &str, event_type: &str, content: impl Into<String>) {
@@ -144,6 +210,7 @@ impl ResourceCoordinator {
     pub fn release_committed(&self, model_uid: &str, gpu_indices: &[String], exclusive_gpu: bool) {
         let mut st = self.inner.lock().unwrap();
         st.reserved_uids.remove(model_uid);
+        st.replica_progress.remove(model_uid);
         release_gpu_slots(&mut st, model_uid, gpu_indices, exclusive_gpu);
     }
 
@@ -210,7 +277,7 @@ fn reserve_gpu_slots(
     exclusive_gpu: bool,
 ) -> Result<(), String> {
     for gpu in gpu_indices {
-        if let Some(holder) = st.exclusive_gpus.get(gpu) {
+        if let Some((holder, _)) = st.exclusive_gpus.get(gpu) {
             if holder != model_uid {
                 return Err(format!(
                     "GPU `{gpu}` is exclusively reserved by model `{holder}`"
@@ -225,8 +292,10 @@ fn reserve_gpu_slots(
     }
     for gpu in gpu_indices {
         if exclusive_gpu {
-            st.exclusive_gpus
-                .insert(gpu.clone(), model_uid.to_string());
+            let (_, count) = st.exclusive_gpus
+                .entry(gpu.clone())
+                .or_insert_with(|| (model_uid.to_string(), 0));
+            *count += 1;
         } else {
             *st.shared_gpu_counts.entry(gpu.clone()).or_insert(0) += 1;
         }
@@ -242,8 +311,13 @@ fn release_gpu_slots(
 ) {
     for gpu in gpu_indices {
         if exclusive_gpu {
-            if st.exclusive_gpus.get(gpu).map(String::as_str) == Some(model_uid) {
-                st.exclusive_gpus.remove(gpu);
+            if let Some((holder, count)) = st.exclusive_gpus.get_mut(gpu) {
+                if holder == model_uid {
+                    *count -= 1;
+                    if *count == 0 {
+                        st.exclusive_gpus.remove(gpu);
+                    }
+                }
             }
         } else if let Some(cnt) = st.shared_gpu_counts.get_mut(gpu) {
             if *cnt <= 1 {

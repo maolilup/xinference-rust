@@ -3,8 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import threading
-from typing import Any, Dict, Optional
+from concurrent.futures import Future
+from typing import Any, Callable, Dict, Iterator, Optional
+
+
+class RealtimeEndpointError(RuntimeError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def supports_realtime(model: Any) -> bool:
+    return callable(getattr(model, "get_realtime_capabilities", None)) and callable(
+        getattr(model, "create_realtime_session", None)
+    )
 
 
 class _MockRealtimeSession:
@@ -58,7 +73,7 @@ class _MockRealtimeSession:
         await self._outputs.put(None)
 
 
-class _MockRealtimeAdapter:
+class MockRealtimeAdapter:
     def get_realtime_capabilities(self) -> Dict[str, Any]:
         return {
             "protocol_versions": [1],
@@ -75,35 +90,43 @@ class _MockRealtimeAdapter:
 
 
 class RealtimeRuntimeHost:
-    """Manages an asyncio event loop thread hosting upstream `RealtimeRuntime`."""
+    """Hosts the upstream listener on a single loop for the replica process."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._loop_lock = threading.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
-        self._thread: Optional[threading.Thread] = None
+        self._operations = asyncio.Lock()
+        self._inference_lock = asyncio.Lock()
         self._runtime: Any = None
-        self._model_key: Optional[int] = None
+        self._stop_future: Optional[Future[None]] = None
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
-        if self._loop is not None:
+        with self._loop_lock:
+            if self._loop is None:
+                loop = asyncio.new_event_loop()
+
+                def run() -> None:
+                    asyncio.set_event_loop(loop)
+                    loop.run_forever()
+
+                threading.Thread(target=run, name="xf-realtime-loop", daemon=True).start()
+                self._loop = loop
             return self._loop
-        ready = threading.Event()
-        holder: Dict[str, asyncio.AbstractEventLoop] = {}
 
-        def _runner() -> None:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            holder["loop"] = loop
-            ready.set()
-            loop.run_forever()
-            loop.close()
+    @property
+    def draining(self) -> bool:
+        runtime = self._runtime
+        return runtime is not None and runtime.draining
 
-        thread = threading.Thread(target=_runner, name="xf-realtime-loop", daemon=True)
-        thread.start()
-        ready.wait(timeout=5.0)
-        self._loop = holder["loop"]
-        self._thread = thread
-        return self._loop
+    @contextlib.contextmanager
+    def file_inference(self) -> Iterator[None]:
+        """Run ordinary inference under the same lock used by realtime native calls."""
+        loop = self._ensure_loop()
+        asyncio.run_coroutine_threadsafe(self._inference_lock.acquire(), loop).result()
+        try:
+            yield
+        finally:
+            loop.call_soon_threadsafe(self._inference_lock.release)
 
     def issue_endpoint(
         self,
@@ -113,54 +136,85 @@ class RealtimeRuntimeHost:
         replica_model_uid: str,
         subject: str,
         task: str,
-        is_mock: bool,
+        admission: Callable[[], bool],
     ) -> Dict[str, Any]:
+        from xinference.core.realtime.protocol import RealtimeLimits  # type: ignore
+
+        if not supports_realtime(model):
+            raise RealtimeEndpointError("unsupported_task", "Model has no realtime input adapter")
+        loop = self._ensure_loop()
+        future = asyncio.run_coroutine_threadsafe(
+            self._issue_endpoint(model, model_uid, replica_model_uid, subject, task, admission),
+            loop,
+        )
+        try:
+            return future.result(timeout=RealtimeLimits.start_timeout)
+        except TimeoutError as exc:
+            raise RealtimeEndpointError("endpoint_unavailable", "Realtime endpoint is not ready") from exc
+
+    async def _issue_endpoint(
+        self,
+        model: Any,
+        model_uid: str,
+        replica_model_uid: str,
+        subject: str,
+        task: str,
+        admission: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        from xinference.core.realtime.protocol import RealtimeError, RealtimeLimits  # type: ignore
         from xinference.core.realtime.runtime import RealtimeRuntime  # type: ignore
 
-        target_model = _MockRealtimeAdapter() if is_mock else model
-        if target_model is None:
-            raise RuntimeError("No model loaded")
-        if not (
-            callable(getattr(target_model, "get_realtime_capabilities", None))
-            and callable(getattr(target_model, "create_realtime_session", None))
-        ):
-            raise RuntimeError("Model does not support realtime sessions")
-
-        with self._lock:
-            loop = self._ensure_loop()
-            model_id = id(target_model)
-            if self._runtime is None or self._model_key != model_id or self._runtime.draining:
-                if self._runtime is not None:
-                    old_rt = self._runtime
-                    self._runtime = None
-                    try:
-                        asyncio.run_coroutine_threadsafe(old_rt.stop(), loop).result(timeout=10.0)
-                    except Exception:
-                        pass
+        async with self._operations:
+            if self._runtime is None:
+                if not model.get_realtime_capabilities().get("tasks"):
+                    raise RealtimeEndpointError("unsupported_task", "Model has no realtime input adapter")
+                max_sessions = int(
+                    os.environ.get(
+                        "XINFERENCE_REALTIME_MAX_SESSIONS",
+                        str(getattr(model, "realtime_max_sessions", 1)),
+                    )
+                )
+                if not 1 <= max_sessions <= 128:
+                    raise ValueError("XINFERENCE_REALTIME_MAX_SESSIONS must be in [1, 128]")
                 runtime = RealtimeRuntime(
-                    target_model,
+                    model,
                     model_uid=model_uid,
                     replica_model_uid=replica_model_uid or f"{model_uid}-rep0",
+                    limits=RealtimeLimits(max_sessions=max_sessions),
+                    inference_lock=self._inference_lock,
+                    admission=admission,
                 )
-                asyncio.run_coroutine_threadsafe(runtime.start("127.0.0.1"), loop).result(timeout=10.0)
+                # A waiting caller may time out while this coroutine still owns startup.
                 self._runtime = runtime
-                self._model_key = model_id
-            return self._runtime.issue_ticket(subject, task)
+                try:
+                    await runtime.start("127.0.0.1")
+                except BaseException:
+                    # startup failed; retain the runtime only if cleanup fails too.
+                    await runtime.stop()
+                    self._runtime = None
+                    raise
+            try:
+                return self._runtime.issue_ticket(subject, task)
+            except RealtimeError as exc:
+                raise RealtimeEndpointError(exc.code, str(exc)) from exc
+
+    async def _stop_runtime(self) -> None:
+        async with self._operations:
+            if self._runtime is not None:
+                await self._runtime.stop()
+                self._runtime = None
 
     def stop(self) -> None:
-        with self._lock:
-            rt = self._runtime
-            loop = self._loop
-            self._runtime = None
-            self._model_key = None
-            if rt is not None and loop is not None:
-                try:
-                    asyncio.run_coroutine_threadsafe(rt.stop(), loop).result(timeout=10.0)
-                except Exception:
-                    pass
-            if loop is not None and loop.is_running():
-                loop.call_soon_threadsafe(loop.stop)
-                if self._thread is not None:
-                    self._thread.join(timeout=2.0)
-            self._loop = None
-            self._thread = None
+        loop = self._loop
+        if loop is None:
+            return
+        from xinference.core.realtime.protocol import RealtimeLimits  # type: ignore
+
+        if self._stop_future is None:
+            self._stop_future = asyncio.run_coroutine_threadsafe(self._stop_runtime(), loop)
+        # A timed-out waiter leaves this future and the runtime owned for the next stop.
+        try:
+            self._stop_future.result(timeout=RealtimeLimits.drain_timeout)
+        except TimeoutError as exc:
+            raise RealtimeEndpointError("endpoint_unavailable", "Realtime native work is still draining") from exc
+        self._stop_future = None

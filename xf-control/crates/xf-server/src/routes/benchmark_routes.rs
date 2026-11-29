@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -7,24 +9,13 @@ use xf_runtime::SupervisorError;
 
 use crate::app_state::SharedState;
 use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
-use crate::benchmark_service::{BenchmarkConfig, BenchmarkError};
+use crate::benchmark_service::{
+    BenchmarkConfig, BenchmarkCredentialFactory, BenchmarkError, BENCHMARK_TIMEOUT_SECONDS,
+};
 use crate::hardware_probe::{collect_hardware_snapshot, format_cluster_info};
 use crate::routes::cluster_routes::CONTRACT_VERSION;
 
-fn bearer_token(headers: &HeaderMap) -> String {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .and_then(|v| {
-            if v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer ") {
-                Some(v[7..].trim().to_string())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_default()
-}
+const CREDENTIAL_CLEANUP_GRACE_SECONDS: u64 = 60;
 
 fn benchmark_endpoint(bind_addr: &str) -> String {
     if let Some(port) = bind_addr.strip_prefix("0.0.0.0:") {
@@ -177,10 +168,26 @@ pub async fn create_benchmark(
         "cache_policy": "Independent prompts per stage; disjoint warmup prompts; server cache is not flushed",
     });
 
+    let acquire_credential: Option<BenchmarkCredentialFactory> = match principal {
+        Some(principal) => {
+            let Some(identity) = principal.benchmark_identity() else {
+                return (StatusCode::UNAUTHORIZED, Json(json!({ "detail": "Invalid benchmark credential" }))).into_response();
+            };
+            let state = state.clone();
+            let model_uid = config.model_uid.clone();
+            Some(Box::new(move || {
+                state.auth.issue_benchmark_credential(
+                    identity,
+                    model_uid,
+                    Duration::from_secs(BENCHMARK_TIMEOUT_SECONDS + CREDENTIAL_CLEANUP_GRACE_SECONDS),
+                )
+            }))
+        }
+        None => None,
+    };
     let endpoint = benchmark_endpoint(&state.bind_addr);
-    let token = bearer_token(&headers);
 
-    match state.benchmarks.create(config, snapshot, endpoint, token) {
+    match state.benchmarks.create(config, snapshot, endpoint, acquire_credential) {
         Ok(job) => (StatusCode::CREATED, Json(job)).into_response(),
         Err(e) => e.into_response(),
     }

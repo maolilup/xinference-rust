@@ -1,14 +1,27 @@
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File, TryLockError};
+use std::io;
 use std::path::Path;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use tempfile::{Builder, TempPath};
 
+use crate::catalog_validation::{record_name, validate_catalog_records};
 use crate::model_type::ModelType;
 use crate::registry_facade::RegistryError;
 
+pub use crate::catalog_validation::validate_catalog_model_name;
+
 const DEFAULT_CATALOG_DOWNLOAD_URL: &str = "https://model.xinference.io/api/models/download";
+const CATALOG_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+const CATALOG_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
+#[cfg(windows)]
+const CATALOG_REPLACE_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+#[cfg(windows)]
+const CATALOG_REPLACE_MAX_RETRIES: u8 = 4;
+#[cfg(windows)]
+const ERROR_SHARING_VIOLATION: i32 = 32;
 
 pub fn resolve_catalog_download_url(override_url: Option<&str>) -> String {
     override_url
@@ -22,25 +35,6 @@ pub fn resolve_catalog_download_url(override_url: Option<&str>) -> String {
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| DEFAULT_CATALOG_DOWNLOAD_URL.to_string())
-}
-
-pub fn validate_catalog_model_name(name: &str) -> Result<&str, RegistryError> {
-    if name.is_empty()
-        || name.len() > 512
-        || name != name.trim()
-        || name.bytes().any(|b| b < 32 || b == 127)
-    {
-        return Err(RegistryError::InvalidSpec(
-            "Invalid catalog model name".into(),
-        ));
-    }
-    Ok(name)
-}
-
-fn record_name(row: &Value) -> Option<&str> {
-    row.get("model_name")
-        .or_else(|| row.get("model_family"))
-        .and_then(Value::as_str)
 }
 
 pub async fn fetch_remote_catalog(
@@ -79,111 +73,142 @@ pub async fn fetch_remote_catalog(
         .map_err(|e| RegistryError::UpstreamFetch(format!("Invalid catalog JSON response: {e}")))
 }
 
-/// Atomically persist full category or merged single-model catalog into `<downloaded_builtin_dir>/<type>/<type>_models.json`.
-pub fn store_downloaded_catalog(
+/// Keep the upstream FileLock path stable and hold its OS lock through publication.
+pub(crate) fn lock_downloaded_catalog(target_path: &Path) -> Result<File, RegistryError> {
+    fs::create_dir_all(catalog_parent(target_path))?;
+    let mut lock_path = target_path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    let deadline = Instant::now() + CATALOG_LOCK_TIMEOUT;
+    loop {
+        // Rust uses LockFileEx on Windows and flock on Unix, like upstream filelock.
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(RegistryError::UpstreamFetch(
+                        "Timed out waiting for the model catalog lock".into(),
+                    ));
+                }
+                thread::sleep(remaining.min(CATALOG_LOCK_POLL_INTERVAL));
+            }
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+}
+
+/// Build and validate the candidate with the category lock already held.
+pub(crate) fn prepare_downloaded_catalog(
     target_path: &Path,
+    model_type: ModelType,
     data: Value,
     model_name: Option<&str>,
-) -> Result<(), RegistryError> {
-    let payload_to_write: Value = if let Some(target_name) = model_name {
-        validate_catalog_model_name(target_name)?;
-        let records: Vec<Value> = match data {
-            Value::Object(_) => vec![data],
-            Value::Array(arr) => arr,
-            _ => {
-                return Err(RegistryError::UpstreamFetch(
-                    "Invalid single-model catalog response".into(),
-                ))
-            }
-        };
+) -> Result<Vec<Value>, RegistryError> {
+    let records = match data {
+        Value::Array(records) => records,
+        record @ Value::Object(_) if model_name.is_some() => vec![record],
+        _ => {
+            return Err(RegistryError::UpstreamFetch(
+                "Invalid model catalog response shape".into(),
+            ));
+        }
+    };
+    let candidate = if let Some(target_name) = model_name {
         if records.is_empty()
             || records
                 .iter()
-                .any(|row| !row.is_object() || record_name(row) != Some(target_name))
+                .any(|row| record_name(row) != Some(target_name))
         {
             return Err(RegistryError::UpstreamFetch(
                 "Invalid single-model catalog response".into(),
             ));
         }
-
-        let existing: Vec<Value> = if target_path.exists() {
-            let text = fs::read_to_string(target_path)?;
-            let parsed: Value = serde_json::from_str(&text)
-                .map_err(|_| RegistryError::UpstreamFetch("Invalid stored model catalog".into()))?;
-            let Some(arr) = parsed.as_array() else {
-                return Err(RegistryError::UpstreamFetch(
-                    "Invalid stored model catalog".into(),
-                ));
-            };
-            if arr
-                .iter()
-                .any(|row| !row.is_object() || record_name(row).is_none())
-            {
-                return Err(RegistryError::UpstreamFetch(
-                    "Invalid stored model catalog".into(),
-                ));
-            }
-            arr.clone()
-        } else {
-            Vec::new()
+        let existing: Vec<Value> = match fs::read_to_string(target_path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|_| RegistryError::UpstreamFetch("Invalid stored model catalog".into()))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error.into()),
         };
-
+        if existing.iter().any(|row| record_name(row).is_none()) {
+            return Err(RegistryError::UpstreamFetch(
+                "Invalid stored model catalog".into(),
+            ));
+        }
+        let mut replacements = records.into_iter();
         let mut merged = Vec::new();
-        let mut replaced = false;
-        for row in existing {
-            if record_name(&row) == Some(target_name) {
-                if !replaced {
-                    merged.extend(records.iter().cloned());
-                    replaced = true;
-                }
+        for record in existing {
+            if record_name(&record) == Some(target_name) {
+                merged.extend(replacements.by_ref());
             } else {
-                merged.push(row);
+                merged.push(record);
             }
         }
-        if !replaced {
-            merged.extend(records);
-        }
-        Value::Array(merged)
+        merged.extend(replacements);
+        merged
     } else {
-        let Some(arr) = data.as_array() else {
-            return Err(RegistryError::UpstreamFetch(
-                "Expected catalog JSON array for model_type update".into(),
-            ));
-        };
-        if arr.iter().any(|r| !r.is_object() || record_name(r).is_none()) {
-            return Err(RegistryError::UpstreamFetch(
-                "Catalog response contains malformed entry".into(),
-            ));
-        }
-        data
+        records
     };
+    validate_catalog_records(model_type, &candidate)?;
+    Ok(candidate)
+}
 
-    if let Some(parent) = target_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_name = format!(".catalog-{}-{}.json", std::process::id(), nonce);
-    let tmp_path = target_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(tmp_name);
+pub(crate) fn stage_downloaded_catalog(
+    target_path: &Path,
+    records: &[Value],
+) -> Result<TempPath, RegistryError> {
+    let mut builder = Builder::new();
+    builder.prefix(".catalog-").suffix(".json");
+    #[cfg(unix)]
     {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        let bytes = serde_json::to_vec_pretty(&payload_to_write)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
     }
-    if let Err(err) = fs::rename(&tmp_path, target_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(RegistryError::Io(err));
+    let mut temporary = builder.tempfile_in(catalog_parent(target_path))?;
+    serde_json::to_writer_pretty(temporary.as_file_mut(), records)?;
+    match fs::metadata(target_path) {
+        Ok(metadata) => temporary.as_file().set_permissions(metadata.permissions())?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
-    Ok(())
+    temporary.as_file().sync_all()?;
+    Ok(temporary.into_temp_path())
+}
+
+pub(crate) fn replace_downloaded_catalog(
+    temporary: TempPath,
+    target_path: &Path,
+) -> Result<(), RegistryError> {
+    #[cfg(windows)]
+    let temporary = {
+        let mut temporary = temporary;
+        // Readers that deny delete sharing can briefly prevent replacement on Windows.
+        for _ in 0..CATALOG_REPLACE_MAX_RETRIES {
+            match temporary.persist(target_path) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if error.error.kind() == io::ErrorKind::PermissionDenied
+                        || error.error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) =>
+                {
+                    temporary = error.path;
+                    thread::sleep(CATALOG_REPLACE_RETRY_INTERVAL);
+                }
+                Err(error) => return Err(error.error.into()),
+            }
+        }
+        temporary
+    };
+    temporary.persist(target_path).map_err(|error| error.error.into())
+}
+
+fn catalog_parent(target_path: &Path) -> &Path {
+    target_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }

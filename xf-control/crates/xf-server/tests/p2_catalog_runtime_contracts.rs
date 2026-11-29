@@ -442,7 +442,7 @@ async fn p2_all_catalog_runtime_and_request_contracts() {
     assert_eq!(body_abort["msg"], "DONE");
 
     let (st_aborted_req, _) = req_task.await.unwrap();
-    assert_eq!(st_aborted_req.as_u16(), 499);
+    assert_eq!(st_aborted_req, StatusCode::CONFLICT);
 
     let (st_miss_p, _) = get_json(&app, "/v1/requests/unknown-req/progress").await;
     assert_eq!(st_miss_p, StatusCode::BAD_REQUEST);

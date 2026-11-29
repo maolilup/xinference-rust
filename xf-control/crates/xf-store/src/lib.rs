@@ -8,7 +8,7 @@ pub mod state_snapshot;
 
 pub use auth::{
     normalize_scopes, AccessTokenClaims, ApiKeyRecord, ApiKeyUpdatePatch, AuthDbError, AuthError,
-    AuthFacade, AuthRequestContext, AuthenticatedPrincipal, BannedIpInfo, BannedKeyInfo,
+    AuthFacade, AuthRequestContext, AuthenticatedPrincipal, BannedIpInfo, BannedKeyInfo, BenchmarkCredential,
     CreatedApiKeyResponse, IpKeyRateLimiter, KeyIpBanInfo, LoginResponse, ModelPermission,
     UserRecord, API_KEY_ALLOWED_SCOPES, ERROR_CODE_IP_BANNED, ERROR_CODE_KEY_BANNED,
     INITIAL_ADMIN_PERMISSIONS,

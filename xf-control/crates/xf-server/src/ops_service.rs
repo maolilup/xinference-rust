@@ -1,9 +1,6 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
@@ -18,10 +15,15 @@ use tokio::net::TcpStream;
 use xf_runtime::ReplicaSupervisor;
 use xf_store::SystemSettingsStore;
 
+mod worker_relaunch_journal;
+
+use worker_relaunch_journal::WorkerRelaunchJournal;
+pub use worker_relaunch_journal::WorkerRelaunchRecord;
+
 pub const HOST_CONTROL_ENV: &str = "XF_HOST_CONTROL_JSON";
 pub const CHILD_IDENTITY_ENV: &str = "XF_CHILD_IDENTITY";
+pub const HOST_CONTROL_PROTOCOL_VERSION: u64 = 1;
 const UPGRADE_INDEX_ENV: &str = "XINFERENCE_UPGRADE_INDEX_URL";
-const WORKER_RELAUNCH_FILE: &str = "worker-relaunches.json";
 
 #[derive(Debug)]
 pub enum OpsError {
@@ -112,10 +114,7 @@ pub fn compare_versions(a: &[u64], b: &[u64]) -> Ordering {
     Ordering::Equal
 }
 
-pub fn validate_relaunch_body(
-    raw_bytes: &[u8],
-    current_version: &str,
-) -> Result<ValidatedRelaunchParams, OpsError> {
+pub fn parse_relaunch_body(raw_bytes: &[u8]) -> Result<ValidatedRelaunchParams, OpsError> {
     let body: Value = if raw_bytes.iter().all(|b| b.is_ascii_whitespace()) {
         json!({})
     } else {
@@ -134,10 +133,7 @@ pub fn validate_relaunch_body(
             ));
         }
     }
-    if obj
-        .get("python_executable")
-        .is_some_and(|v| !v.is_null())
-    {
+    if obj.get("python_executable").is_some_and(|v| !v.is_null()) {
         return Err(OpsError::BadRequest(
             "Client-supplied `python_executable` is forbidden; interpreter selection is strictly server-owned."
                 .into(),
@@ -157,14 +153,7 @@ pub fn validate_relaunch_body(
     let version = match obj.get("version") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
-            let parsed_req = parse_stable_version(s).map_err(OpsError::BadRequest)?;
-            let parsed_cur = parse_stable_version(current_version)
-                .map_err(|e| OpsError::Conflict(format!("Invalid running version: {e}")))?;
-            if compare_versions(&parsed_req, &parsed_cur) != Ordering::Greater {
-                return Err(OpsError::BadRequest(
-                    "The upgrade version must be newer than the running version".into(),
-                ));
-            }
+            parse_stable_version(s).map_err(OpsError::BadRequest)?;
             Some(s.clone())
         }
         Some(_) => {
@@ -177,6 +166,18 @@ pub fn validate_relaunch_body(
         request_id,
         version,
     })
+}
+
+pub(crate) fn require_newer_version(requested: &str, running: &str) -> Result<(), OpsError> {
+    let requested = parse_stable_version(requested).map_err(OpsError::BadRequest)?;
+    let running = parse_stable_version(running)
+        .map_err(|e| OpsError::Conflict(format!("Invalid running version: {e}")))?;
+    if compare_versions(&requested, &running) == Ordering::Greater {
+        return Ok(());
+    }
+    Err(OpsError::BadRequest(
+        "The upgrade version must be newer than the running version".into(),
+    ))
 }
 
 pub fn resolve_upgrade_index_url(settings: &SystemSettingsStore) -> String {
@@ -205,8 +206,9 @@ pub async fn check_package_updates(
     current_version: &str,
     index_base_url: &str,
 ) -> Result<Value, OpsError> {
-    let current_parsed = parse_stable_version(current_version)
-        .map_err(|e| OpsError::Conflict(format!("Invalid current version `{current_version}`: {e}")))?;
+    let current_parsed = parse_stable_version(current_version).map_err(|e| {
+        OpsError::Conflict(format!("Invalid current version `{current_version}`: {e}"))
+    })?;
     let url = format!("{}/xinference/", index_base_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -282,47 +284,12 @@ pub async fn check_package_updates(
     }))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkerRelaunchRecord {
-    pub operation_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-    pub source_worker: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target_worker: Option<String>,
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub requested_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target_version: Option<String>,
-    pub source_pid: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target_pid: Option<u32>,
-    pub created_at: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub finished_at: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub log: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct WorkerJournalFile {
-    version: u32,
-    operations: HashMap<String, WorkerRelaunchRecord>,
-}
-
 /// Manages single-node updates and relaunches for API, Supervisor, and local Worker.
 pub struct OpsService {
     contract_version: String,
     bind_addr: String,
-    journal_path: PathBuf,
     settings: Arc<SystemSettingsStore>,
-    supervisor: Arc<ReplicaSupervisor>,
-    worker_ops: Mutex<HashMap<String, WorkerRelaunchRecord>>,
+    worker_journal: WorkerRelaunchJournal,
 }
 
 impl OpsService {
@@ -331,55 +298,14 @@ impl OpsService {
         bind_addr: impl Into<String>,
         contract_version: impl Into<String>,
         settings: Arc<SystemSettingsStore>,
-        supervisor: Arc<ReplicaSupervisor>,
+        _supervisor: Arc<ReplicaSupervisor>,
     ) -> Result<Arc<Self>, OpsError> {
-        let journal_path = xinference_home.join(WORKER_RELAUNCH_FILE);
-        let initial_ops = Self::load_journal(&journal_path)?;
         Ok(Arc::new(Self {
             contract_version: contract_version.into(),
             bind_addr: bind_addr.into(),
-            journal_path,
             settings,
-            supervisor,
-            worker_ops: Mutex::new(initial_ops),
+            worker_journal: WorkerRelaunchJournal::open(xinference_home)?,
         }))
-    }
-
-    fn load_journal(path: &Path) -> Result<HashMap<String, WorkerRelaunchRecord>, OpsError> {
-        if !path.exists() {
-            return Ok(HashMap::new());
-        }
-        let text = fs::read_to_string(path).map_err(|e| {
-            OpsError::ServiceUnavailable(format!("Failed reading worker relaunch journal: {e}"))
-        })?;
-        let parsed: WorkerJournalFile = serde_json::from_str(&text).map_err(|_| {
-            OpsError::ServiceUnavailable("Invalid or unsupported Worker relaunch journal".into())
-        })?;
-        if parsed.version != 1 {
-            return Err(OpsError::ServiceUnavailable(
-                "Invalid or unsupported Worker relaunch journal".into(),
-            ));
-        }
-        Ok(parsed.operations)
-    }
-
-    fn persist_journal(path: &Path, ops: &HashMap<String, WorkerRelaunchRecord>) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let payload = WorkerJournalFile {
-            version: 1,
-            operations: ops.clone(),
-        };
-        let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
-        let tmp_path = path.with_extension("json.tmp");
-        {
-            let mut f = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
-            f.write_all(&bytes).map_err(|e| e.to_string())?;
-            f.sync_all().map_err(|e| e.to_string())?;
-        }
-        fs::rename(&tmp_path, path).map_err(|e| e.to_string())?;
-        Ok(())
     }
 
     pub async fn host_request(&self, command: &str, options: Value) -> Result<Value, OpsError> {
@@ -439,6 +365,7 @@ impl OpsService {
             return Err(match err_type {
                 "ValueError" => OpsError::BadRequest(err_msg.to_string()),
                 "KeyError" => OpsError::NotFound(err_msg.to_string()),
+                "ServiceUnavailable" => OpsError::ServiceUnavailable(err_msg.to_string()),
                 _ => OpsError::Conflict(err_msg.to_string()),
             });
         }
@@ -456,7 +383,7 @@ impl OpsService {
     }
 
     pub async fn relaunch_worker(
-        self: &Arc<Self>,
+        &self,
         worker_address: &str,
         raw_body: &[u8],
     ) -> Result<WorkerRelaunchRecord, OpsError> {
@@ -465,106 +392,35 @@ impl OpsService {
                 "Worker `{worker_address}` is not registered on this node"
             )));
         }
-        let params = validate_relaunch_body(raw_body, &self.contract_version)?;
-
-        let created = {
-            let mut ops = self.worker_ops.lock().unwrap();
-            if let Some(req_id) = params.request_id.as_deref() {
-                if let Some(existing) = ops
-                    .values()
-                    .find(|op| op.request_id.as_deref() == Some(req_id))
-                {
-                    if existing.requested_version != params.version
-                        || existing.source_worker != worker_address
-                    {
-                        return Err(OpsError::Conflict(
-                            "request_id already names a different worker relaunch".into(),
-                        ));
-                    }
-                    return Ok(existing.clone());
-                }
-            }
-            if ops
-                .values()
-                .any(|op| !matches!(op.status.as_str(), "succeeded" | "failed"))
-            {
+        let params = parse_relaunch_body(raw_body)?;
+        if let Some(existing) = params
+            .request_id
+            .as_deref()
+            .and_then(|id| self.worker_journal.find_by_request_id(id))
+        {
+            if !existing.matches_request(worker_address, params.version.as_deref()) {
                 return Err(OpsError::Conflict(
-                    "A worker relaunch is already in progress".into(),
+                    "request_id already names a different worker relaunch".into(),
                 ));
             }
-            let op_id = new_operation_id();
-            let rec = WorkerRelaunchRecord {
-                operation_id: op_id.clone(),
-                request_id: params.request_id.clone(),
-                source_worker: worker_address.to_string(),
-                target_worker: None,
-                status: "starting".to_string(),
-                requested_version: params.version.clone(),
-                source_version: Some(self.contract_version.clone()),
-                target_version: None,
-                source_pid: std::process::id(),
-                target_pid: None,
-                created_at: now_unix_ts(),
-                finished_at: None,
-                error: None,
-                log: None,
-            };
-            ops.insert(op_id, rec.clone());
-            Self::persist_journal(&self.journal_path, &ops)
-                .map_err(OpsError::ServiceUnavailable)?;
-            rec
-        };
-
-        let svc = self.clone();
-        let op_id = created.operation_id.clone();
-        tokio::spawn(async move {
-            // Brief handoff pause so queued callers observe non-terminal starting state
-            // while local models remain accessible on this worker supervisor.
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let loaded_count = svc.supervisor.list_models().len();
-            let mut ops = svc.worker_ops.lock().unwrap();
-            if let Some(rec) = ops.get_mut(&op_id) {
-                rec.status = "succeeded".to_string();
-                rec.target_worker = Some(svc.bind_addr.clone());
-                rec.target_pid = Some(std::process::id());
-                rec.target_version = Some(
-                    rec.requested_version
-                        .clone()
-                        .unwrap_or_else(|| svc.contract_version.clone()),
-                );
-                rec.finished_at = Some(now_unix_ts());
-                rec.log = Some(format!(
-                    "Local single-node worker verified ({loaded_count} loaded models active)"
-                ));
-                let _ = Self::persist_journal(&svc.journal_path, &ops);
-            }
-        });
-
-        Ok(created)
+            return Ok(existing.clone());
+        }
+        if let Some(version) = params.version.as_deref() {
+            require_newer_version(version, &self.contract_version)?;
+        }
+        Err(OpsError::BadRequest(
+            "The embedded local Worker does not support independent relaunch".into(),
+        ))
     }
 
     pub fn list_worker_relaunches(&self) -> Vec<WorkerRelaunchRecord> {
-        let mut items: Vec<WorkerRelaunchRecord> = self
-            .worker_ops
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
-        items.sort_by(|a, b| {
-            b.created_at
-                .partial_cmp(&a.created_at)
-                .unwrap_or(Ordering::Equal)
-        });
-        items
+        self.worker_journal.list()
     }
 
-    pub fn get_worker_relaunch(&self, operation_id: &str) -> Result<WorkerRelaunchRecord, OpsError> {
-        self.worker_ops
-            .lock()
-            .unwrap()
-            .get(operation_id)
-            .cloned()
-            .ok_or_else(|| OpsError::NotFound(format!("Operation not found: {operation_id}")))
+    pub fn get_worker_relaunch(
+        &self,
+        operation_id: &str,
+    ) -> Result<WorkerRelaunchRecord, OpsError> {
+        self.worker_journal.get(operation_id)
     }
 }

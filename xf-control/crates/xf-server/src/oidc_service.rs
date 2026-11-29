@@ -17,7 +17,6 @@ use xf_store::{AuthError, AuthFacade};
 const STATE_TTL_SECS: f64 = 600.0;
 const JWKS_CACHE_TTL_SECS: f64 = 86400.0;
 
-#[derive(Debug, Clone)]
 pub struct OidcConfig {
     pub enabled: bool,
     pub issuer: String,
@@ -30,7 +29,7 @@ impl OidcConfig {
     pub fn from_env() -> Self {
         let enabled = std::env::var("XINFERENCE_OIDC_ENABLED")
             .ok()
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
         Self {
             enabled,
@@ -41,13 +40,21 @@ impl OidcConfig {
         }
     }
 
-    pub fn validate(&self) -> Result<(), String> {
-        if self.issuer.trim().is_empty()
-            || self.client_id.trim().is_empty()
-            || self.client_secret.trim().is_empty()
-            || self.redirect_uri.trim().is_empty()
-        {
-            return Err("OIDC is not fully configured".into());
+    fn validate(&self) -> anyhow::Result<()> {
+        let missing: Vec<_> = [
+            ("XINFERENCE_OIDC_ISSUER", &self.issuer),
+            ("XINFERENCE_OIDC_CLIENT_ID", &self.client_id),
+            ("XINFERENCE_OIDC_CLIENT_SECRET", &self.client_secret),
+            ("XINFERENCE_OIDC_REDIRECT_URI", &self.redirect_uri),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.is_empty().then_some(name))
+        .collect();
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "OIDC is enabled but missing required config: {}",
+                missing.join(", ")
+            );
         }
         Ok(())
     }
@@ -81,7 +88,7 @@ struct CachedMetadata {
 /// Manages Keycloak/OIDC authorization states, discovery, JWKS caching, and local session minting.
 #[derive(Default)]
 pub struct OidcService {
-    config_override: Mutex<Option<OidcConfig>>,
+    config: Option<OidcConfig>,
     states: Mutex<HashMap<String, Instant>>,
     metadata: Mutex<CachedMetadata>,
 }
@@ -115,21 +122,19 @@ impl OidcService {
         Arc::new(Self::default())
     }
 
-    pub fn set_config_override(&self, cfg: Option<OidcConfig>) {
-        *self.config_override.lock().unwrap() = cfg;
-        *self.metadata.lock().unwrap() = CachedMetadata::default();
-        self.states.lock().unwrap().clear();
-    }
-
-    pub fn effective_config(&self) -> OidcConfig {
-        if let Some(cfg) = self.config_override.lock().unwrap().clone() {
-            return cfg;
+    pub fn from_config(config: OidcConfig, auth_enabled: bool) -> anyhow::Result<Arc<Self>> {
+        if !auth_enabled || !config.enabled {
+            return Ok(Self::new());
         }
-        OidcConfig::from_env()
+        config.validate()?;
+        Ok(Arc::new(Self {
+            config: Some(config),
+            ..Self::default()
+        }))
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.effective_config().enabled
+        self.config.is_some()
     }
 
     async fn get_well_known(&self, issuer: &str) -> Result<WellKnownDoc, OidcError> {
@@ -212,11 +217,10 @@ impl OidcService {
     }
 
     pub async fn build_authorize_redirect(&self) -> Result<String, OidcError> {
-        let cfg = self.effective_config();
-        if !cfg.enabled {
-            return Err(OidcError::NotConfigured("OIDC is disabled".into()));
-        }
-        cfg.validate().map_err(OidcError::NotConfigured)?;
+        let cfg = self
+            .config
+            .as_ref()
+            .ok_or_else(|| OidcError::NotConfigured("OIDC is disabled".into()))?;
 
         let well_known = self.get_well_known(&cfg.issuer).await?;
         let mut raw_state = [0u8; 24];
@@ -248,11 +252,10 @@ impl OidcService {
         state: Option<&str>,
         error: Option<&str>,
     ) -> Result<Html<String>, OidcError> {
-        let cfg = self.effective_config();
-        if !cfg.enabled {
-            return Err(OidcError::NotConfigured("OIDC is disabled".into()));
-        }
-        cfg.validate().map_err(OidcError::NotConfigured)?;
+        let cfg = self
+            .config
+            .as_ref()
+            .ok_or_else(|| OidcError::NotConfigured("OIDC is disabled".into()))?;
 
         if let Some(err) = error.filter(|s| !s.is_empty()) {
             return Err(OidcError::BadRequest(format!("OIDC error: {err}")));

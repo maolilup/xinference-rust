@@ -15,7 +15,7 @@ use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
 use crate::multipart_parser::parse_multipart;
 use crate::routes::model_lifecycle_routes::supervisor_error_to_response;
 use crate::routes::request_routes::{
-    extract_request_id, invoke_tracked_with_metrics, invoke_unary_with_metrics,
+    extract_request_id, invoke_tracked_with_metrics, invoke_unary_with_metrics, media_error_to_response,
 };
 
 const VIDEO_WORLD_TIMEOUT: Duration = Duration::from_secs(600);
@@ -104,7 +104,7 @@ pub async fn create_videos(
         .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e),
+        Err(e) => media_error_to_response(e, request_id.as_deref()),
     }
 }
 
@@ -173,7 +173,7 @@ pub async fn create_videos_from_images(
         .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e),
+        Err(e) => media_error_to_response(e, request_id.as_deref()),
     }
 }
 
@@ -242,7 +242,7 @@ pub async fn create_videos_from_flf(
         .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e),
+        Err(e) => media_error_to_response(e, request_id.as_deref()),
     }
 }
 
@@ -324,10 +324,13 @@ pub async fn create_world(
             }
         }
     }
-    let request_id = extract_request_id(
-        input.extra_body.get("request_id").and_then(Value::as_str),
-        &Value::Null,
-    );
+    let request_id = input.extra_body.get("request_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .or_else(|| input.generation_config.get("request_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty()))
+        .map(str::to_owned);
     let params = json!({
         "model": input.model,
         "prompt": input.prompt,
@@ -348,7 +351,7 @@ pub async fn create_world(
         .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e),
+        Err(e) => media_error_to_response(e, request_id.as_deref()),
     }
 }
 

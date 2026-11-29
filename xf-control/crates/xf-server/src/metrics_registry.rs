@@ -6,6 +6,11 @@ use std::time::Instant;
 use serde_json::Value;
 use xf_runtime::ReplicaSupervisor;
 
+mod api_key_metrics;
+
+use api_key_metrics::ApiKeyMetrics;
+pub(crate) use api_key_metrics::{ApiKeyModelLabels, ApiKeyRequestLabels};
+
 const DURATION_BUCKETS: &[f64] = &[
     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
 ];
@@ -162,6 +167,7 @@ impl HistogramData {
 
 #[derive(Default)]
 struct MetricsState {
+    api_key: ApiKeyMetrics,
     serve_count: BTreeMap<ModelMetricLabels, u64>,
     request_total: BTreeMap<(ModelMetricLabels, &'static str), u64>,
     request_errors_total: BTreeMap<ModelMetricLabels, u64>,
@@ -181,6 +187,10 @@ pub struct MetricsRegistry {
 impl MetricsRegistry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub(crate) fn record_api_key_request(&self, labels: ApiKeyRequestLabels, elapsed_secs: f64) {
+        self.state.lock().unwrap().api_key.record(labels, elapsed_secs);
     }
 
     pub fn begin_request(
@@ -227,6 +237,7 @@ impl MetricsRegistry {
 
     pub fn append_prometheus_series(&self, out: &mut String) {
         let st = self.state.lock().unwrap();
+        st.api_key.append_prometheus_series(out);
 
         if !st.request_total.is_empty() {
             out.push_str("# TYPE xinference:model_request_total counter\n");
@@ -273,7 +284,7 @@ impl MetricsRegistry {
                     out,
                     "xinference:model_request_duration_seconds",
                     &labels.base_pairs(),
-                    DURATION_BUCKETS,
+                    DURATION_BUCKETS.iter().map(f64::to_string),
                     hist,
                 );
             }
@@ -324,7 +335,7 @@ impl MetricsRegistry {
                     out,
                     "xinference:time_to_first_token_seconds",
                     &pairs,
-                    TTFT_BUCKETS,
+                    TTFT_BUCKETS.iter().map(f64::to_string),
                     hist,
                 );
             }
@@ -336,13 +347,12 @@ fn write_histogram(
     out: &mut String,
     metric: &str,
     base_pairs: &[(&str, &str)],
-    buckets: &[f64],
+    bucket_labels: impl Iterator<Item = String>,
     hist: &HistogramData,
 ) {
-    for (idx, le) in buckets.iter().enumerate() {
-        let le_str = le.to_string();
+    for (idx, le) in bucket_labels.enumerate() {
         let mut pairs = base_pairs.to_vec();
-        pairs.push(("le", le_str.as_str()));
+        pairs.push(("le", le.as_str()));
         let _ = writeln!(
             out,
             "{metric}_bucket{} {}",

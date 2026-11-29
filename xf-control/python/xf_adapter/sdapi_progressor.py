@@ -64,6 +64,6 @@ class SdapiProgressor:
         scaled = start + (end - start) * float(progress)
         if scaled <= self._reported:
             return
-        if scaled - self._reported >= self._MIN_PROGRESS_DELTA or progress >= 1.0:
+        if self._reported == 0.0 or scaled - self._reported >= self._MIN_PROGRESS_DELTA or progress >= 1.0:
             self._emit_json({"progress": scaled})
             self._reported = scaled

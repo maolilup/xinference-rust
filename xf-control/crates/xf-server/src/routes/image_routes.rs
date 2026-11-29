@@ -16,7 +16,7 @@ use crate::app_state::SharedState;
 use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
 use crate::multipart_parser::parse_multipart;
 use crate::routes::model_lifecycle_routes::supervisor_error_to_response;
-use crate::routes::request_routes::{extract_request_id, invoke_tracked_with_metrics};
+use crate::routes::request_routes::{extract_request_id, invoke_tracked_with_metrics, media_error_to_response};
 
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -82,7 +82,7 @@ pub async fn create_images(
         .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e),
+        Err(e) => media_error_to_response(e, request_id.as_deref()),
     }
 }
 
@@ -211,7 +211,7 @@ pub async fn create_image_edits(
         .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e),
+        Err(e) => media_error_to_response(e, request_id.as_deref()),
     }
 }
 
@@ -266,7 +266,7 @@ pub async fn create_variations(
         .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e),
+        Err(e) => media_error_to_response(e, request_id.as_deref()),
     }
 }
 
@@ -324,7 +324,7 @@ pub async fn create_inpainting(
         .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e),
+        Err(e) => media_error_to_response(e, request_id.as_deref()),
     }
 }
 
@@ -373,7 +373,7 @@ pub async fn create_ocr(
         .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e),
+        Err(e) => media_error_to_response(e, request_id.as_deref()),
     }
 }
 
@@ -426,6 +426,6 @@ pub async fn create_doc_analyze(
         .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => supervisor_error_to_response(e),
+        Err(e) => media_error_to_response(e, request_id.as_deref()),
     }
 }

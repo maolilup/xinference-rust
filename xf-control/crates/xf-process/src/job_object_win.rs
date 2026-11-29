@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{PipeReader, PipeWriter};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -23,9 +25,11 @@ use windows::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
     InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-    STARTUPINFOEXW, STARTUPINFOW,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
+
+mod stdio;
 
 #[derive(Debug, Error)]
 pub enum ProcessError {
@@ -83,12 +87,39 @@ impl JobBoundChild {
         Self::spawn_with_create_hooks(spec, || {}, |_| {})
     }
 
+    /// Spawn with privately redirected standard streams and return the parent's pipe ends.
+    pub fn spawn_piped(
+        spec: &RawProcessSpawn,
+        stderr: File,
+    ) -> Result<(Self, PipeWriter, PipeReader), ProcessError> {
+        let (child_stdin, stdin) = std::io::pipe()?;
+        let (stdout, child_stdout) = std::io::pipe()?;
+        // Use inheritable copies only for the three child ends, and close them as soon
+        // as CreateProcessW returns so the parent's copies cannot keep the pipes open.
+        let stdio = stdio::ChildStdio::new(&child_stdin, &child_stdout, &stderr)?;
+        let child = Self::spawn_inner(spec, Some(stdio.handles()), || {}, |_| {})?;
+        Ok((child, stdin, stdout))
+    }
+
     /// Spawn a Job-bound child with zero-overhead hooks executed immediately before and
     /// immediately after the raw Win32 `CreateProcessW` call (after all Job Object,
     /// `PROC_THREAD_ATTRIBUTE_LIST`, command-line, and environment preparation completes,
     /// and before attribute-list teardown). Used by `xf_job_probe` for forensic phase tracking.
     pub fn spawn_with_create_hooks<FBefore, FAfter>(
         spec: &RawProcessSpawn,
+        before_create_process: FBefore,
+        after_create_process: FAfter,
+    ) -> Result<Self, ProcessError>
+    where
+        FBefore: FnOnce(),
+        FAfter: FnOnce(u32),
+    {
+        Self::spawn_inner(spec, None, before_create_process, after_create_process)
+    }
+
+    fn spawn_inner<FBefore, FAfter>(
+        spec: &RawProcessSpawn,
+        mut stdio: Option<[HANDLE; 3]>,
         before_create_process: FBefore,
         after_create_process: FAfter,
     ) -> Result<Self, ProcessError>
@@ -138,8 +169,9 @@ impl JobBoundChild {
         // 2. Initialize PROC_THREAD_ATTRIBUTE_LIST with PROC_THREAD_ATTRIBUTE_JOB_LIST
         //    so the kernel binds the child process into `job` atomically inside CreateProcessW.
         let mut attr_size: usize = 0;
+        let attr_count = if stdio.is_some() { 2 } else { 1 };
         let init_probe =
-            unsafe { InitializeProcThreadAttributeList(LPPROC_THREAD_ATTRIBUTE_LIST(null_mut()), 1, 0, &mut attr_size) };
+            unsafe { InitializeProcThreadAttributeList(LPPROC_THREAD_ATTRIBUTE_LIST(null_mut()), attr_count, 0, &mut attr_size) };
         if init_probe.is_ok() {
             // Unexpected success with NULL buffer; still require non-zero size.
         } else if let Err(e) = init_probe {
@@ -159,7 +191,7 @@ impl JobBoundChild {
         let mut attr_storage = vec![0usize; word_count];
         let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_storage.as_mut_ptr().cast());
 
-        if let Err(e) = unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) } {
+        if let Err(e) = unsafe { InitializeProcThreadAttributeList(attr_list, attr_count, 0, &mut attr_size) } {
             unsafe {
                 let _ = CloseHandle(job);
             }
@@ -205,6 +237,33 @@ impl JobBoundChild {
             },
             lpAttributeList: attr_list,
         };
+        if let Some(handles) = &mut stdio {
+            if let Err(e) = unsafe {
+                UpdateProcThreadAttribute(
+                    attr_list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    Some(handles.as_mut_ptr().cast()),
+                    size_of::<[HANDLE; 3]>(),
+                    None,
+                    None,
+                )
+            } {
+                unsafe {
+                    DeleteProcThreadAttributeList(attr_list);
+                    let _ = CloseHandle(job);
+                }
+                return Err(ProcessError::Win32 {
+                    op: "UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_HANDLE_LIST)",
+                    source: e,
+                });
+            }
+            let [stdin, stdout, stderr] = *handles;
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = stdin;
+            startup.StartupInfo.hStdOutput = stdout;
+            startup.StartupInfo.hStdError = stderr;
+        }
         let mut proc_info = PROCESS_INFORMATION::default();
 
         let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
@@ -215,7 +274,7 @@ impl JobBoundChild {
                 PWSTR(cmd_wide.as_mut_ptr()),
                 None,
                 None,
-                BOOL(0), // bInheritHandles = FALSE
+                BOOL::from(stdio.is_some()),
                 flags,
                 Some(env_block.as_ptr().cast()),
                 cwd_wide

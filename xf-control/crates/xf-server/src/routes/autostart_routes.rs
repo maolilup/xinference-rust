@@ -119,7 +119,7 @@ pub async fn upsert_autostart_model(
     };
     match state.history.upsert_autostart_model(&input, username) {
         Ok(models) => {
-            state.autostart.trigger();
+            state.autostart.on_configuration_changed(&input.model_uid);
             let decorated = state.autostart.decorate_autostart_models(models);
             Json(json!({ "models": decorated })).into_response()
         }
@@ -145,7 +145,10 @@ pub async fn remove_autostart_model(
         return resp;
     }
     match state.history.remove_autostart_model(&model_uid) {
-        Ok(models) => Json(json!({ "models": models })).into_response(),
+        Ok(models) => {
+            state.autostart.on_configuration_changed(&model_uid);
+            Json(json!({ "models": models })).into_response()
+        }
         Err(xf_store::LaunchHistoryError::Validation(msg)) => {
             (StatusCode::BAD_REQUEST, Json(json!({ "detail": msg }))).into_response()
         }

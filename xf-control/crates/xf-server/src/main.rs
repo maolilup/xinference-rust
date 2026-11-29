@@ -12,16 +12,24 @@ use tracing_subscriber::EnvFilter;
 use xf_config::{AbiBaseConfig, AuthRuntimeConfig, IpcRuntimeConfig, ResolvedStatePaths};
 use xf_registry::RegistryFacade;
 use xf_runtime::{
-    AutostartScheduler, DownloadManager, DownloadWorkerConfig, MaintenanceService, ReplicaSupervisor,
+    AutostartScheduler, DownloadManager, DownloadWorkerConfig, MaintenanceService,
+    ReplicaSupervisor,
 };
 use xf_store::{
     AuthFacade, FavoritesStore, LaunchHistoryStore, MonitorConfigStore, SystemSettingsStore,
 };
 
-use xf_server::hosted_supervisor::{run_hosted_supervisor, HostedLaunchConfig};
-use xf_server::ops_service::{HostControlEndpoint, CHILD_IDENTITY_ENV};
+use xf_server::hosted_supervisor::{
+    run_hosted_supervisor, HostedLaunchConfig, HostedUpgradeTarget,
+};
+use xf_server::oidc_service::OidcConfig;
+use xf_server::ops_service::{
+    HostControlEndpoint, CHILD_IDENTITY_ENV, HOST_CONTROL_PROTOCOL_VERSION,
+};
 use xf_server::routes::cluster_routes::CONTRACT_VERSION;
-use xf_server::{build_router, AppState, BenchmarkService, MetricsRegistry, OidcService, OpsService};
+use xf_server::{
+    build_router, AppState, BenchmarkService, MetricsRegistry, OidcService, OpsService,
+};
 
 mod state_cli;
 mod stop_write_guard;
@@ -104,6 +112,8 @@ async fn main() -> anyhow::Result<()> {
         anyhow::anyhow!("--model-dir (or XINFERENCE_MODEL_CATALOG_DIR) is required in server mode")
     })?;
     let bind_addr = format!("{}:{}", args.host, args.port);
+    let auth_cfg = AuthRuntimeConfig::from_env(!args.no_auth);
+    let oidc = OidcService::from_config(OidcConfig::from_env(), auth_cfg.auth_enabled)?;
 
     if args.hosted {
         let paths = ResolvedStatePaths::resolve(
@@ -122,6 +132,7 @@ async fn main() -> anyhow::Result<()> {
             child_args,
             bind_addr,
             system_settings_file: paths.system_settings_file,
+            upgrade_target: HostedUpgradeTarget::from_env()?,
         })
         .await;
     }
@@ -134,7 +145,6 @@ async fn main() -> anyhow::Result<()> {
         args.frontend_dist,
     );
     let _server_lock = stop_write_guard::ensure_clean_startup_state(&paths)?;
-    let auth_cfg = AuthRuntimeConfig::from_env(!args.no_auth);
     let auth = AuthFacade::open(&paths, auth_cfg)?;
     if auth.config().auth_enabled {
         if let Some(setup_token) = auth.setup_token()? {
@@ -213,7 +223,6 @@ async fn main() -> anyhow::Result<()> {
         supervisor.clone(),
     )
     .map_err(|e| anyhow::anyhow!("Failed initializing ops service: {e:?}"))?;
-    let oidc = OidcService::new();
     let benchmarks = BenchmarkService::open(&paths.xinference_home, args.fallback_venv.clone())
         .map_err(|e| anyhow::anyhow!("Failed initializing benchmark service: {e:?}"))?;
 
@@ -253,7 +262,12 @@ async fn main() -> anyhow::Result<()> {
     );
 
     if let Some(ctrl) = HostControlEndpoint::from_env() {
-        spawn_hosted_child_bridge(ctrl, shutdown_tx, shutdown_rx.clone());
+        spawn_hosted_child_bridge(
+            ctrl,
+            shutdown_tx,
+            shutdown_rx.clone(),
+            listener.local_addr()?.port(),
+        );
     }
 
     axum::serve(
@@ -273,6 +287,7 @@ fn spawn_hosted_child_bridge(
     ctrl: HostControlEndpoint,
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
+    listen_port: u16,
 ) {
     let identity = std::env::var(CHILD_IDENTITY_ENV).unwrap_or_default();
     tokio::spawn(async move {
@@ -290,9 +305,10 @@ fn spawn_hosted_child_bridge(
         });
         let ready = json!({
             "state": "ready",
-            "protocol": 1,
+            "protocol": HOST_CONTROL_PROTOCOL_VERSION,
             "version": CONTRACT_VERSION,
             "pid": pid,
+            "listen_port": listen_port,
         });
         if writer_half
             .write_all(format!("{reg}\n{ready}\n").as_bytes())

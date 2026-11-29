@@ -2,10 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -14,13 +12,16 @@ use chrono::Utc;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::{watch, Mutex as AsyncMutex};
-use tokio::task::JoinHandle;
+use xf_store::{AuthError, BenchmarkCredential};
+
+mod runner;
 
 pub const BENCHMARK_TIMEOUT_SECONDS: u64 = 3600;
 const ACTIVE_STATES: &[&str] = &["queued", "running"];
+
+pub type BenchmarkCredentialFactory =
+    Box<dyn FnOnce() -> Result<BenchmarkCredential, AuthError> + Send>;
 
 #[derive(Debug)]
 pub enum BenchmarkError {
@@ -178,40 +179,24 @@ fn redact_job(mut job: Value, raw: bool) -> Value {
     job
 }
 
-fn venv_python_path(venv: &Path) -> PathBuf {
-    if cfg!(windows) {
-        let scripts = venv.join("Scripts").join("python.exe");
-        if scripts.is_file() {
-            return scripts;
-        }
-    }
-    let bin = venv.join("bin").join("python");
-    if bin.is_file() {
-        return bin;
-    }
-    if cfg!(windows) {
-        venv.join("Scripts").join("python.exe")
-    } else {
-        bin
-    }
-}
-
-fn resolve_benchmark_python(fallback_venv: Option<&Path>) -> PathBuf {
-    if let Some(explicit) = std::env::var_os("XINFERENCE_BENCHMARK_PYTHON").filter(|s| !s.is_empty())
-    {
-        return PathBuf::from(explicit);
-    }
-    if let Some(venv) = fallback_venv {
-        let exe = venv_python_path(venv);
-        if exe.is_file() {
-            return exe;
-        }
-    }
-    PathBuf::from("python")
-}
-
 async fn wait_stop(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|&v| v).await;
+}
+
+#[derive(Clone)]
+struct BenchmarkTask {
+    stop: watch::Sender<bool>,
+    completed: watch::Receiver<Option<Value>>,
+}
+
+impl BenchmarkTask {
+    async fn wait(mut self) -> Result<Value, BenchmarkError> {
+        self.completed
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| BenchmarkError::Internal("Benchmark worker exited before cleanup".into()))
+            .map(|result| result.as_ref().unwrap().clone())
+    }
 }
 
 /// Manages persisted single-node benchmark jobs wrapping `python -m xinference.benchmark`.
@@ -219,10 +204,8 @@ pub struct BenchmarkService {
     directory: PathBuf,
     fallback_venv: Option<PathBuf>,
     jobs: Mutex<HashMap<String, Value>>,
-    tasks: Mutex<HashMap<String, JoinHandle<()>>>,
-    stop_senders: Mutex<HashMap<String, watch::Sender<bool>>>,
-    stopping: Mutex<HashSet<String>>,
-    exec_lock: Arc<AsyncMutex<()>>,
+    tasks: Mutex<HashMap<String, BenchmarkTask>>,
+    exec_lock: AsyncMutex<()>,
     closed: AtomicBool,
 }
 
@@ -273,9 +256,7 @@ impl BenchmarkService {
             fallback_venv,
             jobs: Mutex::new(jobs),
             tasks: Mutex::new(HashMap::new()),
-            stop_senders: Mutex::new(HashMap::new()),
-            stopping: Mutex::new(HashSet::new()),
-            exec_lock: Arc::new(AsyncMutex::new(())),
+            exec_lock: AsyncMutex::new(()),
             closed: AtomicBool::new(false),
         }))
     }
@@ -318,8 +299,9 @@ impl BenchmarkService {
         config: BenchmarkConfig,
         snapshot: Value,
         endpoint: String,
-        token: String,
+        acquire_credential: Option<BenchmarkCredentialFactory>,
     ) -> Result<Value, BenchmarkError> {
+        let mut tasks = self.tasks.lock().unwrap();
         if self.closed.load(Ordering::SeqCst) {
             return Err(BenchmarkError::ServiceUnavailable(
                 "Benchmark service is shutting down".into(),
@@ -348,26 +330,23 @@ impl BenchmarkService {
         });
         {
             let mut jobs = self.jobs.lock().unwrap();
-            jobs.insert(job_id.clone(), job.clone());
             Self::save_job_to_disk(&self.directory, &job_id, &job)
                 .map_err(|e| BenchmarkError::Internal(e.to_string()))?;
+            jobs.insert(job_id.clone(), job.clone());
         }
 
         let (stop_tx, stop_rx) = watch::channel(false);
-        self.stop_senders
-            .lock()
-            .unwrap()
-            .insert(job_id.clone(), stop_tx);
+        let (completed_tx, completed_rx) = watch::channel(None);
+        tasks.insert(job_id.clone(), BenchmarkTask { stop: stop_tx, completed: completed_rx });
 
         let svc = self.clone();
         let jid = job_id.clone();
-        let handle = tokio::spawn(async move {
-            svc.execute_job(&jid, config, endpoint, token, stop_rx)
+        tokio::spawn(async move {
+            let outcome = svc.execute_job(&jid, config, endpoint, acquire_credential, stop_rx)
                 .await;
-            svc.stop_senders.lock().unwrap().remove(&jid);
+            completed_tx.send_replace(svc.finish_job(&jid, outcome));
             svc.tasks.lock().unwrap().remove(&jid);
         });
-        self.tasks.lock().unwrap().insert(job_id.clone(), handle);
 
         Ok(redact_job(job, false))
     }
@@ -377,20 +356,17 @@ impl BenchmarkService {
         job_id: &str,
         config: BenchmarkConfig,
         endpoint: String,
-        token: String,
+        acquire_credential: Option<BenchmarkCredentialFactory>,
         mut stop_rx: watch::Receiver<bool>,
-    ) {
+    ) -> Result<(), JobOutcome> {
         let _guard = tokio::select! {
+            biased;
+            _ = wait_stop(&mut stop_rx) => return Err(JobOutcome::Stopped),
             g = self.exec_lock.lock() => g,
-            _ = wait_stop(&mut stop_rx) => {
-                self.finish_stopped(job_id);
-                return;
-            }
         };
 
         if *stop_rx.borrow() || self.closed.load(Ordering::SeqCst) {
-            self.finish_stopped(job_id);
-            return;
+            return Err(JobOutcome::Stopped);
         }
 
         self.update_job(job_id, |obj| {
@@ -398,20 +374,15 @@ impl BenchmarkService {
             obj.insert("started_at".into(), json!(now_iso()));
         });
 
-        let python_exe = resolve_benchmark_python(self.fallback_venv.as_deref());
-        let log_path = self.directory.join(format!("{job_id}.log"));
-        let outcome = self
-            .run_subprocess(
-                job_id,
-                &python_exe,
-                &log_path,
-                &config,
-                &endpoint,
-                &token,
-                &mut stop_rx,
-            )
-            .await;
+        let credential = acquire_credential
+            .map(|issue| issue())
+            .transpose()
+            .map_err(|e| JobOutcome::Failed(e.to_string()))?;
+        let token = credential.as_ref().map_or("", BenchmarkCredential::token);
+        self.run_subprocess(job_id, &config, &endpoint, token, &mut stop_rx).await
+    }
 
+    fn finish_job(&self, job_id: &str, outcome: Result<(), JobOutcome>) -> Option<Value> {
         self.update_job(job_id, |obj| {
             match outcome {
                 Ok(()) => {
@@ -432,210 +403,32 @@ impl BenchmarkService {
                 }
             }
             obj.insert("finished_at".into(), json!(now_iso()));
-        });
+            redact_job(Value::Object(obj.clone()), false)
+        })
     }
 
-    async fn run_subprocess(
+    fn update_job<T>(
         &self,
         job_id: &str,
-        python_exe: &Path,
-        log_path: &Path,
-        config: &BenchmarkConfig,
-        endpoint: &str,
-        token: &str,
-        stop_rx: &mut watch::Receiver<bool>,
-    ) -> Result<(), JobOutcome> {
-        let stderr_file = fs::File::create(log_path)
-            .map_err(|e| JobOutcome::Failed(format!("Failed creating benchmark log: {e}")))?;
-        let mut cmd = Command::new(python_exe);
-        cmd.args(["-m", "xinference.benchmark"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(stderr_file))
-            .kill_on_drop(true);
-        if let Some(extra_py) = std::env::var_os("XINFERENCE_BENCHMARK_PYTHONPATH") {
-            cmd.env("PYTHONPATH", extra_py);
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| JobOutcome::Failed(format!("Failed spawning benchmark runner: {e}")))?;
-
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| JobOutcome::Failed("Missing child stdin".into()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| JobOutcome::Failed("Missing child stdout".into()))?;
-
-        let init_line = json!({
-            "config": config,
-            "endpoint": endpoint,
-            "token": token,
-        });
-        let mut init_bytes =
-            serde_json::to_vec(&init_line).map_err(|e| JobOutcome::Failed(e.to_string()))?;
-        init_bytes.push(b'\n');
-        stdin
-            .write_all(&init_bytes)
-            .await
-            .map_err(|e| JobOutcome::Failed(format!("Failed writing runner stdin: {e}")))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| JobOutcome::Failed(format!("Failed flushing runner stdin: {e}")))?;
-        // Keep `stdin` open for the child's `watch_parent` liveness pipe until exit/stop.
-
-        let mut lines = BufReader::new(stdout).lines();
-        let deadline = tokio::time::sleep(Duration::from_secs(BENCHMARK_TIMEOUT_SECONDS));
-        tokio::pin!(deadline);
-
-        let total_units = (config.concurrency.len() as i64 * config.requests).max(1);
-        let mut last_progress: i64 = -1;
-
-        loop {
-            tokio::select! {
-                _ = &mut deadline => {
-                    drop(stdin);
-                    let _ = child.start_kill();
-                    let _ = child.wait().await;
-                    return Err(JobOutcome::Failed("Benchmark timed out".into()));
-                }
-                _ = wait_stop(stop_rx) => {
-                    drop(stdin);
-                    let _ = child.start_kill();
-                    let _ = child.wait().await;
-                    return Err(JobOutcome::Stopped);
-                }
-                line_res = lines.next_line() => {
-                    match line_res {
-                        Ok(Some(line)) => {
-                            let Ok(ev) = serde_json::from_str::<Value>(&line) else {
-                                continue;
-                            };
-                            match ev.get("type").and_then(Value::as_str) {
-                                Some("stage") => {
-                                    if let Some(res) = ev.get("result").cloned() {
-                                        self.update_job(job_id, |obj| {
-                                            if let Some(arr) = obj.get_mut("results").and_then(Value::as_array_mut) {
-                                                arr.push(res);
-                                            }
-                                        });
-                                    }
-                                }
-                                Some("log") => {
-                                    if let Some(msg) = ev.get("message").and_then(Value::as_str) {
-                                        let m = msg.to_string();
-                                        self.update_job(job_id, |obj| {
-                                            if let Some(arr) = obj.get_mut("logs").and_then(Value::as_array_mut) {
-                                                if arr.len() >= 100 {
-                                                    let drain_n = arr.len() - 99;
-                                                    arr.drain(0..drain_n);
-                                                }
-                                                arr.push(Value::String(m));
-                                            }
-                                        });
-                                    }
-                                }
-                                Some("progress") => {
-                                    let stage = ev.get("stage").and_then(Value::as_i64).unwrap_or(0);
-                                    let completed = ev.get("completed").and_then(Value::as_i64).unwrap_or(0);
-                                    let pct = ((stage * config.requests + completed) * 100 / total_units).clamp(0, 100);
-                                    if pct != last_progress {
-                                        last_progress = pct;
-                                        self.update_job(job_id, |obj| {
-                                            obj.insert("progress".into(), json!(pct));
-                                        });
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            drop(stdin);
-                            let _ = child.start_kill();
-                            let _ = child.wait().await;
-                            return Err(JobOutcome::Failed(format!("Benchmark read error: {e}")));
-                        }
-                    }
-                }
-            }
-        }
-
-        drop(stdin);
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| JobOutcome::Failed(format!("Benchmark wait error: {e}")))?;
-        if status.success() {
-            Ok(())
-        } else {
-            let last_log = self.get(job_id, false).ok().and_then(|j| {
-                j.get("logs")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.last())
-                    .and_then(Value::as_str)
-                    .map(String::from)
-            });
-            let msg = match last_log {
-                Some(s) if s.starts_with("Error: ") => s,
-                _ => "Benchmark runner failed; inspect the task log and request errors".to_string(),
-            };
-            Err(JobOutcome::Failed(msg))
-        }
-    }
-
-    fn finish_stopped(&self, job_id: &str) {
-        let st = if self.closed.load(Ordering::SeqCst) {
-            "interrupted"
-        } else {
-            "stopped"
-        };
-        self.update_job(job_id, |obj| {
-            obj.insert("state".into(), json!(st));
-            obj.insert("finished_at".into(), json!(now_iso()));
-        });
-    }
-
-    fn update_job(&self, job_id: &str, f: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+        f: impl FnOnce(&mut serde_json::Map<String, Value>) -> T,
+    ) -> Option<T> {
         let mut jobs = self.jobs.lock().unwrap();
-        if let Some(job) = jobs.get_mut(job_id) {
-            if let Some(obj) = job.as_object_mut() {
-                f(obj);
-            }
-            let _ = Self::save_job_to_disk(&self.directory, job_id, job);
+        let job = jobs.get_mut(job_id)?;
+        let result = f(job.as_object_mut()?);
+        if let Err(error) = Self::save_job_to_disk(&self.directory, job_id, job) {
+            tracing::warn!(job_id, %error, "Failed saving benchmark state");
         }
+        Some(result)
     }
 
     pub async fn stop(&self, job_id: &str) -> Result<Value, BenchmarkError> {
-        let _ = self.get(job_id, false)?;
-        let already_stopping = {
-            let mut st = self.stopping.lock().unwrap();
-            !st.insert(job_id.to_string())
-        };
-        if let Some(tx) = self.stop_senders.lock().unwrap().get(job_id).cloned() {
-            tx.send_replace(true);
+        let task = self.tasks.lock().unwrap().get(job_id).cloned();
+        if let Some(task) = task {
+            task.stop.send_replace(true);
+            task.wait().await
+        } else {
+            self.get(job_id, false)
         }
-        let handle = self.tasks.lock().unwrap().remove(job_id);
-        if let Some(h) = handle {
-            let _ = h.await;
-        }
-        if !already_stopping {
-            self.stopping.lock().unwrap().remove(job_id);
-        }
-        self.update_job(job_id, |obj| {
-            if obj
-                .get("state")
-                .and_then(Value::as_str)
-                .is_some_and(|s| ACTIVE_STATES.contains(&s))
-            {
-                obj.insert("state".into(), json!("stopped"));
-                obj.insert("finished_at".into(), json!(now_iso()));
-            }
-        });
-        self.get(job_id, false)
     }
 
     pub fn delete(&self, job_id: &str) -> Result<(), BenchmarkError> {
@@ -676,21 +469,18 @@ impl BenchmarkService {
     }
 
     pub async fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        let senders: Vec<watch::Sender<bool>> =
-            self.stop_senders.lock().unwrap().values().cloned().collect();
-        for tx in senders {
-            tx.send_replace(true);
+        let tasks = {
+            let tasks = self.tasks.lock().unwrap();
+            self.closed.store(true, Ordering::SeqCst);
+            tasks.values().cloned().collect::<Vec<_>>()
+        };
+        for task in &tasks {
+            task.stop.send_replace(true);
         }
-        let handles: Vec<JoinHandle<()>> = self
-            .tasks
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, h)| h)
-            .collect();
-        for h in handles {
-            let _ = h.await;
+        for task in tasks {
+            if let Err(error) = task.wait().await {
+                tracing::warn!(?error, "Benchmark worker could not confirm cleanup");
+            }
         }
     }
 }

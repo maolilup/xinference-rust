@@ -298,6 +298,15 @@ pub async fn update_model_spec(
 }
 
 /// `GET /v1/models/vllm-supported` (public).
-pub async fn get_vllm_supported() -> impl IntoResponse {
-    Json(xf_registry::default_vllm_supported_response())
+pub async fn get_vllm_supported(State(state): State<SharedState>) -> impl IntoResponse {
+    let enabled = state.supervisor.model_virtualenv_enabled();
+    let installed = if enabled {
+        None
+    } else {
+        state.supervisor.fallback_python_venv()
+            .and_then(|fallback| xf_registry::installed_vllm_version(&fallback.join("Lib").join("site-packages")))
+            .or_else(|| state.supervisor.abi_config().abi_site_packages.values()
+                .flatten().find_map(|dir| xf_registry::installed_vllm_version(dir)))
+    };
+    Json(xf_registry::vllm_supported_response(enabled, installed.as_deref()))
 }

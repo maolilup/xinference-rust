@@ -673,6 +673,13 @@ impl AuthSqlite {
         })
     }
 
+    pub(crate) fn enabled_api_key_expirations(&self) -> Result<Vec<Option<String>>, AuthDbError> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare("SELECT expires_at FROM api_keys WHERE enabled != 0")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn update_api_key(
         &self,
         key_id: i64,

@@ -27,6 +27,7 @@ serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
 sysinfo.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tower.workspace = true
@@ -34,6 +35,7 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 xf-config = { path = "../xf-config" }
+xf-process = { path = "../xf-process" }
 xf-registry = { path = "../xf-registry" }
 xf-runtime = { path = "../xf-runtime" }
 xf-store = { path = "../xf-store" }
@@ -41,6 +43,4 @@ xf-store = { path = "../xf-store" }
 [dev-dependencies]
 http-body-util.workspace = true
 rusqlite.workspace = true
-tempfile.workspace = true
 tower = { workspace = true, features = ["util"] }
-xf-process = { path = "../xf-process" }

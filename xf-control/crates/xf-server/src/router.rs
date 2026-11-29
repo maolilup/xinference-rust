@@ -1,10 +1,12 @@
 use std::collections::HashSet;
 
 use axum::extract::DefaultBodyLimit;
+use axum::middleware;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 use tower_http::cors::CorsLayer;
 
+use crate::api_key_metrics_middleware::record_api_key_metrics;
 use crate::app_state::SharedState;
 use crate::frontend::ShellStaticRouter;
 use crate::routes::{
@@ -19,14 +21,17 @@ use crate::routes::{
 pub fn build_router(state: SharedState) -> Router {
     let frontend_dist = state.paths.frontend_dist.clone();
 
-    let mut app = Router::new()
+    let mut app = Router::new();
+    if state.oidc.is_enabled() {
+        app = app
+            .route("/api/oidc/authorize", get(oidc_routes::oidc_authorize))
+            .route("/api/oidc/callback", get(oidc_routes::oidc_callback));
+    }
+    let mut app = app
         // Health & Prometheus metrics
         .route("/status", get(cluster_routes::get_status))
         .route("/v1/address", get(ops_routes::get_address))
         .route("/metrics", get(metrics_routes::get_metrics))
-        // OIDC browser SSO
-        .route("/api/oidc/authorize", get(oidc_routes::oidc_authorize))
-        .route("/api/oidc/callback", get(oidc_routes::oidc_callback))
         // Auth, setup, keys & users
         .route("/token", post(auth_routes::login_token))
         .route("/v1/cluster/auth", get(auth_routes::get_cluster_auth))
@@ -511,7 +516,12 @@ pub fn build_router(state: SharedState) -> Router {
         .route(
             "/v1/cluster/system_settings/reset",
             post(settings_routes::reset_system_settings),
-        )
+        );
+
+    if state.auth.config().auth_enabled {
+        app = app.route_layer(middleware::from_fn_with_state(state.clone(), record_api_key_metrics));
+    }
+    app = app
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(CorsLayer::permissive());
 

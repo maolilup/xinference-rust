@@ -36,6 +36,8 @@ struct CancelWaiter {
 
 struct DemuxState {
     in_flight: HashMap<u64, StreamSlot>,
+    pending_responses: HashSet<u64>,
+    retiring: bool,
     cancel_waiters: HashMap<u64, CancelWaiter>,
     invalidated_reason: Option<String>,
 }
@@ -246,6 +248,8 @@ impl MultiplexedSession {
 
         let demux = Arc::new(Mutex::new(DemuxState {
             in_flight: HashMap::new(),
+            pending_responses: HashSet::new(),
+            retiring: false,
             cancel_waiters: HashMap::new(),
             invalidated_reason: None,
         }));
@@ -387,6 +391,7 @@ impl MultiplexedSession {
                         let slot = {
                             let mut st = demux_data.lock().unwrap();
                             if is_terminal {
+                                st.pending_responses.remove(&seq);
                                 st.in_flight.remove(&seq)
                             } else {
                                 st.in_flight.get(&seq).map(|s| StreamSlot {
@@ -506,14 +511,8 @@ impl MultiplexedSession {
         // Acquire bounded send queue permit BEFORE allocating `request_seq` or inserting
         // into `in_flight`, so caller cancellation while waiting for queue capacity leaves
         // zero sequence gap and zero leaked `in_flight` registration!
-        let permit = self.data_tx.reserve().await.map_err(|_| {
-            let reason = self
-                .invalidation_reason()
-                .unwrap_or_else(|| "data_channel_closed".into());
-            RuntimeError::GenerationInvalidated(reason)
-        })?;
-        let seq = self.allocate_seq();
-        self.commit_invoke_with_permit(permit, seq, method, params)
+        let permit = self.reserve_data_slot().await?;
+        self.commit_invoke_with_permit(permit, None, method, params)
     }
 
     pub async fn invoke_stream_with_seq(
@@ -522,19 +521,23 @@ impl MultiplexedSession {
         method: &str,
         params: Value,
     ) -> Result<MultiplexedStream, RuntimeError> {
-        let permit = self.data_tx.reserve().await.map_err(|_| {
+        let permit = self.reserve_data_slot().await?;
+        self.commit_invoke_with_permit(permit, Some(request_seq), method, params)
+    }
+
+    pub(crate) async fn reserve_data_slot(&self) -> Result<mpsc::Permit<'_, FrameEnvelope>, RuntimeError> {
+        self.data_tx.reserve().await.map_err(|_| {
             let reason = self
                 .invalidation_reason()
                 .unwrap_or_else(|| "data_channel_closed".into());
             RuntimeError::GenerationInvalidated(reason)
-        })?;
-        self.commit_invoke_with_permit(permit, request_seq, method, params)
+        })
     }
 
-    fn commit_invoke_with_permit(
+    pub(crate) fn commit_invoke_with_permit(
         &self,
         permit: mpsc::Permit<'_, FrameEnvelope>,
-        request_seq: u64,
+        request_seq: Option<u64>,
         method: &str,
         params: Value,
     ) -> Result<MultiplexedStream, RuntimeError> {
@@ -542,15 +545,19 @@ impl MultiplexedSession {
             method: method.to_string(),
             params,
         };
-        let frame = FrameEnvelope::json(FrameType::Invoke, request_seq, &req)?;
-
         let (tx, rx) = mpsc::channel(self.per_stream_bound);
         let overflowed = Arc::new(AtomicBool::new(false));
-        {
+        let request_seq = {
             let mut st = self.demux.lock().unwrap();
             if let Some(ref reason) = st.invalidated_reason {
                 return Err(RuntimeError::GenerationInvalidated(reason.clone()));
             }
+            if st.retiring && method != "unload_model" {
+                return Err(RuntimeError::GenerationInvalidated("replica_retiring".into()));
+            }
+            let request_seq = request_seq.unwrap_or_else(|| self.allocate_seq());
+            let frame = FrameEnvelope::json(FrameType::Invoke, request_seq, &req)?;
+            st.pending_responses.insert(request_seq);
             st.in_flight.insert(
                 request_seq,
                 StreamSlot {
@@ -558,10 +565,10 @@ impl MultiplexedSession {
                     overflowed: overflowed.clone(),
                 },
             );
-        }
-
-        // Synchronous commit (zero `.await` points): cannot be cancelled between registration and send!
-        permit.send(frame);
+            // Keep the send inside the admission boundary so retirement sees it.
+            permit.send(frame);
+            request_seq
+        };
 
         Ok(MultiplexedStream {
             request_seq,
@@ -574,14 +581,34 @@ impl MultiplexedSession {
         })
     }
 
+    pub(crate) fn begin_retirement(&self) {
+        self.demux.lock().unwrap().retiring = true;
+    }
+
+    pub(crate) async fn wait_for_engine_responses(&self) {
+        while !self.demux.lock().unwrap().pending_responses.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     pub async fn invoke_unary(
         &self,
         method: &str,
         params: Value,
         wait: Duration,
     ) -> Result<Value, RuntimeError> {
+        self.invoke_unary_reporting(method, params, wait, |_| {}).await
+    }
+
+    pub(crate) async fn invoke_unary_reporting(
+        &self,
+        method: &str,
+        params: Value,
+        wait: Duration,
+        report: impl FnMut(&Value),
+    ) -> Result<Value, RuntimeError> {
         let stream = self.invoke_stream(method, params).await?;
-        self.drain_unary_stream(stream, wait).await
+        self.drain_unary_stream(stream, wait, report).await
     }
 
     pub async fn invoke_unary_with_seq(
@@ -594,13 +621,14 @@ impl MultiplexedSession {
         let stream = self
             .invoke_stream_with_seq(request_seq, method, params)
             .await?;
-        self.drain_unary_stream(stream, wait).await
+        self.drain_unary_stream(stream, wait, |_| {}).await
     }
 
     async fn drain_unary_stream(
         &self,
         mut stream: MultiplexedStream,
         wait: Duration,
+        mut report: impl FnMut(&Value),
     ) -> Result<Value, RuntimeError> {
         let deadline = Instant::now() + wait;
         loop {
@@ -609,7 +637,8 @@ impl MultiplexedSession {
                 return Err(RuntimeError::Timeout("data_frame"));
             }
             match stream.next_event_timeout(remaining).await? {
-                Some(StreamEvent::ChunkJson(_)) | Some(StreamEvent::ChunkBinary(_)) => continue,
+                Some(StreamEvent::ChunkJson(chunk)) => report(&chunk),
+                Some(StreamEvent::ChunkBinary(_)) => {}
                 Some(StreamEvent::End(v)) => return Ok(v),
                 Some(StreamEvent::Error { code, message }) => {
                     return Err(RuntimeError::RemoteError { code, message });
@@ -732,6 +761,7 @@ fn broadcast_invalidation(
         if st.invalidated_reason.is_none() {
             st.invalidated_reason = Some(reason.clone());
         }
+        st.pending_responses.clear();
         let s: Vec<_> = st.in_flight.drain().map(|(_, s)| s).collect();
         let c: Vec<_> = st.cancel_waiters.drain().filter_map(|(_, waiter)| waiter.sender).collect();
         (s, c)
@@ -767,6 +797,8 @@ mod tests {
         let lane = Arc::new(ControlCancelLane::new());
         let demux = Arc::new(Mutex::new(DemuxState {
             in_flight: HashMap::new(),
+            pending_responses: HashSet::new(),
+            retiring: false,
             cancel_waiters: HashMap::new(),
             invalidated_reason: None,
         }));
@@ -837,6 +869,8 @@ mod tests {
             cancel_lane: Arc::new(ControlCancelLane::new()),
             demux: Arc::new(Mutex::new(DemuxState {
                 in_flight: HashMap::new(),
+                pending_responses: HashSet::new(),
+                retiring: false,
                 cancel_waiters: HashMap::new(),
                 invalidated_reason: None,
             })),

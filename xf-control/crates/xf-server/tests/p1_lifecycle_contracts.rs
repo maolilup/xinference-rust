@@ -205,6 +205,7 @@ async fn p1_all_five_model_lifecycle_contracts() {
             "model_name": "qwen2.5-instruct",
             "model_type": "LLM",
             "model_engine": "vllm",
+            "enable_virtual_env": true,
             "replica": 2,
             "gpu_idx": [0, 1],
             "replica_config": [
@@ -333,7 +334,7 @@ async fn p1_all_five_model_lifecycle_contracts() {
     assert_eq!(eng_final["status"], "ready", "eng_final: {eng_final}");
     assert_eq!(eng_final["weights_reused"], false);
 
-    // Failure during replacement preserves live old replicas (restored=true)
+    // This model opted into per-model venv lookup so replacement uses the broken fixture.
     let broken_venv = home
         .join("virtualenv")
         .join("v4")

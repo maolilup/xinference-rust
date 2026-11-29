@@ -27,9 +27,12 @@ pub async fn invoke_tracked_with_metrics(
     expected_type: Option<&str>,
     request_id: Option<&str>,
     method: &str,
-    params: Value,
+    mut params: Value,
     wait: std::time::Duration,
 ) -> Result<Value, SupervisorError> {
+    if let (Some(id), Some(object)) = (request_id, params.as_object_mut()) {
+        object.insert("request_id".into(), json!(id));
+    }
     let mut guard =
         state
             .metrics
@@ -52,6 +55,14 @@ pub async fn invoke_tracked_with_metrics(
             Err(e)
         }
     }
+}
+
+pub(crate) fn media_error_to_response(err: SupervisorError, request_id: Option<&str>) -> Response {
+    if matches!(&err, SupervisorError::Runtime(xf_runtime::RuntimeError::RemoteError { code, .. }) if code == "cancelled") {
+        let detail = format!("The request has been cancelled: {}", request_id.unwrap_or("unknown"));
+        return (StatusCode::CONFLICT, Json(json!({ "detail": detail }))).into_response();
+    }
+    supervisor_error_to_response(err)
 }
 
 pub async fn invoke_unary_with_metrics(
@@ -98,6 +109,7 @@ pub async fn abort_model_request(
     if let Err(resp) = require_auth(&state, "POST", &path, &headers, peer.0, &["models:read"]) {
         return resp;
     }
+    let mut block_seconds = xf_runtime::DEFAULT_ABORT_BLOCK_SECONDS;
     if !body.iter().all(|b| b.is_ascii_whitespace()) {
         let Ok(val) = serde_json::from_slice::<Value>(&body) else {
             return (
@@ -106,8 +118,10 @@ pub async fn abort_model_request(
             )
                 .into_response();
         };
-        if let Some(bd) = val.get("block_duration") {
-            if !bd.is_null() && bd.as_i64().is_none() {
+        if let Some(bd) = val.get("block_duration").filter(|bd| !bd.is_null()) {
+            if let Some(seconds) = bd.as_i64() {
+                block_seconds = seconds;
+            } else {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "detail": "block_duration must be an integer" })),
@@ -116,11 +130,8 @@ pub async fn abort_model_request(
             }
         }
     }
-    match state.supervisor.abort_request(&model_uid, &request_id).await {
+    match state.supervisor.abort_request(&model_uid, &request_id, block_seconds).await {
         Ok(msg) => Json(json!({ "msg": msg })).into_response(),
-        Err(SupervisorError::ModelNotFound(msg)) => {
-            (StatusCode::BAD_REQUEST, Json(json!({ "detail": msg }))).into_response()
-        }
         Err(e) => supervisor_error_to_response(e),
     }
 }

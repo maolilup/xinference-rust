@@ -2,6 +2,7 @@ pub mod autostart_scheduler;
 pub mod download_manager;
 pub mod dual_channel_session;
 pub mod gpu_allocator;
+mod launch_progress;
 pub mod hello_validator;
 pub mod maintenance_service;
 pub mod model_reload;
@@ -27,5 +28,5 @@ pub use resource_reservation::{
     LaunchProgressSnapshot, ModelEventRecord, ReservationGuard, ResourceCoordinator,
     ResourceReservationRequest,
 };
-pub use sdapi_requests::RequestProgressSnapshot;
+pub use sdapi_requests::{RequestProgressSnapshot, DEFAULT_ABORT_BLOCK_SECONDS};
 pub use supervisor_facade::{ReplicaSummary, RuntimeSupervisor};

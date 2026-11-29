@@ -33,11 +33,7 @@ pub async fn get_metrics(State(state): State<SharedState>) -> Response {
         .ok()
         .and_then(|m| m.get("cluster_name").cloned())
         .unwrap_or_default();
-    let active_keys = state
-        .auth
-        .list_api_keys(None)
-        .map(|ks| ks.into_iter().filter(|k| k.enabled).count())
-        .unwrap_or(0);
+    let (active_keys, expired_keys) = state.auth.api_key_counts().unwrap_or_default();
     let (banned_ips, banned_keys) = state.auth.rate_limiter().active_ban_counts();
     let home_str = state.paths.xinference_home.to_string_lossy();
     let worker_addr = state.bind_addr.as_str();
@@ -258,6 +254,8 @@ pub async fn get_metrics(State(state): State<SharedState>) -> Response {
 
     body.push_str("# TYPE xinference:api_keys_active_total gauge\n");
     let _ = writeln!(body, "xinference:api_keys_active_total {active_keys}");
+    body.push_str("# TYPE xinference:api_keys_expired_total gauge\n");
+    let _ = writeln!(body, "xinference:api_keys_expired_total {expired_keys}");
     body.push_str("# TYPE xinference:banned_ips_total gauge\n");
     let _ = writeln!(body, "xinference:banned_ips_total {banned_ips}");
     body.push_str("# TYPE xinference:banned_keys_total gauge\n");
