@@ -95,25 +95,17 @@ xf-control/
 
 ## 快速开始（Windows）
 
-需要 Rust 1.78+ 和已有的 Xinference v4.2.0 Python 环境（用于运行具体模型）。
-
-### 1. 编译
+在仓库根目录从源码安装并启动。安装使用 Rust 1.91（已验证），运行模型需要 Xinference v4.2.0 Python 环境，已有环境可在启动前激活。
 
 ```powershell
-$env:XF_BUILD_COMMIT = (git rev-parse HEAD)
-cargo build --manifest-path xf-control/Cargo.toml --release --bin xf-server
+cargo install --path xf-control/crates/xf-server --locked
+xf-server
 ```
 
-### 2. 启动
-
-本项目通过源码分发。按上一步编译后，在仓库根目录激活装有 Xinference `v4.2.0` 的 Python 虚拟环境，再运行下方命令。默认监听 `127.0.0.1:9997`，数据目录为 `~/.xinference`。
+默认监听 `127.0.0.1:9997`，数据目录为 `~/.xinference`。与现有服务并行验证时，使用独立目录和端口。
 
 ```powershell
-# 直接启动（自动读取当前激活的 VIRTUAL_ENV、模型目录与前端资源）
-.\xf-control\target\release\xf-server.exe
-
-# 与现有服务并行验证时，使用独立目录和端口
-.\xf-control\target\release\xf-server.exe -H 127.0.0.1 -p 19997 --xinference-home "$PWD\xf-test-state" --log-level INFO
+xf-server -p 19997 --xinference-home "$PWD\xf-test-state"
 ```
 
 常用可选参数与环境变量：
@@ -122,7 +114,7 @@ cargo build --manifest-path xf-control/Cargo.toml --release --bin xf-server
 - `--xinference-home` / `XINFERENCE_HOME`：指定数据根目录（默认 `~/.xinference`）。
 - `--fallback-venv <VENV_DIR>`：未在当前终端激活虚拟环境时，显式指定你的 Xinference `v4.2.0` Python 环境；程序会自动读取其 Python ABI 底座。
 - `--cache-dir <EXISTING_CACHE_V2_DIR>` 与 `XINFERENCE_VIRTUAL_ENV_DIR=<EXISTING_V4_VENV_DIR>`：只读复用已有 Xinference 权重缓存或 `v4` 模型虚拟环境（不写入原目录）。
-- `--hosted`：启用受管子进程自重启；`xf-server.exe build-info` 查看产物提交信息。
+- `--hosted`：启用受管子进程自重启。`xf-server build-info` 查看构建信息。
 - 切换前备份与恢复：
 
 ```powershell

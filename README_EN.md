@@ -95,25 +95,17 @@ xf-control/
 
 ## Quick Start (Windows)
 
-Requires Rust 1.78+ and an existing Xinference v4.2.0 Python environment for running models.
-
-### 1. Build
+Install and start from the repository root. The install was verified with Rust 1.91. Running models requires a Xinference v4.2.0 Python environment. If you already have one, activate it before starting.
 
 ```powershell
-$env:XF_BUILD_COMMIT = (git rev-parse HEAD)
-cargo build --manifest-path xf-control/Cargo.toml --release --bin xf-server
+cargo install --path xf-control/crates/xf-server --locked
+xf-server
 ```
 
-### 2. Run
-
-This project is distributed as source. After building as shown above, activate your Xinference `v4.2.0` Python virtual environment and run the command below from the repository root. The default address is `127.0.0.1:9997` and the default state root is `~/.xinference`.
+The default address is `127.0.0.1:9997` and the default state root is `~/.xinference`. Use a separate port and state directory when testing alongside an existing service.
 
 ```powershell
-# Start directly (auto-discovers active VIRTUAL_ENV, model catalog, and static Web UI)
-.\xf-control\target\release\xf-server.exe
-
-# Use a separate state root and port when validating alongside an existing service
-.\xf-control\target\release\xf-server.exe -H 127.0.0.1 -p 19997 --xinference-home "$PWD\xf-test-state" --log-level INFO
+xf-server -p 19997 --xinference-home "$PWD\xf-test-state"
 ```
 
 Optional overrides:
@@ -122,7 +114,7 @@ Optional overrides:
 - `--xinference-home` / `XINFERENCE_HOME`: custom state root (defaults to `~/.xinference`).
 - `--fallback-venv <VENV_DIR>`: point to your Xinference `v4.2.0` Python environment when no `VIRTUAL_ENV` is active; its base `site-packages` ABI is picked up automatically.
 - `--cache-dir <EXISTING_CACHE_V2_DIR>` and `XINFERENCE_VIRTUAL_ENV_DIR=<EXISTING_V4_VENV_DIR>`: reuse existing model caches or `v4` virtualenvs in read-only mode (zero writes to those directories).
-- `--hosted`: enable API-triggered self-relaunch; `xf-server.exe build-info` prints binary commit info.
+- `--hosted` enables API-triggered self-relaunch. Run `xf-server build-info` to inspect the build.
 - Back up or restore state before switching over:
 
 ```powershell
