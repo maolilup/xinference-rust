@@ -1,7 +1,9 @@
+mod support;
+
 use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,8 +31,6 @@ use xf_store::{
 };
 
 const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-const FALLBACK_VENV: &str = r"e:\Project\xf_rust\audit\.v420-venv";
-const ABI_312_BASE: &str = r"e:\Project\xf_rust\audit\.v420-venv\Lib\site-packages";
 
 const TEST_RSA_N: &str = "pvDyP8lIonJE0pWZRIjFHb9jpUN-1qmLbyewMxppT8mSpc58o03S-f9CASy5GId9dhpS3U8BBa2oJMJbTutIQZfqI6sx3psxxencnaX4ocJfxYjLj7tl3zki5HBOJtzBucIAUQNqprFGXE7hTC_Svk3f9ffZf8a0YUk28D5ZkNWph7UFuWry_zy6O75XJEA3xuzNQuaTpWmtlzjta2RSCGEoxU5kVFBy0QeSjZ1g5pdb83rNEuzhKRkRnoF1VdIbxVVb2Y0SSBDHnJFroTEEMkqjacj7qcrU26Dl1fUOB_2k_WBQNfteuuF-y9PdToocItYDSrzKCUzkpFUDwiRxaw";
 const TEST_RSA_E: &str = "AQAB";
@@ -62,13 +62,6 @@ t4XXLzzBrfZR30sDYyHTHDBXDKLk8FSdBt2YZ7Mh3euXMMNe1bP6yMf7K16hmqlv\n\
 JmvHNBQzdBWrKhbKaI1z8t8aIMY+8ypWEYWCJEqGt22USZ53J7m71Qc/MrNRIGOe\n\
 QZLqCq7UNH19Ohk5+UCF5cssag==\n\
 -----END PRIVATE KEY-----\n";
-
-fn catalog_dir() -> &'static Path {
-    Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../xinference-v4.2.0/xinference/model"
-    ))
-}
 
 struct EnvGuard(&'static str);
 impl Drop for EnvGuard {
@@ -207,7 +200,7 @@ fn extract_html_token(html: &str) -> String {
 #[tokio::test]
 async fn p4_oidc_benchmark_and_realtime_contracts() {
     let dir = tempdir().unwrap();
-    let paths = ResolvedStatePaths::resolve(dir.path(), catalog_dir(), None, None);
+    let paths = ResolvedStatePaths::resolve(dir.path(), support::catalog_dir(), None, None);
 
     // Bind live xf-server listener first so BenchmarkService gets the real bound port.
     let xf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -269,8 +262,9 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
     let metrics = MetricsRegistry::new();
     let registry = RegistryFacade::load(&paths).unwrap();
 
+    let venv = support::v420_venv();
     let abi_cfg = AbiBaseConfig::from_env(PathBuf::from(WORKSPACE_ROOT).join("python"))
-        .with_abi_base("3.12", vec![PathBuf::from(ABI_312_BASE)]);
+        .with_abi_base("3.12", vec![venv.join("Lib/site-packages")]);
     let supervisor = Arc::new(
         ReplicaSupervisor::new(
             abi_cfg,
@@ -279,7 +273,7 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
             paths.cache_dir.clone(),
             paths.writable_cache_dir.clone(),
             paths.writable_virtualenv_dir.clone(),
-            Some(PathBuf::from(FALLBACK_VENV)),
+            Some(venv.clone()),
         )
         .with_test_adapter_overrides(true)
         .with_auto_create_venv(false)
@@ -315,7 +309,7 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
         redirect_uri: format!("{base_url}/api/oidc/callback"),
     }, auth.config().auth_enabled).unwrap();
     let benchmarks =
-        BenchmarkService::open(paths.benchmark_dir(), Some(PathBuf::from(FALLBACK_VENV))).unwrap();
+        BenchmarkService::open(paths.benchmark_dir(), Some(venv)).unwrap();
 
     // Verify stale active benchmark recovery -> "interrupted".
     let recovered = benchmarks.get("stale-running-1", false).unwrap();
@@ -968,7 +962,7 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
     let no_auth_addr = no_auth_listener.local_addr().unwrap();
     let mut no_auth_cfg = AuthRuntimeConfig::from_env(false);
     no_auth_cfg.trusted_proxies.insert("127.0.0.1".into());
-    let no_auth_paths = ResolvedStatePaths::resolve(&dir.path().join("no_auth"), catalog_dir(), None, None);
+    let no_auth_paths = ResolvedStatePaths::resolve(&dir.path().join("no_auth"), support::catalog_dir(), None, None);
     let no_auth_facade = AuthFacade::open(&no_auth_paths, no_auth_cfg).unwrap();
     let no_auth_settings = Arc::new(SystemSettingsStore::open(&no_auth_paths.system_settings_file).unwrap());
     let no_auth_history = Arc::new(LaunchHistoryStore::open(&no_auth_paths.launch_history_db).unwrap());

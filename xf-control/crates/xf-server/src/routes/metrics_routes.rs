@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::app_state::SharedState;
 use crate::hardware_probe::collect_hardware_snapshot;
-use crate::metrics_registry::format_label_pairs;
+use crate::metrics_registry::{format_label_pairs, LOCAL_NODE_LABEL};
 use crate::routes::cluster_routes::CONTRACT_VERSION;
 
 fn is_metrics_disabled() -> bool {
@@ -27,29 +27,19 @@ pub async fn get_metrics(State(state): State<SharedState>) -> Response {
     let hw = collect_hardware_snapshot();
     let models = state.supervisor.list_models();
     let instances = state.supervisor.list_instances();
-    let cluster_name = state
-        .monitor_config
-        .get_all()
-        .ok()
-        .and_then(|m| m.get("cluster_name").cloned())
-        .unwrap_or_default();
     let (active_keys, expired_keys) = state.auth.api_key_counts().unwrap_or_default();
     let (banned_ips, banned_keys) = state.auth.rate_limiter().active_ban_counts();
-    let home_str = state.paths.xinference_home.to_string_lossy();
-    let worker_addr = state.bind_addr.as_str();
+    let worker_addr = LOCAL_NODE_LABEL;
 
     let mut body = String::new();
 
     body.push_str("# TYPE xinference:build_info gauge\n");
-    let mut build_pairs = vec![
+    let build_pairs = [
         ("version", CONTRACT_VERSION),
         ("python_version", "rust-control-plane"),
         ("xinference_role", "supervisor"),
         ("supervisor_address", worker_addr),
     ];
-    if !cluster_name.is_empty() {
-        build_pairs.push(("cluster", cluster_name.as_str()));
-    }
     let _ = writeln!(
         body,
         "xinference:build_info{} 1",
@@ -57,14 +47,10 @@ pub async fn get_metrics(State(state): State<SharedState>) -> Response {
     );
 
     body.push_str("# TYPE xinference:config_info gauge\n");
-    let mut cfg_pairs = vec![
-        ("xinference_home", home_str.as_ref()),
+    let cfg_pairs = [
         ("xinference_role", "supervisor"),
         ("supervisor_address", worker_addr),
     ];
-    if !cluster_name.is_empty() {
-        cfg_pairs.push(("cluster", cluster_name.as_str()));
-    }
     let _ = writeln!(
         body,
         "xinference:config_info{} 1",

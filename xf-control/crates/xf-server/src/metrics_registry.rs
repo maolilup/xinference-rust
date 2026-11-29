@@ -11,6 +11,8 @@ mod api_key_metrics;
 use api_key_metrics::ApiKeyMetrics;
 pub(crate) use api_key_metrics::{ApiKeyModelLabels, ApiKeyRequestLabels};
 
+pub(crate) const LOCAL_NODE_LABEL: &str = "local";
+
 const DURATION_BUCKETS: &[f64] = &[
     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
 ];
@@ -48,14 +50,13 @@ pub struct ModelMetricLabels {
     pub replica_index: String,
     pub model_name: String,
     pub engine: String,
-    pub worker_address: String,
     pub format: String,
     pub quantization: String,
     pub gpu_index: String,
 }
 
 impl ModelMetricLabels {
-    pub fn from_metadata(model_uid: &str, metadata: &Value, worker_address: &str) -> Self {
+    pub fn from_metadata(model_uid: &str, metadata: &Value) -> Self {
         let model_type = metadata
             .get("model_type")
             .and_then(Value::as_str)
@@ -102,24 +103,9 @@ impl ModelMetricLabels {
             replica_index: "0".to_string(),
             model_name,
             engine,
-            worker_address: worker_address.to_string(),
             format,
             quantization,
             gpu_index,
-        }
-    }
-
-    pub fn fallback(model_uid: &str, worker_address: &str) -> Self {
-        Self {
-            model_type: "unknown".to_string(),
-            model_uid: model_uid.to_string(),
-            replica_index: "0".to_string(),
-            model_name: "unknown".to_string(),
-            engine: "unknown".to_string(),
-            worker_address: worker_address.to_string(),
-            format: "unknown".to_string(),
-            quantization: "none".to_string(),
-            gpu_index: String::new(),
         }
     }
 
@@ -130,7 +116,7 @@ impl ModelMetricLabels {
             ("replica_index", self.replica_index.as_str()),
             ("model_name", self.model_name.as_str()),
             ("engine", self.engine.as_str()),
-            ("worker_address", self.worker_address.as_str()),
+            ("worker_address", LOCAL_NODE_LABEL),
             ("format", self.format.as_str()),
             ("quantization", self.quantization.as_str()),
             ("gpu_index", self.gpu_index.as_str()),
@@ -197,10 +183,9 @@ impl MetricsRegistry {
         self: &Arc<Self>,
         model_uid: &str,
         metadata: &Value,
-        worker_address: &str,
         stream: bool,
     ) -> RequestMetricGuard {
-        let labels = ModelMetricLabels::from_metadata(model_uid, metadata, worker_address);
+        let labels = ModelMetricLabels::from_metadata(model_uid, metadata);
         self.begin_with_labels(labels, stream)
     }
 
@@ -208,11 +193,10 @@ impl MetricsRegistry {
         self: &Arc<Self>,
         supervisor: &ReplicaSupervisor,
         model_uid: &str,
-        worker_address: &str,
         stream: bool,
     ) -> Option<RequestMetricGuard> {
         let meta = supervisor.describe_model(model_uid).ok()?;
-        let labels = ModelMetricLabels::from_metadata(model_uid, &meta, worker_address);
+        let labels = ModelMetricLabels::from_metadata(model_uid, &meta);
         Some(self.begin_with_labels(labels, stream))
     }
 

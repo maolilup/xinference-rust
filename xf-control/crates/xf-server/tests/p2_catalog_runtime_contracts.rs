@@ -1,3 +1,5 @@
+mod support;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,15 +27,6 @@ use xf_store::{
 };
 
 const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-const FALLBACK_VENV: &str = r"e:\Project\xf_rust\audit\.v420-venv";
-const ABI_312_BASE: &str = r"e:\Project\xf_rust\audit\.v420-venv\Lib\site-packages";
-
-fn catalog_dir() -> &'static Path {
-    Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../xinference-v4.2.0/xinference/model"
-    ))
-}
 
 async fn read_json(resp: axum::response::Response) -> (StatusCode, Value) {
     let status = resp.status();
@@ -48,15 +41,16 @@ async fn read_json(resp: axum::response::Response) -> (StatusCode, Value) {
 }
 
 fn build_test_state(home: &Path) -> (Arc<AppState>, Router) {
-    let paths = ResolvedStatePaths::resolve(home, catalog_dir(), None, None);
+    let paths = ResolvedStatePaths::resolve(home, support::catalog_dir(), None, None);
     let auth = AuthFacade::open(&paths, AuthRuntimeConfig::from_env(false)).unwrap();
     let favorites = FavoritesStore::open(&paths.auth_db).unwrap();
     let history = Arc::new(LaunchHistoryStore::open(&paths.launch_history_db).unwrap());
     let settings = Arc::new(SystemSettingsStore::open(&paths.system_settings_file).unwrap());
     let registry = RegistryFacade::load(&paths).unwrap();
 
+    let venv = support::v420_venv();
     let abi_cfg = AbiBaseConfig::from_env(PathBuf::from(WORKSPACE_ROOT).join("python"))
-        .with_abi_base("3.12", vec![PathBuf::from(ABI_312_BASE)]);
+        .with_abi_base("3.12", vec![venv.join("Lib/site-packages")]);
     let supervisor = Arc::new(
         ReplicaSupervisor::new(
             abi_cfg,
@@ -65,7 +59,7 @@ fn build_test_state(home: &Path) -> (Arc<AppState>, Router) {
             paths.cache_dir.clone(),
             paths.writable_cache_dir.clone(),
             paths.writable_virtualenv_dir.clone(),
-            Some(PathBuf::from(FALLBACK_VENV)),
+            Some(venv),
         )
         .with_test_adapter_overrides(true)
         .with_auto_create_venv(false)

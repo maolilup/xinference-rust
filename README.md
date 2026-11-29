@@ -106,7 +106,7 @@ cargo build --manifest-path xf-control/Cargo.toml --release --bin xf-server
 
 ### 2. 启动
 
-从本分支构建后，激活装有 Xinference `v4.2.0` 的 Python 虚拟环境即可直接启动。默认监听 `127.0.0.1:9997`，数据目录为 `~/.xinference`。
+本项目通过源码分发。按上一步编译后，在仓库根目录激活装有 Xinference `v4.2.0` 的 Python 虚拟环境，再运行下方命令。默认监听 `127.0.0.1:9997`，数据目录为 `~/.xinference`。
 
 ```powershell
 # 直接启动（自动读取当前激活的 VIRTUAL_ENV、模型目录与前端资源）
@@ -117,7 +117,8 @@ cargo build --manifest-path xf-control/Cargo.toml --release --bin xf-server
 ```
 
 常用可选参数与环境变量：
-- 使用本次构建的二进制时，解压的发行包可直接运行 `.\xf-server.exe`，程序会发现同目录的 `model`、`python` 和 `web-dist`。`-H`、`-p`、`--log-level` 与上游 `xinference-local` 对应。
+- `-H`、`-p`、`--log-level` 与上游 `xinference-local` 对应。第一次启用鉴权时，从启动终端的标准错误输出读取管理员初始化令牌。
+- 如需在另一台机器上使用自己的构建，可在仓库根目录用 `.\xf-control\scripts\build-portable.ps1` 编译，重映射构建机的源码和依赖路径。迁移时显式配置目标机器的 `--model-dir`、`--adapter-dir` 和 Python 环境，或让程序从源码检出及已激活的环境发现这些资源。
 - `--xinference-home` / `XINFERENCE_HOME`：指定数据根目录（默认 `~/.xinference`）。
 - `--fallback-venv <VENV_DIR>`：未在当前终端激活虚拟环境时，显式指定你的 Xinference `v4.2.0` Python 环境；程序会自动读取其 Python ABI 底座。
 - `--cache-dir <EXISTING_CACHE_V2_DIR>` 与 `XINFERENCE_VIRTUAL_ENV_DIR=<EXISTING_V4_VENV_DIR>`：只读复用已有 Xinference 权重缓存或 `v4` 模型虚拟环境（不写入原目录）。

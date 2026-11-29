@@ -91,6 +91,7 @@ impl HostedController {
             );
             let child = Command::new(&artifact.executable)
                 .args(&self.cfg.child_args)
+                .envs(self.cfg.child_resource_env.iter().map(|(key, path)| (*key, path)))
                 .env(HOST_CONTROL_ENV, &self.host_json)
                 .env(CHILD_IDENTITY_ENV, &identity)
                 .kill_on_drop(true)

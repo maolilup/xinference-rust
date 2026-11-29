@@ -25,7 +25,7 @@ use crate::resource_reservation::{
     ResourceReservationRequest,
 };
 use crate::sdapi_requests::{RequestProgressSnapshot, SdapiRequests};
-use crate::venv_provisioner::VenvProvisioner;
+use crate::venv_provisioner::{resolve_configured_venv, VenvProvisioner};
 
 const DEFAULT_CANCEL_LAUNCH_TIMEOUT_SECONDS: u64 = 60;
 
@@ -734,11 +734,8 @@ impl ReplicaSupervisor {
                     },
                     preserve_error,
                 );
-                self.coordinator.record_event(
-                    &model_uid,
-                    "ERROR",
-                    format!("Launch failed for {model_uid}: {err}"),
-                );
+                tracing::warn!(%model_uid, error = %err, "Model launch failed");
+                self.coordinator.record_event(&model_uid, "ERROR", "Model launch failed");
                 Err(err)
             }
         }
@@ -1097,29 +1094,24 @@ impl ReplicaSupervisor {
 
     fn validate_resolved_venv(&self, resolved: &ResolvedVenv) -> Result<(), SupervisorError> {
         if !self.is_allowed_venv_path(&resolved.venv_root) {
-            return Err(SupervisorError::BadRequest(format!(
-                "Resolved venv `{}` is outside server-allowed virtualenv roots",
-                resolved.venv_root.display()
-            )));
+            tracing::warn!(venv = %resolved.venv_root.display(), "Virtualenv outside server-allowed roots");
+            return Err(SupervisorError::BadRequest(
+                "Resolved virtualenv is outside server-allowed virtualenv roots".into(),
+            ));
         }
         let venv_canon = std::fs::canonicalize(&resolved.venv_root).map_err(|e| {
-            SupervisorError::BadRequest(format!(
-                "Failed to canonicalize venv root `{}`: {e}",
-                resolved.venv_root.display()
-            ))
+            tracing::warn!(venv = %resolved.venv_root.display(), error = %e, "Could not resolve virtualenv root");
+            SupervisorError::BadRequest("Could not resolve the server's virtualenv root".into())
         })?;
         let py_canon = std::fs::canonicalize(&resolved.python_executable).map_err(|e| {
-            SupervisorError::BadRequest(format!(
-                "Failed to canonicalize python executable `{}`: {e}",
-                resolved.python_executable.display()
-            ))
+            tracing::warn!(python = %resolved.python_executable.display(), error = %e, "Could not resolve Python executable");
+            SupervisorError::BadRequest("Could not resolve the server's Python executable".into())
         })?;
         if !py_canon.starts_with(&venv_canon) || !py_canon.is_file() {
-            return Err(SupervisorError::BadRequest(format!(
-                "Python executable `{}` escapes venv ownership root `{}`",
-                py_canon.display(),
-                venv_canon.display()
-            )));
+            tracing::warn!(python = %py_canon.display(), venv = %venv_canon.display(), "Python executable outside virtualenv");
+            return Err(SupervisorError::BadRequest(
+                "Python executable is outside the server's virtualenv root".into(),
+            ));
         }
         Ok(())
     }
@@ -1137,8 +1129,7 @@ impl ReplicaSupervisor {
 
         if let Some(ref explicit) = req.virtual_env_dir {
             let explicit_path = Path::new(explicit);
-            let resolved = ResolvedVenv::resolve(explicit_path, &self.abi_config, true)
-                .map_err(|e| SupervisorError::BadRequest(e.to_string()))?;
+            let resolved = resolve_configured_venv(explicit_path, &self.abi_config)?;
             self.validate_resolved_venv(&resolved)?;
             return Ok(Some(resolved));
         }
@@ -1200,8 +1191,7 @@ impl ReplicaSupervisor {
         }
 
         if let Some(ref fallback) = self.fallback_python_venv {
-            let resolved = ResolvedVenv::resolve(fallback, &self.abi_config, true)
-                .map_err(|e| SupervisorError::BadRequest(e.to_string()))?;
+            let resolved = resolve_configured_venv(fallback, &self.abi_config)?;
             self.validate_resolved_venv(&resolved)?;
             return Ok(resolved);
         }
@@ -1223,8 +1213,7 @@ impl ReplicaSupervisor {
         let enabled = req.enable_virtual_env.unwrap_or_else(|| self.model_virtualenv_enabled());
         if !enabled {
             if let Some(ref fallback) = self.fallback_python_venv {
-                let resolved = ResolvedVenv::resolve(fallback, &self.abi_config, true)
-                    .map_err(|e| SupervisorError::BadRequest(e.to_string()))?;
+                let resolved = resolve_configured_venv(fallback, &self.abi_config)?;
                 self.validate_resolved_venv(&resolved)?;
                 return Ok(resolved);
             }
@@ -1259,8 +1248,7 @@ impl ReplicaSupervisor {
         }
 
         if let Some(ref fallback) = self.fallback_python_venv {
-            let resolved = ResolvedVenv::resolve(fallback, &self.abi_config, true)
-                .map_err(|e| SupervisorError::BadRequest(e.to_string()))?;
+            let resolved = resolve_configured_venv(fallback, &self.abi_config)?;
             self.validate_resolved_venv(&resolved)?;
             return Ok(resolved);
         }
@@ -2098,7 +2086,8 @@ impl ReplicaSupervisor {
                             replica_restored = snap.session.is_healthy();
                         }
                         Err(e) => {
-                            replica_err = e.to_string();
+                            tracing::warn!(model_uid = %uid, error = %e, "In-place reload failed");
+                            replica_err = "In-place reload failed; see server logs for details".into();
                             replica_restored = snap.session.is_healthy();
                         }
                     }
@@ -2201,7 +2190,10 @@ impl ReplicaSupervisor {
                                             }
                                             match old.shutdown().await {
                                                 Ok(_) => replica_ok = true,
-                                                Err(e) => replica_err = e.to_string(),
+                                                Err(e) => {
+                                                    tracing::warn!(model_uid = %uid, error = %e, "Could not retire old replica");
+                                                    replica_err = "Could not retire the old replica; see server logs for details".into();
+                                                }
                                             }
                                         }
                                         SwapOutcome::MissingModel(new_rep) => {
@@ -2217,14 +2209,16 @@ impl ReplicaSupervisor {
                                     }
                                 }
                                 Err(e) => {
-                                    replica_err = e.to_string();
+                                    tracing::warn!(model_uid = %uid, error = %e, "Replacement replica failed");
+                                    replica_err = "Replacement replica failed; see server logs for details".into();
                                     // Existing replica stays alive and serving!
                                     replica_restored = snap.session.is_healthy();
                                 }
                             }
                         }
                         Err(e) => {
-                            replica_err = e.to_string();
+                            tracing::warn!(model_uid = %uid, error = %e, "Could not prepare replacement replica");
+                            replica_err = "Could not prepare the replacement replica; see server logs for details".into();
                             replica_restored = snap.session.is_healthy();
                         }
                     }

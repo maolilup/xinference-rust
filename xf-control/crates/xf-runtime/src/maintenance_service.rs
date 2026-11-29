@@ -416,17 +416,49 @@ fn read_bounded_log_tail(path: &Path, cursor: &str) -> Value {
             !cursor.is_empty(),
         ),
     };
+    let aligned = if start == 0 {
+        true
+    } else {
+        let mut previous = [0];
+        file.seek(SeekFrom::Start(start - 1)).is_ok()
+            && file.read_exact(&mut previous).is_ok()
+            && previous[0] == b'\n'
+    };
     if file.seek(SeekFrom::Start(start)).is_err() {
         return json!({ "text": "", "cursor": "", "has_more": false, "reset": true });
     }
     let mut buf = vec![0u8; MAX_RUNTIME_LOG_BYTES];
     let n = file.read(&mut buf).unwrap_or(0);
     buf.truncate(n);
-    let next_offset = start + n as u64;
+    // Serve whole lines only. A caller-controlled byte cursor must not bypass
+    // credential filtering by starting in the middle of a setup message.
+    let line_start = if aligned {
+        0
+    } else {
+        buf.iter().position(|&b| b == b'\n').map_or(n, |pos| pos + 1)
+    };
+    let line_end = buf[line_start..]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(line_start, |pos| line_start + pos + 1);
+    let consumed = if line_end == 0 && n == MAX_RUNTIME_LOG_BYTES {
+        n
+    } else {
+        line_end
+    };
+    let text: String = String::from_utf8_lossy(&buf[line_start..line_end])
+        .split_inclusive('\n')
+        .filter(|line| {
+            !line.contains("Initial setup required. Use setup_token=")
+                && !(line.contains("Initial administrator setup")
+                    && line.contains("Setup token:"))
+        })
+        .collect();
+    let next_offset = start + consumed as u64;
     json!({
-        "text": String::from_utf8_lossy(&buf),
+        "text": text,
         "cursor": format!("0:0:{next_offset}"),
-        "has_more": next_offset < total_len,
+        "has_more": next_offset < total_len && n == MAX_RUNTIME_LOG_BYTES,
         "reset": reset,
     })
 }
@@ -485,6 +517,29 @@ fn dir_size_bytes(path: &Path) -> u64 {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn runtime_log_tail_hides_setup_credentials_at_any_cursor() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("runtime.log");
+        let log = concat!(
+            "service ready\n",
+            "Initial setup required. Use setup_token=fixture-rust at POST /v1/admin/setup\n",
+            "Initial administrator setup reopened. Setup token: fixture-python\n",
+            "listener started\n",
+        );
+        fs::write(&path, log).unwrap();
+        assert_eq!(
+            read_bounded_log_tail(&path, "")["text"],
+            "service ready\nlistener started\n"
+        );
+        for offset in 0..log.len() {
+            let result = read_bounded_log_tail(&path, &format!("0:0:{offset}"));
+            let text = result["text"].as_str().unwrap();
+            assert!(!text.contains("fixture"), "cursor {offset}: {text}");
+            assert_eq!(result["cursor"], format!("0:0:{}", log.len()));
+        }
+    }
 
     #[test]
     fn readonly_production_assets_cannot_be_deleted_while_writable_assets_can() {

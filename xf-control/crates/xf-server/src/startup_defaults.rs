@@ -120,8 +120,6 @@ pub fn resolve_model_dir(
         candidates.push(e.join("../..").join("xinference").join("model"));
         candidates.push(e.join("../../..").join("xinference").join("model"));
     }
-    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../xinference/model"));
-
     for cand in candidates {
         // The v4.2.0 catalog loader reads individual specs from `<type>/models/`.
         let llm_specs = cand.join(ModelType::Llm.dir_name()).join("models");
@@ -148,7 +146,7 @@ pub fn resolve_adapter_dir(
     explicit: Option<PathBuf>,
     exe_dir: Option<&Path>,
     cwd: Option<&Path>,
-) -> PathBuf {
+) -> anyhow::Result<PathBuf> {
     resolve_adapter_dir_with(
         explicit,
         std::env::var_os("XF_ADAPTER_PYTHON_DIR")
@@ -164,12 +162,12 @@ fn resolve_adapter_dir_with(
     env_override: Option<PathBuf>,
     exe_dir: Option<&Path>,
     cwd: Option<&Path>,
-) -> PathBuf {
+) -> anyhow::Result<PathBuf> {
     if let Some(p) = explicit.filter(|p| !p.as_os_str().is_empty()) {
-        return p;
+        return Ok(p);
     }
     if let Some(p) = env_override {
-        return p;
+        return Ok(p);
     }
     let mut candidates = Vec::new();
     if let Some(e) = exe_dir {
@@ -185,10 +183,10 @@ fn resolve_adapter_dir_with(
     }
     for cand in candidates {
         if cand.join("xf_adapter").join("__main__.py").is_file() {
-            return fs::canonicalize(&cand).unwrap_or(cand);
+            return Ok(fs::canonicalize(&cand).unwrap_or(cand));
         }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python")
+    anyhow::bail!("Cannot locate xf_adapter; run from the source checkout or pass --adapter-dir")
 }
 
 /// Locate built Next.js Web UI static export (`index.html`), or `None` if absent.
@@ -344,7 +342,7 @@ mod tests {
             fs::canonicalize(web).unwrap()
         );
         assert_eq!(
-            resolve_adapter_dir_with(None, None, exe_dir, cwd),
+            resolve_adapter_dir_with(None, None, exe_dir, cwd).unwrap(),
             fs::canonicalize(bundle.join("python")).unwrap()
         );
     }
@@ -384,13 +382,21 @@ mod tests {
             explicit_model
         );
         assert_eq!(
-            resolve_adapter_dir_with(Some(explicit_adapter.clone()), None, None, None),
+            resolve_adapter_dir_with(Some(explicit_adapter.clone()), None, None, None).unwrap(),
             explicit_adapter
         );
         assert_eq!(
             resolve_frontend_dist(Some(explicit_dist.clone()), Some(&venv), None, None),
             Some(explicit_dist)
         );
+    }
+
+    #[test]
+    fn missing_resources_do_not_fall_back_to_the_build_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = Some(dir.path());
+        assert!(resolve_model_dir(None, None, None, cwd).is_err());
+        assert!(resolve_adapter_dir_with(None, None, None, cwd).is_err());
     }
 
     #[test]

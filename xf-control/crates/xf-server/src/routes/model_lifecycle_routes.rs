@@ -33,7 +33,14 @@ pub fn supervisor_error_to_response(err: SupervisorError) -> Response {
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         },
     };
-    (status, Json(json!({ "detail": err.to_string() }))).into_response()
+    let detail = match status {
+        StatusCode::INTERNAL_SERVER_ERROR | StatusCode::SERVICE_UNAVAILABLE => {
+            tracing::warn!(error = %err, "Model operation failed");
+            "Model operation failed; see server logs for details".into()
+        }
+        _ => err.to_string(),
+    };
+    (status, Json(json!({ "detail": detail }))).into_response()
 }
 
 pub async fn list_running_models(

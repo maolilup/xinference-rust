@@ -36,7 +36,7 @@ pub async fn invoke_tracked_with_metrics(
     let mut guard =
         state
             .metrics
-            .begin_if_loaded(&state.supervisor, model_uid, &state.bind_addr, false);
+            .begin_if_loaded(&state.supervisor, model_uid, false);
     match state
         .supervisor
         .invoke_tracked_request(model_uid, expected_type, request_id, method, params, wait)

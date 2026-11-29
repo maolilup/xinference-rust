@@ -13,6 +13,16 @@ use crate::replica_supervisor::{validate_path_segment, LaunchModelRequest, Super
 
 const PROVISION_TIMEOUT: Duration = Duration::from_secs(600);
 
+pub(crate) fn resolve_configured_venv(
+    path: &Path,
+    config: &AbiBaseConfig,
+) -> Result<ResolvedVenv, SupervisorError> {
+    ResolvedVenv::resolve(path, config, true).map_err(|err| {
+        tracing::warn!(%err, "Could not resolve configured virtualenv");
+        SupervisorError::BadRequest("Could not resolve the server-configured Python virtualenv".into())
+    })
+}
+
 /// Serialized, instance-isolated first-launch Python `v4` virtualenv provisioner.
 ///
 /// Always provisions strictly inside `writable_virtualenv_dir` (never mutating shared
@@ -193,8 +203,7 @@ impl VenvProvisioner {
         if target_dir.join("pyvenv.cfg").is_file()
             && target_dir.join("Scripts").join("python.exe").is_file()
         {
-            return ResolvedVenv::resolve(&target_dir, &self.abi_config, true)
-                .map_err(|e| SupervisorError::BadRequest(e.to_string()));
+            return resolve_configured_venv(&target_dir, &self.abi_config);
         }
 
         if target_dir.exists() {
@@ -245,8 +254,8 @@ impl VenvProvisioner {
         cmd.env("XINFERENCE_CACHE_DIR", cache_parent);
         cmd.env("PYTHONUNBUFFERED", "1");
         cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::inherit());
 
         #[cfg(windows)]
         {
@@ -256,45 +265,21 @@ impl VenvProvisioner {
         }
 
         let mut child = cmd.spawn().map_err(|e| {
-            SupervisorError::BadRequest(format!(
-                "Failed to spawn first-launch venv provisioner `{}`: {e}",
-                base.python_exe.display()
-            ))
+            tracing::warn!(python = %base.python_exe.display(), error = %e, "Could not start virtualenv provisioner");
+            SupervisorError::BadRequest("Could not start the server's virtualenv provisioner".into())
         })?;
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        let stdout_reader = std::thread::spawn(move || {
-            let mut buf = String::new();
-            if let Some(mut r) = stdout_pipe {
-                use std::io::Read;
-                let _ = r.read_to_string(&mut buf);
-            }
-            buf
-        });
-        let stderr_reader = std::thread::spawn(move || {
-            let mut buf = String::new();
-            if let Some(mut r) = stderr_pipe {
-                use std::io::Read;
-                let _ = r.read_to_string(&mut buf);
-            }
-            buf
-        });
 
         let started = Instant::now();
         let status = loop {
             if cancel_flag.load(Ordering::SeqCst) {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
                 let _ = std::fs::remove_dir_all(&target_dir);
                 return Err(SupervisorError::Cancelled(req.model_name.clone()));
             }
             if started.elapsed() > PROVISION_TIMEOUT {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
                 let _ = std::fs::remove_dir_all(&target_dir);
                 return Err(SupervisorError::BadRequest(format!(
                     "Timed out auto-creating virtualenv for `{}` after {}s",
@@ -308,8 +293,6 @@ impl VenvProvisioner {
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
                     let _ = std::fs::remove_dir_all(&target_dir);
                     return Err(SupervisorError::BadRequest(format!(
                         "Error waiting for venv provisioner for `{}`: {e}",
@@ -319,20 +302,16 @@ impl VenvProvisioner {
             }
         };
 
-        let _stdout_txt = stdout_reader.join().unwrap_or_default();
-        let stderr_txt = stderr_reader.join().unwrap_or_default();
         if !status.success() {
             let _ = std::fs::remove_dir_all(&target_dir);
             return Err(SupervisorError::BadRequest(format!(
-                "Auto-creating virtualenv for `{}` failed (exit {}): {}",
+                "Auto-creating virtualenv for `{}` failed (exit {})",
                 req.model_name,
-                status.code().unwrap_or(-1),
-                stderr_txt.trim()
+                status.code().unwrap_or(-1)
             )));
         }
 
-        ResolvedVenv::resolve(&target_dir, &self.abi_config, true)
-            .map_err(|e| SupervisorError::BadRequest(e.to_string()))
+        resolve_configured_venv(&target_dir, &self.abi_config)
     }
 }
 

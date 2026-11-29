@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+mod support;
+
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -18,21 +20,6 @@ use xf_store::{
 };
 
 const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-const V4_VENV_ROOT: &str = r"D:\xinference\virtualenv\v4";
-const ABI_312_BASE: &str = r"e:\Project\xf_rust\audit\.v420-venv\Lib\site-packages";
-
-fn catalog_dir() -> &'static Path {
-    let primary = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../xinference/model"));
-    let fallback = Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../xinference-v4.2.0/xinference/model"
-    ));
-    if primary.is_dir() {
-        primary
-    } else {
-        fallback
-    }
-}
 
 async fn read_json(resp: axum::response::Response) -> Value {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -75,7 +62,7 @@ fn multipart_body(
 async fn m4_admin_crud_extended_modalities_and_telemetry() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
-    let paths = ResolvedStatePaths::resolve(&home, catalog_dir(), None, None);
+    let paths = ResolvedStatePaths::resolve(&home, support::catalog_dir(), None, None);
 
     let auth = AuthFacade::open(&paths, AuthRuntimeConfig::from_env(true)).unwrap();
     let setup_tok = auth.setup_token().unwrap().unwrap();
@@ -84,12 +71,9 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
     let settings = Arc::new(SystemSettingsStore::open(&paths.system_settings_file).unwrap());
     let registry = RegistryFacade::load(&paths).unwrap();
 
-    let whisper_venv = Path::new(V4_VENV_ROOT)
-        .join("whisper-small")
-        .join("transformers")
-        .join("3.12.5");
+    let venv = support::v420_venv();
     let abi_cfg = AbiBaseConfig::from_env(PathBuf::from(WORKSPACE_ROOT).join("python"))
-        .with_abi_base("3.12", vec![PathBuf::from(ABI_312_BASE)]);
+        .with_abi_base("3.12", vec![venv.join("Lib/site-packages")]);
     let supervisor = Arc::new(
         ReplicaSupervisor::new(
             abi_cfg,
@@ -98,7 +82,7 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
             paths.cache_dir.clone(),
             paths.writable_cache_dir.clone(),
             paths.writable_virtualenv_dir.clone(),
-            Some(whisper_venv),
+            Some(venv),
         )
         .with_test_adapter_overrides(true),
     );
@@ -1105,7 +1089,7 @@ async fn http_rejects_client_mock_adapter_and_disable_v420_by_default() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("xf-home-strict");
     std::fs::create_dir_all(&home).unwrap();
-    let paths = ResolvedStatePaths::resolve(&home, catalog_dir(), None, None);
+    let paths = ResolvedStatePaths::resolve(&home, support::catalog_dir(), None, None);
 
     let auth = AuthFacade::open(&paths, AuthRuntimeConfig::from_env(false)).unwrap();
     let favorites = FavoritesStore::open(&paths.auth_db).unwrap();

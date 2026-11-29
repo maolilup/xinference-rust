@@ -181,6 +181,7 @@ xinference/ui/web/dist/
 
 # Local benchmark data and upstream reference checkouts
 /audit/
+/docx/
 /xinference-rust/
 /xinference-v4.2.0/
 
@@ -188,6 +189,7 @@ xinference/ui/web/dist/
 /xf-control/target/
 /xf-control/.abi-bases/
 /xf-control/.venv/
+/xf-control/.tools/
 __pycache__/
 *.py[cod]
 .pytest_cache/

@@ -193,7 +193,7 @@ pub async fn create_chat_completion(
 
     let mut guard = state
         .metrics
-        .begin_request(model_uid, &meta, &state.bind_addr, stream);
+        .begin_request(model_uid, &meta, stream);
     if stream {
         match session.invoke_stream("llm_chat", params).await {
             Ok(st) => sse_from_multiplexed_stream(st, true, None, guard),
@@ -263,7 +263,7 @@ pub async fn create_completion(
 
     let mut guard = state
         .metrics
-        .begin_request(model_uid, &meta, &state.bind_addr, stream);
+        .begin_request(model_uid, &meta, stream);
     if stream {
         match session.invoke_stream("llm_completions", params).await {
             Ok(st) => sse_from_multiplexed_stream(st, false, None, guard),
@@ -344,7 +344,7 @@ pub async fn create_response(
     let params = json!({ "body": body });
     let mut guard = state
         .metrics
-        .begin_request(model_uid, &meta, &state.bind_addr, stream);
+        .begin_request(model_uid, &meta, stream);
     if stream {
         match session.invoke_stream("llm_responses", params).await {
             Ok(st) => sse_from_multiplexed_stream(st, false, None, guard),
@@ -449,7 +449,7 @@ async fn handle_anthropic_message(
     let params = json!({ "body": body, "request_id": req_id });
     let mut guard = state
         .metrics
-        .begin_request(model_uid, &meta, &state.bind_addr, stream);
+        .begin_request(model_uid, &meta, stream);
     if stream {
         match session.invoke_stream("anthropic_messages", params).await {
             Ok(st) => sse_from_multiplexed_stream(st, false, Some(req_id), guard),

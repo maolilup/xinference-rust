@@ -12,8 +12,6 @@ use crate::metrics_registry::{ApiKeyModelLabels, ApiKeyRequestLabels};
 struct ModelAccess {
     model_id: String,
     model_type: String,
-    user: String,
-    api_key_name: String,
     denied: bool,
 }
 
@@ -24,8 +22,6 @@ tokio::task_local! {
 pub(crate) fn note_model_access(
     model_id: &str,
     model_type: Option<&str>,
-    user: &str,
-    api_key_name: &str,
     allowed: bool,
 ) {
     let _ = MODEL_ACCESS.try_with(|slot| {
@@ -35,8 +31,6 @@ pub(crate) fn note_model_access(
         slot.replace(ModelAccess {
             model_id: model_id.to_owned(),
             model_type: model_type.unwrap_or_default().to_owned(),
-            user: user.to_owned(),
-            api_key_name: api_key_name.to_owned(),
             denied,
         });
     });
@@ -82,8 +76,6 @@ pub(crate) async fn record_api_key_metrics(
                             model_name,
                             model_type: access.model_type,
                         },
-                        user: access.user,
-                        api_key_name: access.api_key_name,
                         status,
                     },
                     elapsed_secs,

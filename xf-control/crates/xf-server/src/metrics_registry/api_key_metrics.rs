@@ -25,8 +25,6 @@ impl ApiKeyModelLabels {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ApiKeyRequestLabels {
     pub(crate) model: ApiKeyModelLabels,
-    pub(crate) user: String,
-    pub(crate) api_key_name: String,
     pub(crate) status: &'static str,
 }
 
@@ -51,8 +49,6 @@ impl ApiKeyMetrics {
         out.push_str("# TYPE xinference:api_key_requests_total counter\n");
         for (labels, count) in &self.requests {
             let mut pairs = labels.model.pairs().to_vec();
-            pairs.push(("user", &labels.user));
-            pairs.push(("api_key_name", &labels.api_key_name));
             pairs.push(("status", labels.status));
             let _ = writeln!(
                 out,

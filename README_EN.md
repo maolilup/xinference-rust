@@ -106,7 +106,7 @@ cargo build --manifest-path xf-control/Cargo.toml --release --bin xf-server
 
 ### 2. Run
 
-After building from this branch, activate your Xinference `v4.2.0` Python virtual environment and start with a single command. The default address is `127.0.0.1:9997` and the default state root is `~/.xinference`.
+This project is distributed as source. After building as shown above, activate your Xinference `v4.2.0` Python virtual environment and run the command below from the repository root. The default address is `127.0.0.1:9997` and the default state root is `~/.xinference`.
 
 ```powershell
 # Start directly (auto-discovers active VIRTUAL_ENV, model catalog, and static Web UI)
@@ -117,7 +117,8 @@ After building from this branch, activate your Xinference `v4.2.0` Python virtua
 ```
 
 Optional overrides:
-- With the binary built from this branch, run `.\xf-server.exe` from the extracted bundle. It discovers the bundled `model`, `python`, and `web-dist` directories. The `-H`, `-p`, and `--log-level` flags match `xinference-local`.
+- The `-H`, `-p`, and `--log-level` flags match `xinference-local`. On first startup with authentication enabled, read the admin setup token from the server terminal's standard error stream.
+- To build for another machine, run `.\xf-control\scripts\build-portable.ps1` from the repository root to remap source and dependency paths. On the target machine, set `--model-dir`, `--adapter-dir`, and the Python environment, or let the server discover them from the source checkout and the active environment.
 - `--xinference-home` / `XINFERENCE_HOME`: custom state root (defaults to `~/.xinference`).
 - `--fallback-venv <VENV_DIR>`: point to your Xinference `v4.2.0` Python environment when no `VIRTUAL_ENV` is active; its base `site-packages` ABI is picked up automatically.
 - `--cache-dir <EXISTING_CACHE_V2_DIR>` and `XINFERENCE_VIRTUAL_ENV_DIR=<EXISTING_V4_VENV_DIR>`: reuse existing model caches or `v4` virtualenvs in read-only mode (zero writes to those directories).

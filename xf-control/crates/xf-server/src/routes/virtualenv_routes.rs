@@ -16,7 +16,13 @@ pub(crate) fn maintenance_err_to_response(err: MaintenanceError) -> Response {
         MaintenanceError::NotFound(_) => StatusCode::NOT_FOUND,
         MaintenanceError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (status, Json(json!({ "detail": err.to_string() }))).into_response()
+    let detail = if status.is_server_error() {
+        tracing::warn!(error = %err, "Maintenance operation failed");
+        "Maintenance operation failed; see server logs for details".into()
+    } else {
+        err.to_string()
+    };
+    (status, Json(json!({ "detail": detail }))).into_response()
 }
 
 #[derive(Debug, Deserialize)]

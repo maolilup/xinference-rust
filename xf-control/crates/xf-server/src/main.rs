@@ -49,6 +49,11 @@ enum ServerCommand {
     },
 }
 
+const MODEL_CATALOG_ENV: &str = "XINFERENCE_MODEL_CATALOG_DIR";
+const FRONTEND_DIST_ENV: &str = "XINFERENCE_FRONTEND_DIST";
+const ADAPTER_PARENT_ENV: &str = "XF_ADAPTER_PARENT_DIR";
+const FALLBACK_VENV_ENV: &str = "XF_FALLBACK_PYTHON_VENV";
+
 #[derive(Debug, Parser)]
 #[command(name = "xf-server", about = "Xinference v4.2.0 Rust Control Plane")]
 struct CliArgs {
@@ -70,7 +75,7 @@ struct CliArgs {
     xinference_home: Option<PathBuf>,
 
     /// Read-only path to v4.2.0 `xinference/model` directory (390 categorized JSON files).
-    #[arg(long, env = "XINFERENCE_MODEL_CATALOG_DIR")]
+    #[arg(long, env = MODEL_CATALOG_ENV)]
     model_dir: Option<PathBuf>,
 
     /// Optional cache root for model weights & download tasks.
@@ -78,15 +83,15 @@ struct CliArgs {
     cache_dir: Option<PathBuf>,
 
     /// Optional Next.js static export directory for Web UI hosting.
-    #[arg(long, env = "XINFERENCE_FRONTEND_DIST")]
+    #[arg(long, env = FRONTEND_DIST_ENV)]
     frontend_dist: Option<PathBuf>,
 
     /// Directory containing the `xf_adapter` zero-dependency Python package.
-    #[arg(long, env = "XF_ADAPTER_PARENT_DIR")]
+    #[arg(long, env = ADAPTER_PARENT_ENV)]
     adapter_dir: Option<PathBuf>,
 
     /// Optional fallback Python venv root when no model-specific v4 venv exists.
-    #[arg(long, env = "XF_FALLBACK_PYTHON_VENV")]
+    #[arg(long, env = FALLBACK_VENV_ENV)]
     fallback_venv: Option<PathBuf>,
 
     /// Maximum concurrent in-flight IPC requests per model replica (M3 multiplexing).
@@ -165,7 +170,7 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
         args.adapter_dir,
         exe_dir.as_deref(),
         cwd.as_deref(),
-    );
+    )?;
 
     let addr = tokio::net::lookup_host((args.host.as_str(), args.port))
         .await?
@@ -188,9 +193,20 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
             .skip(1)
             .filter(|a| a != "--hosted")
             .collect();
+        // An upgrade may run an executable from a different directory.
+        let child_resource_env = [
+            (MODEL_CATALOG_ENV, Some(model_dir)),
+            (ADAPTER_PARENT_ENV, Some(adapter_parent)),
+            (FRONTEND_DIST_ENV, frontend_dist),
+            (FALLBACK_VENV_ENV, fallback_venv),
+        ]
+        .into_iter()
+        .filter_map(|(key, path)| path.map(|path| (key, path)))
+        .collect();
         return run_hosted_supervisor(HostedLaunchConfig {
             exe_path,
             child_args,
+            child_resource_env,
             bind_addr: addr.to_string(),
             system_settings_file: paths.system_settings_file,
             upgrade_target: HostedUpgradeTarget::from_env()?,
@@ -213,10 +229,7 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
     let auth = AuthFacade::open(&paths, auth_cfg)?;
     if auth.config().auth_enabled {
         if let Some(setup_token) = auth.setup_token()? {
-            tracing::info!(
-                "Initial setup required. Use setup_token={} at POST /v1/admin/setup",
-                setup_token
-            );
+            eprintln!("Initial setup required. Use setup_token={setup_token} at POST /v1/admin/setup");
         }
     }
 

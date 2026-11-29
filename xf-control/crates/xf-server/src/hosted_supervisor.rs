@@ -78,6 +78,7 @@ impl HostedUpgradeTarget {
 pub struct HostedLaunchConfig {
     pub exe_path: PathBuf,
     pub child_args: Vec<String>,
+    pub child_resource_env: Vec<(&'static str, PathBuf)>,
     pub bind_addr: String,
     pub system_settings_file: PathBuf,
     pub upgrade_target: Option<HostedUpgradeTarget>,

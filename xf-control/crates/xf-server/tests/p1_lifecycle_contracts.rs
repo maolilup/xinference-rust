@@ -1,3 +1,5 @@
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,15 +21,6 @@ use xf_store::{
 };
 
 const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-const FALLBACK_VENV: &str = r"e:\Project\xf_rust\audit\.v420-venv";
-const ABI_312_BASE: &str = r"e:\Project\xf_rust\audit\.v420-venv\Lib\site-packages";
-
-fn catalog_dir() -> &'static Path {
-    Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../xinference-v4.2.0/xinference/model"
-    ))
-}
 
 async fn read_json(resp: axum::response::Response) -> (StatusCode, Value) {
     let status = resp.status();
@@ -41,15 +34,16 @@ async fn read_json(resp: axum::response::Response) -> (StatusCode, Value) {
 }
 
 fn build_test_state(home: &Path, auth_enabled: bool, with_autostart_bg: bool) -> (Arc<AppState>, axum::Router) {
-    let paths = ResolvedStatePaths::resolve(home, catalog_dir(), None, None);
+    let paths = ResolvedStatePaths::resolve(home, support::catalog_dir(), None, None);
     let auth = AuthFacade::open(&paths, AuthRuntimeConfig::from_env(auth_enabled)).unwrap();
     let favorites = FavoritesStore::open(&paths.auth_db).unwrap();
     let history = Arc::new(LaunchHistoryStore::open(&paths.launch_history_db).unwrap());
     let settings = Arc::new(SystemSettingsStore::open(&paths.system_settings_file).unwrap());
     let registry = RegistryFacade::load(&paths).unwrap();
 
+    let venv = support::v420_venv();
     let abi_cfg = AbiBaseConfig::from_env(PathBuf::from(WORKSPACE_ROOT).join("python"))
-        .with_abi_base("3.12", vec![PathBuf::from(ABI_312_BASE)]);
+        .with_abi_base("3.12", vec![venv.join("Lib/site-packages")]);
     let supervisor = Arc::new(
         ReplicaSupervisor::new(
             abi_cfg,
@@ -58,7 +52,7 @@ fn build_test_state(home: &Path, auth_enabled: bool, with_autostart_bg: bool) ->
             paths.cache_dir.clone(),
             paths.writable_cache_dir.clone(),
             paths.writable_virtualenv_dir.clone(),
-            Some(PathBuf::from(FALLBACK_VENV)),
+            Some(venv),
         )
         .with_test_adapter_overrides(true)
         .with_auto_create_venv(false)
@@ -532,7 +526,11 @@ async fn p1_all_five_model_lifecycle_contracts() {
     .await;
     assert_eq!(st_err_launch, StatusCode::OK);
     let mut saw_err_inst = false;
-    for _ in 0..80 {
+    // ERROR is visible after handshaking and cleaning up the failed replica.
+    let ipc = IpcRuntimeConfig::default();
+    let deadline =
+        Instant::now() + Duration::from_millis(ipc.hello_timeout_ms + ipc.shutdown_grace_ms + 1000);
+    while Instant::now() < deadline {
         let (_, instances) = get_json(&app, "/v1/models/instances").await;
         if let Some(arr) = instances.as_array() {
             if let Some(item) = arr.iter().find(|v| v["model_uid"] == "err-async-llm") {
@@ -685,7 +683,7 @@ async fn p1_all_five_model_lifecycle_contracts() {
     state.supervisor.shutdown_all().await;
 
     // 5. P1 Autostart Scheduler: restart with persisted enabled & disabled rows
-    let paths_reopen = ResolvedStatePaths::resolve(&home, catalog_dir(), None, None);
+    let paths_reopen = ResolvedStatePaths::resolve(&home, support::catalog_dir(), None, None);
     let hist_seed = LaunchHistoryStore::open(&paths_reopen.launch_history_db).unwrap();
     hist_seed
         .upsert_autostart_model(

@@ -211,7 +211,7 @@ pub fn check_model_access(
                 .into_response())
         };
     }
-    let Some(AuthenticatedPrincipal::ApiKey { user, api_key }) = principal else {
+    let Some(AuthenticatedPrincipal::ApiKey { api_key, .. }) = principal else {
         return Ok(());
     };
     let allowed = api_key.model_permissions.iter().any(|p| match p.permission_type.as_str() {
@@ -220,7 +220,7 @@ pub fn check_model_access(
         "model_id" => p.permission_value.as_deref() == Some(model_uid),
         _ => false,
     });
-    note_model_access(model_uid, model_type, &user.username, &api_key.name, allowed);
+    note_model_access(model_uid, model_type, allowed);
     if allowed {
         Ok(())
     } else {

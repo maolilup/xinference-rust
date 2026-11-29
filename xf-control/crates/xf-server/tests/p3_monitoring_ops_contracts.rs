@@ -1,3 +1,5 @@
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,15 +28,6 @@ use xf_store::{
 };
 
 const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-const FALLBACK_VENV: &str = r"e:\Project\xf_rust\audit\.v420-venv";
-const ABI_312_BASE: &str = r"e:\Project\xf_rust\audit\.v420-venv\Lib\site-packages";
-
-fn catalog_dir() -> &'static Path {
-    Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../xinference-v4.2.0/xinference/model"
-    ))
-}
 
 async fn read_body_text(resp: axum::response::Response) -> (StatusCode, String, Option<String>) {
     let status = resp.status();
@@ -62,7 +55,7 @@ fn build_test_state(
     auth_enabled: bool,
     oidc: Arc<OidcService>,
 ) -> (Arc<AppState>, Router, String) {
-    let paths = ResolvedStatePaths::resolve(home, catalog_dir(), None, None);
+    let paths = ResolvedStatePaths::resolve(home, support::catalog_dir(), None, None);
     let auth = AuthFacade::open(&paths, AuthRuntimeConfig::from_env(auth_enabled)).unwrap();
     let setup_tok = auth.setup_token().unwrap().unwrap_or_default();
     let favorites = FavoritesStore::open(&paths.auth_db).unwrap();
@@ -72,8 +65,9 @@ fn build_test_state(
     let metrics = MetricsRegistry::new();
     let registry = RegistryFacade::load(&paths).unwrap();
 
+    let venv = support::v420_venv();
     let abi_cfg = AbiBaseConfig::from_env(PathBuf::from(WORKSPACE_ROOT).join("python"))
-        .with_abi_base("3.12", vec![PathBuf::from(ABI_312_BASE)]);
+        .with_abi_base("3.12", vec![venv.join("Lib/site-packages")]);
     let supervisor = Arc::new(
         ReplicaSupervisor::new(
             abi_cfg,
@@ -82,7 +76,7 @@ fn build_test_state(
             paths.cache_dir.clone(),
             paths.writable_cache_dir.clone(),
             paths.writable_virtualenv_dir.clone(),
-            Some(PathBuf::from(FALLBACK_VENV)),
+            Some(venv),
         )
         .with_test_adapter_overrides(true)
         .with_auto_create_venv(false)
@@ -359,6 +353,13 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
             StatusCode::FORBIDDEN,
         ),
         (
+            json!({
+                "name": "second-restricted-metrics",
+                "model_permissions": [{"permission_type": "model_id", "permission_value": "allowed-model"}]
+            }),
+            StatusCode::FORBIDDEN,
+        ),
+        (
             json!({"name": "expired-metrics", "expires_at": "2000-01-01T00:00:00"}),
             StatusCode::UNAUTHORIZED,
         ),
@@ -409,7 +410,7 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
         "xinference:output_tokens_total_counter{",
         "xinference:generate_tokens_total{",
         "xinference:time_to_first_token_seconds_count{",
-        "xinference:api_keys_active_total 1\n",
+        "xinference:api_keys_active_total 2\n",
         "xinference:api_keys_expired_total 1\n",
     ] {
         assert!(
@@ -423,14 +424,25 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
         .collect();
     assert_eq!(key_metric_rows, [concat!(
         "xinference:api_key_requests_total{model_id=\"prom-llm\",model_name=\"qwen2.5-instruct\",model_type=\"LLM\",",
-        "user=\"admin\",api_key_name=\"restricted-metrics\",status=\"denied\"} 1",
+        "status=\"denied\"} 2",
     )]);
+    for private in [
+        "xinference_home=",
+        "127.0.0.1:19997",
+        "p3-cluster",
+        "user=",
+        "api_key_name=",
+        "restricted-metrics",
+    ] {
+        assert!(!metrics_text.contains(private), "unexpected metrics label: {private}");
+    }
+    assert!(metrics_text.contains("worker_address=\"local\""));
     let duration_labels = r#"model_id="prom-llm",model_name="qwen2.5-instruct",model_type="LLM""#;
     assert!(metrics_text.contains(&format!(
-        "xinference:api_key_request_duration_seconds_count{{{duration_labels}}} 1\n"
+        "xinference:api_key_request_duration_seconds_count{{{duration_labels}}} 2\n"
     )));
     assert!(metrics_text.contains(&format!(
-        "xinference:api_key_request_duration_seconds_bucket{{{duration_labels},le=\"+Inf\"}} 1\n"
+        "xinference:api_key_request_duration_seconds_bucket{{{duration_labels},le=\"+Inf\"}} 2\n"
     )));
 
     // 3. /v1/address & /v1/supervisor
@@ -660,7 +672,7 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
             "--xinference-home",
             &hosted_home.to_string_lossy(),
             "--model-dir",
-            &catalog_dir().to_string_lossy(),
+            &support::catalog_dir().to_string_lossy(),
             "--no-auth",
             "--hosted",
         ])
