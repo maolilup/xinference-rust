@@ -102,11 +102,7 @@ cargo install --path xf-control/crates/xf-server --locked
 xf-server
 ```
 
-默认监听 `127.0.0.1:9997`，数据目录为 `~/.xinference`。与现有服务并行验证时，使用独立目录和端口。
-
-```powershell
-xf-server -p 19997 --xinference-home "$PWD\xf-test-state"
-```
+默认监听 `127.0.0.1:9997`，数据目录为 `~/.xinference`。
 
 常用可选参数与环境变量：
 - `-H`、`-p`、`--log-level` 与上游 `xinference-local` 对应。第一次启用鉴权时，从启动终端的标准错误输出读取管理员初始化令牌。

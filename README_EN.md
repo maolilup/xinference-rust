@@ -102,11 +102,7 @@ cargo install --path xf-control/crates/xf-server --locked
 xf-server
 ```
 
-The default address is `127.0.0.1:9997` and the default state root is `~/.xinference`. Use a separate port and state directory when testing alongside an existing service.
-
-```powershell
-xf-server -p 19997 --xinference-home "$PWD\xf-test-state"
-```
+The default address is `127.0.0.1:9997` and the default state root is `~/.xinference`.
 
 Optional overrides:
 - The `-H`, `-p`, and `--log-level` flags match `xinference-local`. On first startup with authentication enabled, read the admin setup token from the server terminal's standard error stream.
