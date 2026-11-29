@@ -67,40 +67,52 @@ pub fn installed_vllm_version(site_packages: &Path) -> Option<String> {
 }
 
 fn compare_release(raw: &str, threshold: [u32; 3]) -> Ordering {
-    let release = raw.trim().trim_start_matches(['v', 'V']);
+    let mut release = raw.trim().trim_start_matches(['v', 'V']);
+    if let Some((epoch_str, after_epoch)) = release.split_once('!') {
+        if !epoch_str.is_empty() && epoch_str.bytes().all(|b| b.is_ascii_digit()) {
+            release = after_epoch;
+        }
+    }
     let (release, has_local_version) = release
         .split_once('+')
         .map_or((release, false), |(public, _)| (public, true));
     let mut remaining = release;
-    let mut version = [0; 3];
-    for (index, component) in version.iter_mut().enumerate() {
+    let mut segments: Vec<u32> = Vec::with_capacity(4);
+    loop {
         let len = remaining.bytes().take_while(u8::is_ascii_digit).count();
         if len == 0 {
             break;
         }
-        let Ok(value) = remaining[..len].parse() else {
+        let Ok(value) = remaining[..len].parse::<u32>() else {
             return Ordering::Less;
         };
-        *component = value;
+        segments.push(value);
         remaining = &remaining[len..];
-        if index < 2 && remaining.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
-            if let Some(rest) = remaining.strip_prefix('.') {
-                remaining = rest;
-                continue;
-            }
+        if remaining.as_bytes().first() == Some(&b'.')
+            && remaining.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+        {
+            remaining = &remaining[1..];
+            continue;
         }
         break;
     }
-    version.cmp(&threshold).then_with(|| {
-        let suffix = remaining.trim_start_matches(['.', '-', '_']).to_ascii_lowercase();
-        if suffix.is_empty() {
-            if has_local_version { Ordering::Greater } else { Ordering::Equal }
-        } else if suffix.starts_with("post") || suffix.starts_with('r') && !suffix.starts_with("rc") {
-            Ordering::Greater
-        } else {
-            Ordering::Less
+    let max_len = segments.len().max(threshold.len());
+    for i in 0..max_len {
+        let lhs = segments.get(i).copied().unwrap_or(0);
+        let rhs = threshold.get(i).copied().unwrap_or(0);
+        match lhs.cmp(&rhs) {
+            Ordering::Equal => continue,
+            non_eq => return non_eq,
         }
-    })
+    }
+    let suffix = remaining.trim_start_matches(['.', '-', '_']).to_ascii_lowercase();
+    if suffix.is_empty() {
+        if has_local_version { Ordering::Greater } else { Ordering::Equal }
+    } else if suffix.starts_with("post") || (suffix.starts_with('r') && !suffix.starts_with("rc")) {
+        Ordering::Greater
+    } else {
+        Ordering::Less
+    }
 }
 
 pub fn vllm_supported_response(virtualenv_enabled: bool, installed_version: Option<&str>) -> Value {
@@ -125,4 +137,32 @@ pub fn vllm_supported_response(virtualenv_enabled: bool, installed_version: Opti
         "chat": chat,
         "generate": generate,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn compare_release_and_installed_version_handle_four_segment_and_pep440_versions() {
+        assert_eq!(compare_release("0.10.0.1", [0, 10, 0]), Ordering::Greater);
+        assert_eq!(compare_release("v0.10.0.1", [0, 10, 0]), Ordering::Greater);
+        assert_eq!(compare_release("0.10.0rc1", [0, 10, 0]), Ordering::Less);
+        assert_eq!(compare_release("0.10.0.post1", [0, 10, 0]), Ordering::Greater);
+        assert_eq!(compare_release("0.10.0+cu124", [0, 10, 0]), Ordering::Greater);
+        assert_eq!(compare_release("1!0.10.0", [0, 10, 0]), Ordering::Equal);
+
+        let dir = tempdir().unwrap();
+        let dist = dir.path().join("vllm-0.10.0.1.dist-info");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(dist.join("METADATA"), "Metadata-Version: 2.1\nName: vllm\nVersion: 0.10.0.1\n").unwrap();
+        let ver = installed_vllm_version(dir.path()).unwrap();
+        assert_eq!(ver, "0.10.0.1");
+
+        let supported = vllm_supported_response(false, Some(&ver));
+        let chat = supported["chat"].as_array().unwrap();
+        assert!(chat.iter().any(|v| v == "Glm4MoeForCausalLM"));
+        assert!(chat.iter().any(|v| v == "GptOssForCausalLM"));
+    }
 }

@@ -119,3 +119,109 @@ impl AuthFacade {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+    use xf_config::{AuthRuntimeConfig, ResolvedStatePaths};
+
+    use super::*;
+
+    #[test]
+    fn benchmark_credential_enforces_scope_model_expiry_revocation_and_drop() {
+        let dir = tempdir().unwrap();
+        let paths = ResolvedStatePaths::resolve(dir.path(), dir.path(), None, None);
+        let auth = AuthFacade::open(&paths, AuthRuntimeConfig::from_env(true)).unwrap();
+        let setup_tok = auth.setup_token().unwrap().unwrap();
+        let (uid, _) = auth.setup_admin(&setup_tok, "admin", "StrongPass123").unwrap();
+        let login = auth.login("admin", "StrongPass123").unwrap();
+
+        let principal = auth
+            .authenticate(&AuthRequestContext {
+                method: "POST",
+                path: "/v1/benchmarks",
+                client_ip: "127.0.0.1",
+                bearer_token: Some(&login.access_token),
+                required_scopes: SUBMIT_SCOPES,
+            })
+            .unwrap();
+        let identity = principal.benchmark_identity().unwrap();
+        let cred = auth
+            .issue_benchmark_credential(identity, "llm-a".into(), Duration::from_secs(60))
+            .unwrap();
+
+        // Allowed only on benchmark execution endpoints with RUNNER_SCOPES.
+        for path in ["/v1/chat/completions", "/v1/messages/count_tokens"] {
+            let p = auth
+                .authenticate(&AuthRequestContext {
+                    method: "POST",
+                    path,
+                    client_ip: "127.0.0.1",
+                    bearer_token: Some(cred.token()),
+                    required_scopes: RUNNER_SCOPES,
+                })
+                .unwrap();
+            assert!(matches!(p, AuthenticatedPrincipal::Benchmark { ref model_uid, .. } if model_uid == "llm-a"));
+        }
+
+        // Disallowed route & disallowed scope fail cleanly.
+        assert!(auth
+            .authenticate(&AuthRequestContext {
+                method: "GET",
+                path: "/v1/models",
+                client_ip: "127.0.0.1",
+                bearer_token: Some(cred.token()),
+                required_scopes: RUNNER_SCOPES,
+            })
+            .is_err());
+        assert!(auth
+            .authenticate(&AuthRequestContext {
+                method: "POST",
+                path: "/v1/chat/completions",
+                client_ip: "127.0.0.1",
+                bearer_token: Some(cred.token()),
+                required_scopes: SUBMIT_SCOPES,
+            })
+            .is_err());
+
+        // Password change / token_version bump immediately invalidates active lease.
+        auth.change_password(uid, "NewStrongPass123").unwrap();
+        assert!(auth
+            .authenticate(&AuthRequestContext {
+                method: "POST",
+                path: "/v1/chat/completions",
+                client_ip: "127.0.0.1",
+                bearer_token: Some(cred.token()),
+                required_scopes: RUNNER_SCOPES,
+            })
+            .is_err());
+
+        drop(cred);
+        let login2 = auth.login("admin", "NewStrongPass123").unwrap();
+        let id2 = auth
+            .authenticate(&AuthRequestContext {
+                method: "POST",
+                path: "/v1/benchmarks",
+                client_ip: "127.0.0.1",
+                bearer_token: Some(&login2.access_token),
+                required_scopes: SUBMIT_SCOPES,
+            })
+            .unwrap()
+            .benchmark_identity()
+            .unwrap();
+        let cred2 = auth
+            .issue_benchmark_credential(id2, "llm-a".into(), Duration::from_secs(60))
+            .unwrap();
+        let tok2 = cred2.token().to_string();
+        drop(cred2);
+        assert!(auth
+            .authenticate(&AuthRequestContext {
+                method: "POST",
+                path: "/v1/chat/completions",
+                client_ip: "127.0.0.1",
+                bearer_token: Some(&tok2),
+                required_scopes: RUNNER_SCOPES,
+            })
+            .is_err());
+    }
+}

@@ -716,7 +716,8 @@ impl ReplicaSupervisor {
             }
             Err(err) => {
                 let cancelled = matches!(&err, SupervisorError::Cancelled(_));
-                if keep_error_instance && !cancelled {
+                let preserve_error = keep_error_instance && !cancelled;
+                if preserve_error {
                     let mut p = self.pending_launches.write().unwrap();
                     if let Some(dto) = p.get_mut(&model_uid) {
                         dto.status = "ERROR".to_string();
@@ -724,11 +725,14 @@ impl ReplicaSupervisor {
                 } else {
                     self.pending_launches.write().unwrap().remove(&model_uid);
                 }
-                self.coordinator.update_progress(
-                    &model_uid,
-                    0.0,
+                guard.rollback(
                     if cancelled { "CANCELLED" } else { "ERROR" },
-                    if cancelled { "Model launch cancelled" } else { "Model launch failed" },
+                    if cancelled {
+                        "Model launch cancelled"
+                    } else {
+                        "Model launch failed"
+                    },
+                    preserve_error,
                 );
                 self.coordinator.record_event(
                     &model_uid,
@@ -949,6 +953,48 @@ impl ReplicaSupervisor {
                 }
             }
         } else {
+            if let Some(delay_ms) = req
+                .extra_kwargs
+                .get("mock_load_delay_ms")
+                .and_then(Value::as_u64)
+                .filter(|&ms| ms > 0)
+            {
+                if let Some((progress_idx, total_replicas)) = launch_progress {
+                    let info = format!("Loading model weights in replica {}", plan.replica_id);
+                    self.coordinator.update_progress(
+                        model_uid,
+                        (progress_idx as f64 + 0.5) / total_replicas.max(1) as f64,
+                        "LOADING",
+                        &info,
+                    );
+                    self.coordinator.mark_replica_progress(
+                        model_uid, plan.replica_id, "LOADING", "loading", 0.0, Some(&info),
+                    );
+                    let mut p = self.pending_launches.write().unwrap();
+                    if let Some(dto) = p.get_mut(model_uid) {
+                        dto.status = "LOADING".to_string();
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    _ = wait_until_cancelled(cancel_flag) => {
+                        let _ = session.shutdown().await;
+                        return Err(SupervisorError::Cancelled(model_uid.to_string()));
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms.min(30_000))) => {}
+                }
+            }
+            if req
+                .extra_kwargs
+                .get("mock_load_fail")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                let _ = session.shutdown().await;
+                return Err(SupervisorError::ServiceUnavailable(
+                    "Injected mock load failure".to_string(),
+                ));
+            }
             let mut mock_meta = serde_json::Map::new();
             mock_meta.insert("model_uid".into(), json!(model_uid));
             mock_meta.insert("model_type".into(), json!(req.model_type));
@@ -1244,6 +1290,7 @@ impl ReplicaSupervisor {
             let mut pending = self.pending_launches.write().unwrap();
             if pending.get(model_uid).is_some_and(|instance| instance.status == "ERROR") {
                 pending.remove(model_uid);
+                self.coordinator.clear_launch_progress(model_uid);
                 return Ok(JobShutdownSummary {
                     forced_terminate: false,
                     active_processes_after: 0,
@@ -1583,6 +1630,7 @@ impl ReplicaSupervisor {
             exclusive_gpu,
             next_id,
             existing_uids,
+            existing_replica_gpus,
         ) = {
             let guard = self.models.read().unwrap();
             let rec_arc = guard
@@ -1597,6 +1645,7 @@ impl ReplicaSupervisor {
             let max_id = rec.replicas.iter().map(|r| r.replica_id).max().unwrap_or(0);
             let existing_uids: HashSet<String> =
                 rec.replicas.iter().map(|r| r.replica_uid.clone()).collect();
+            let existing_replica_gpus = rec.replicas.first().map(|r| r.gpu_indices.len());
             (
                 rec.launch_req.clone(),
                 rec.resolved_venv.clone(),
@@ -1605,24 +1654,36 @@ impl ReplicaSupervisor {
                 rec.exclusive_gpu,
                 max_id + 1,
                 existing_uids,
+                existing_replica_gpus,
             )
         };
 
         if let Some(ref eng) = req.model_engine {
             base_launch_req.model_engine = Some(eng.clone());
         }
-        let scale_gpu_count = req.n_gpu.clone().or_else(|| {
-            let original = base_launch_req.n_gpu.as_ref();
-            let explicit_count = match base_launch_req.gpu_idx.as_ref() {
-                Some(Value::Array(devices)) if !devices.is_empty() => Some(devices.len()),
-                Some(Value::Number(_)) => Some(1),
-                _ => None,
-            };
-            match (original, explicit_count) {
-                (None | Some(Value::String(_)), Some(count)) => Some(json!(count)),
-                (other, _) => other.cloned(),
-            }
-        });
+        let scale_gpu_count = match req.n_gpu.as_ref() {
+            Some(v) if !v.is_null() => Some(v.clone()),
+            _ => match base_launch_req.n_gpu.as_ref() {
+                Some(Value::Null) => Some(Value::Null),
+                Some(Value::Number(n)) => Some(Value::Number(n.clone())),
+                other => {
+                    if let Some(gpus_per_rep) = existing_replica_gpus {
+                        if gpus_per_rep == 0
+                            && (base_launch_req.gpu_idx.is_some()
+                                || base_launch_req.replica_config.is_some())
+                        {
+                            Some(Value::Null)
+                        } else if gpus_per_rep > 0 {
+                            Some(json!(gpus_per_rep))
+                        } else {
+                            other.cloned()
+                        }
+                    } else {
+                        other.cloned()
+                    }
+                }
+            },
+        };
         base_launch_req.n_gpu = scale_gpu_count.clone();
 
         let host_gpus = self.effective_host_gpus();
@@ -1706,6 +1767,8 @@ impl ReplicaSupervisor {
             let mut rec = rec_arc.write().unwrap();
             rec.replicas.extend(added);
             rec.sync_metadata_counts();
+            self.coordinator
+                .update_progress(model_uid, 1.0, "READY", "Model loaded and ready");
         } else {
             for prev in added.into_iter().rev() {
                 let _ = prev.session.shutdown().await;

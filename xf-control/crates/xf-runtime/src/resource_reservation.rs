@@ -214,6 +214,23 @@ impl ResourceCoordinator {
         release_gpu_slots(&mut st, model_uid, gpu_indices, exclusive_gpu);
     }
 
+    pub fn release_slots_preserving_progress(
+        &self,
+        model_uid: &str,
+        gpu_indices: &[String],
+        exclusive_gpu: bool,
+    ) {
+        let mut st = self.inner.lock().unwrap();
+        st.reserved_uids.remove(model_uid);
+        release_gpu_slots(&mut st, model_uid, gpu_indices, exclusive_gpu);
+    }
+
+    pub fn clear_launch_progress(&self, model_uid: &str) {
+        let mut st = self.inner.lock().unwrap();
+        st.progress.remove(model_uid);
+        st.replica_progress.remove(model_uid);
+    }
+
     pub fn reserve_gpus_for_existing(
         &self,
         model_uid: &str,
@@ -343,6 +360,30 @@ impl ReservationGuard {
         self.committed = true;
         (self.gpu_indices.clone(), self.exclusive_gpu)
     }
+
+    pub fn rollback(mut self, status: &str, message: &str, keep_replica_progress: bool) {
+        self.committed = true;
+        self.coordinator.record_event(
+            &self.model_uid,
+            "WARNING",
+            format!("Rolled back reservation for {}: {message}", self.model_uid),
+        );
+        self.coordinator
+            .update_progress(&self.model_uid, 0.0, status, message);
+        if keep_replica_progress {
+            self.coordinator.release_slots_preserving_progress(
+                &self.model_uid,
+                &self.gpu_indices,
+                self.exclusive_gpu,
+            );
+        } else {
+            self.coordinator.release_committed(
+                &self.model_uid,
+                &self.gpu_indices,
+                self.exclusive_gpu,
+            );
+        }
+    }
 }
 
 impl Drop for ReservationGuard {
@@ -373,4 +414,60 @@ fn now_ts() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_gpu_refcounts_per_replica_and_rollback_preserves_cancelled_and_error_progress() {
+        let coord = ResourceCoordinator::default();
+        let gpu = vec!["0".to_string()];
+
+        // Exclusive GPU ref-count across two replicas of the same model.
+        let g1 = coord
+            .try_reserve(ResourceReservationRequest {
+                model_uid: "m-excl".into(),
+                gpu_indices: gpu.clone(),
+                exclusive_gpu: true,
+            })
+            .unwrap();
+        g1.commit();
+        coord.reserve_gpus_for_existing("m-excl", &gpu, true).unwrap();
+
+        // Other model is still blocked; removing one replica keeps exclusive lock; removing second frees it.
+        assert!(coord.reserve_gpus_for_existing("other", &gpu, false).is_err());
+        coord.release_gpu_slice("m-excl", &gpu, true);
+        assert!(coord.reserve_gpus_for_existing("other", &gpu, false).is_err());
+        coord.release_gpu_slice("m-excl", &gpu, true);
+        assert!(coord.reserve_gpus_for_existing("other", &gpu, false).is_ok());
+
+        // Cancel rollback marks CANCELLED (never overwritten to ERROR) and clears UID reservation.
+        let g_cancel = coord
+            .try_reserve(ResourceReservationRequest {
+                model_uid: "m-cancel".into(),
+                gpu_indices: vec![],
+                exclusive_gpu: false,
+            })
+            .unwrap();
+        g_cancel.rollback("CANCELLED", "Model launch cancelled", false);
+        assert_eq!(coord.get_progress("m-cancel").unwrap().status, "CANCELLED");
+
+        // Error rollback with keep_replica_progress preserves replica details until explicit cleanup.
+        let g_err = coord
+            .try_reserve(ResourceReservationRequest {
+                model_uid: "m-err".into(),
+                gpu_indices: vec![],
+                exclusive_gpu: false,
+            })
+            .unwrap();
+        coord.plan_replica_progress("m-err", [(0, "m-err-rep0".to_string())]);
+        g_err.rollback("ERROR", "Model launch failed", true);
+        let details = coord.launch_progress_details("m-err");
+        assert_eq!(details["stage"], "failed");
+        assert_eq!(details["replicas"].as_array().unwrap().len(), 1);
+        coord.clear_launch_progress("m-err");
+        assert!(coord.get_progress("m-err").is_none());
+    }
 }

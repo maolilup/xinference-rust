@@ -162,11 +162,13 @@ pub async fn create_image_edits(
     });
 
     if stream_mode {
-        let (session, _) = match state.supervisor.pick_session(&model_uid, Some("image")) {
-            Ok(s) => s,
-            Err(e) => return supervisor_error_to_response(e),
-        };
+        if let Err(e) = state.supervisor.describe_model(&model_uid) {
+            return supervisor_error_to_response(e);
+        }
         let has_mask = mask_b64.is_some();
+        let state_clone = state.clone();
+        let model_uid_clone = model_uid.clone();
+        let request_id_clone = request_id.clone();
         let ev_stream = stream::once(async move {
             let mut events = vec![Event::default()
                 .event("start")
@@ -183,7 +185,17 @@ pub async fn create_image_edits(
                     .event("processing")
                     .data(json!({ "type": "starting_generation" }).to_string()),
             );
-            match session.invoke_unary("image_edits", params, IMAGE_TIMEOUT).await {
+            match invoke_tracked_with_metrics(
+                &state_clone,
+                &model_uid_clone,
+                Some("image"),
+                request_id_clone.as_deref(),
+                "image_edits",
+                params,
+                IMAGE_TIMEOUT,
+            )
+            .await
+            {
                 Ok(res) => events.push(Event::default().event("complete").data(res.to_string())),
                 Err(e) => events.push(
                     Event::default()

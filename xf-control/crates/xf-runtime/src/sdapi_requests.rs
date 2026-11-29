@@ -223,6 +223,7 @@ impl SdapiRequests {
     ) -> Result<&'static str, SupervisorError> {
         enum AbortLookup {
             Active(Arc<MultiplexedSession>, u64),
+            CancelledBeforeDispatch,
             AlreadyHandled,
             NotFound,
         }
@@ -253,10 +254,12 @@ impl SdapiRequests {
                         inv.cancel_requested = true;
                         AbortLookup::Active(inv.session.clone(), inv.seq)
                     }
+                } else if active.aborted {
+                    AbortLookup::AlreadyHandled
                 } else {
                     active.aborted = true;
                     active.abort_before_dispatch.notify_one();
-                    AbortLookup::AlreadyHandled
+                    AbortLookup::CancelledBeforeDispatch
                 }
             } else if state
                 .finished
@@ -272,6 +275,7 @@ impl SdapiRequests {
         match lookup {
             AbortLookup::NotFound => Ok("NOT_FOUND"),
             AbortLookup::AlreadyHandled => Ok("NO_OP"),
+            AbortLookup::CancelledBeforeDispatch => Ok("DONE"),
             AbortLookup::Active(session, seq) => {
                 let (ack, _) = session.cancel(seq, "client_abort").await?;
                 if ack.request_seq != seq {
@@ -476,5 +480,37 @@ mod tests {
         assert!(requests.claim_interrupt("image-a", "queued").is_none());
         drop(pending);
         assert!(requests.register("image-b", "queued").is_ok());
+    }
+
+    #[tokio::test]
+    async fn abort_respects_pre_registration_block_duration_and_pre_dispatch_state() {
+        let requests = SdapiRequests::new();
+
+        // Queued before dispatch: first abort returns "DONE", repeat returns "NO_OP".
+        let pre_dispatch = requests.register("img-1", "req-queued").unwrap();
+        assert_eq!(requests.abort("img-1", "req-queued", 30).await.unwrap(), "DONE");
+        assert_eq!(requests.abort("img-1", "req-queued", 30).await.unwrap(), "NO_OP");
+        drop(pre_dispatch);
+
+        // Pre-registration abort with block_duration > 0 rejects subsequent submission.
+        assert_eq!(requests.abort("img-1", "req-pre", 10).await.unwrap(), "NOT_FOUND");
+        assert!(matches!(
+            requests.register("img-1", "req-pre"),
+            Err(SupervisorError::Runtime(RuntimeError::RemoteError { ref code, .. })) if code == "cancelled"
+        ));
+
+        // block_duration = 0 must not insert a tombstone blocking a later submission.
+        assert_eq!(requests.abort("img-1", "req-unblocked", 0).await.unwrap(), "NOT_FOUND");
+        assert!(requests.register("img-1", "req-unblocked").is_ok());
+
+        // Expired tombstone allows re-registration.
+        {
+            let mut st = requests.state.lock().unwrap();
+            st.blocked_until.insert(
+                ("img-1".into(), "req-pre".into()),
+                Instant::now() - Duration::from_secs(1),
+            );
+        }
+        assert!(requests.register("img-1", "req-pre").is_ok());
     }
 }

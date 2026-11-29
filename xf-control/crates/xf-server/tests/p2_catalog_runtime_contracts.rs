@@ -336,6 +336,15 @@ async fn p2_all_catalog_runtime_and_request_contracts() {
     .await;
     assert_eq!(st_ver, StatusCode::OK, "launch by version: {body_ver}");
     assert_eq!(body_ver["model_uid"], "ver-llm");
+    let (st_insts, body_insts) = get_json(&app, "/v1/models/instances").await;
+    assert_eq!(st_insts, StatusCode::OK);
+    let ver_inst = body_insts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["model_uid"] == "ver-llm")
+        .expect("ver-llm in instances");
+    assert_eq!(ver_inst["model_version"], "qwen2.5-instruct--7B--pytorch--none");
 
     // 5. enable_virtual_env: false launch
     let (st_no_venv, body_no_venv) = post_json(
@@ -454,6 +463,27 @@ async fn p2_all_catalog_runtime_and_request_contracts() {
     .await;
     assert_eq!(st_miss_a, StatusCode::OK);
     assert_eq!(body_miss_a["msg"], "NOT_FOUND");
+
+    // Pre-registration abort with block_duration blocks subsequent submission for the same request_id (P1 #10).
+    let (st_pre_abort, body_pre_abort) = post_json(
+        &app,
+        "/v1/models/img-track/requests/req-p2-preblock/abort",
+        json!({ "block_duration": 10 }),
+    )
+    .await;
+    assert_eq!(st_pre_abort, StatusCode::OK);
+    assert_eq!(body_pre_abort["msg"], "NOT_FOUND");
+    let (st_blocked_submit, _) = post_json(
+        &app,
+        "/v1/images/generations",
+        json!({
+            "model": "img-track",
+            "prompt": "blocked before dispatch",
+            "request_id": "req-p2-preblock",
+        }),
+    )
+    .await;
+    assert_eq!(st_blocked_submit, StatusCode::CONFLICT);
 
     // 9. POST /v1/responses background: false vs true
     let (st_resp_ok, _) = post_json(

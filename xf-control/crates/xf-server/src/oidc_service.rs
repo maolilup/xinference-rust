@@ -368,3 +368,25 @@ fn verify_id_token(
         "ID token verification failed".into(),
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oidc_from_config_validates_only_when_auth_and_oidc_both_enabled() {
+        let incomplete = || OidcConfig {
+            enabled: true,
+            issuer: "https://idp.example".into(),
+            client_id: "".into(),
+            client_secret: "".into(),
+            redirect_uri: "".into(),
+        };
+        // With --no-auth (auth_enabled = false), incomplete OIDC config does not fail startup and stays disabled.
+        let disabled = OidcService::from_config(incomplete(), false).unwrap();
+        assert!(!disabled.is_enabled());
+
+        // With auth enabled and OIDC enabled, incomplete OIDC config must fail startup.
+        assert!(OidcService::from_config(incomplete(), true).is_err());
+    }
+}

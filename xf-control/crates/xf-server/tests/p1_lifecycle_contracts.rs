@@ -196,6 +196,30 @@ async fn p1_all_five_model_lifecycle_contracts() {
     assert_eq!(rep_cpu[0]["replica_uid"], "cpu-llm-0");
     assert_eq!(rep_cpu[0]["accelerators"], json!([]));
 
+    // 1b-2. Online scale omitting n_gpu inherits CPU-only constraint from cpu-llm (P1 #7).
+    let (st_cpu_scale, body_cpu_scale) = post_json(
+        &app,
+        "/v1/models/cpu-llm/replicas",
+        json!({ "replica": 1 }),
+    )
+    .await;
+    assert_eq!(st_cpu_scale, StatusCode::OK, "cpu scale: {body_cpu_scale}");
+    let (_, rep_cpu_scaled) = get_json(&app, "/v1/models/cpu-llm/replicas").await;
+    assert_eq!(rep_cpu_scaled.as_array().unwrap().len(), 2);
+    assert_eq!(rep_cpu_scaled[1]["accelerators"], json!([]));
+    let del_cpu_rep1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/v1/models/cpu-llm/replicas/1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_cpu_rep1.status(), StatusCode::OK);
+
     // 1c. Explicit gpu_idx slicing + custom replica_config[].replica_uid
     let (st_multi, _) = post_json(
         &app,
@@ -256,6 +280,30 @@ async fn p1_all_five_model_lifecycle_contracts() {
     let (st_del_1, body_del_1) = read_json(resp_del_1).await;
     assert_eq!(st_del_1, StatusCode::OK);
     assert_eq!(body_del_1["remaining_replicas"], 2);
+
+    // 2b. Online scale omitting n_gpu on a 2-replica gpu_idx=[0,1] model inherits 1 GPU/replica (P1 #7).
+    let (st_omitted_gpu, body_omitted_gpu) = post_json(
+        &app,
+        "/v1/models/multi-vllm/replicas",
+        json!({ "replica": 1 }),
+    )
+    .await;
+    assert_eq!(st_omitted_gpu, StatusCode::OK, "omitted gpu scale: {body_omitted_gpu}");
+    let (_, rep_omitted_gpu) = get_json(&app, "/v1/models/multi-vllm/replicas").await;
+    assert_eq!(rep_omitted_gpu.as_array().unwrap().len(), 3);
+    assert_eq!(rep_omitted_gpu[2]["gpu_idx"].as_array().unwrap().len(), 1);
+    let del_rep_omitted = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/v1/models/multi-vllm/replicas/{}", rep_omitted_gpu[2]["replica_id"]))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_rep_omitted.status(), StatusCode::OK);
 
     // Delete single replica cpu-llm -> remaining 0 removes model completely
     let resp_del_last = app
@@ -427,6 +475,213 @@ async fn p1_all_five_model_lifecycle_contracts() {
     let (st_cancelled_desc, _) = get_json(&app, "/v1/models/cancel-async-llm").await;
     assert_ne!(st_cancelled_desc, StatusCode::OK);
 
+    // 4b. Delayed LOADING async launch + can_cancel_launch + CANCELLED status preserved (P1 #6, P2 #8).
+    let (st_slow, _) = post_json(
+        &app,
+        "/v1/models?wait_ready=false",
+        json!({
+            "model_uid": "slow-cancel-llm",
+            "model_name": "qwen2.5-instruct",
+            "model_type": "LLM",
+            "model_engine": "vllm",
+            "mock_load_delay_ms": 4000,
+            "adapter_mode": "mock",
+            "require_xinference_v420": false
+        }),
+    )
+    .await;
+    assert_eq!(st_slow, StatusCode::OK);
+    let mut saw_loading_cancelable = false;
+    for _ in 0..80 {
+        let (_, instances) = get_json(&app, "/v1/models/instances").await;
+        if let Some(arr) = instances.as_array() {
+            if let Some(item) = arr.iter().find(|v| v["model_uid"] == "slow-cancel-llm") {
+                if item["status"] == "LOADING" && item["can_cancel_launch"] == true {
+                    saw_loading_cancelable = true;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(saw_loading_cancelable, "expected LOADING instance with can_cancel_launch=true");
+    let (st_slow_cancel, _) = post_json(&app, "/v1/models/slow-cancel-llm/cancel", json!({})).await;
+    assert_eq!(st_slow_cancel, StatusCode::OK);
+    assert_eq!(
+        state.supervisor.coordinator().get_progress("slow-cancel-llm").unwrap().status,
+        "CANCELLED"
+    );
+    let (st_slow_desc, _) = get_json(&app, "/v1/models/slow-cancel-llm").await;
+    assert_ne!(st_slow_desc, StatusCode::OK);
+
+    // 4c. Failed async launch retains ERROR instance + replica progress and supports DELETE (P2 #6, P2 #8).
+    let (st_err_launch, _) = post_json(
+        &app,
+        "/v1/models?wait_ready=false",
+        json!({
+            "model_uid": "err-async-llm",
+            "model_name": "qwen2.5-instruct",
+            "model_type": "LLM",
+            "model_engine": "vllm",
+            "enable_virtual_env": true,
+            "adapter_mode": "mock",
+            "require_xinference_v420": false,
+            "mock_load_fail": true
+        }),
+    )
+    .await;
+    assert_eq!(st_err_launch, StatusCode::OK);
+    let mut saw_err_inst = false;
+    for _ in 0..80 {
+        let (_, instances) = get_json(&app, "/v1/models/instances").await;
+        if let Some(arr) = instances.as_array() {
+            if let Some(item) = arr.iter().find(|v| v["model_uid"] == "err-async-llm") {
+                if item["status"] == "ERROR" {
+                    saw_err_inst = true;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(saw_err_inst, "expected failed async launch ERROR instance");
+    let (_, err_prog) = get_json(&app, "/v1/models/err-async-llm/progress").await;
+    assert_eq!(err_prog["stage"], "failed");
+    assert_eq!(err_prog["replicas"].as_array().unwrap().len(), 1);
+    let del_err = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/v1/models/err-async-llm")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_err.status(), StatusCode::OK);
+
+    // 4d. Delete mid-reload + recreate same UID prevents old reload clobbering new generation (P1 #4).
+    let (st_rel_del_launch, _) = post_json(
+        &app,
+        "/v1/models",
+        json!({
+            "model_uid": "reload-del-llm",
+            "model_name": "qwen2.5-instruct",
+            "model_type": "LLM",
+            "model_engine": "vllm",
+            "adapter_mode": "mock",
+            "require_xinference_v420": false
+        }),
+    )
+    .await;
+    assert_eq!(st_rel_del_launch, StatusCode::OK);
+    let (old_sess, _) = state.supervisor.pick_session("reload-del-llm", None).unwrap();
+    let drain_blocker = old_sess
+        .invoke_stream("sleep_cancellable", json!({ "duration_ms": 1500 }))
+        .await
+        .unwrap();
+    let (st_mid_reload, _) = post_json(
+        &app,
+        "/v1/models/reload-del-llm/reload",
+        json!({ "model_config": { "reasoning_content": true }, "drain_timeout": 5 }),
+    )
+    .await;
+    assert_eq!(st_mid_reload, StatusCode::ACCEPTED);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(drain_blocker);
+    let del_during_reload = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/v1/models/reload-del-llm")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_during_reload.status(), StatusCode::OK);
+    let (st_recreated, _) = post_json(
+        &app,
+        "/v1/models",
+        json!({
+            "model_uid": "reload-del-llm",
+            "model_name": "qwen2.5-instruct",
+            "model_type": "LLM",
+            "model_engine": "vllm",
+            "adapter_mode": "mock",
+            "require_xinference_v420": false
+        }),
+    )
+    .await;
+    assert_eq!(st_recreated, StatusCode::OK);
+    let (_, recreated_reps) = get_json(&app, "/v1/models/reload-del-llm/replicas").await;
+    let recreated_pid = recreated_reps[0]["pid"].as_u64().unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_, recreated_reps_after) = get_json(&app, "/v1/models/reload-del-llm/replicas").await;
+    assert_eq!(recreated_reps_after[0]["pid"].as_u64().unwrap(), recreated_pid);
+
+    // 4e. Generation replacement honors >5s drain_timeout instead of truncating old streams (P1 #8).
+    let (st_drain_launch, _) = post_json(
+        &app,
+        "/v1/models",
+        json!({
+            "model_uid": "drain-llm",
+            "model_name": "qwen2.5-instruct",
+            "model_type": "LLM",
+            "model_engine": "vllm",
+            "adapter_mode": "mock",
+            "require_xinference_v420": false
+        }),
+    )
+    .await;
+    assert_eq!(st_drain_launch, StatusCode::OK);
+    let (drain_sess, _) = state.supervisor.pick_session("drain-llm", None).unwrap();
+    let mut long_stream = drain_sess
+        .invoke_stream("sleep_cancellable", json!({ "duration_ms": 5300 }))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (st_drain_reload, _) = post_json(
+        &app,
+        "/v1/models/drain-llm/reload",
+        json!({ "model_config": { "max_num_seqs": 64 }, "drain_timeout": 12 }),
+    )
+    .await;
+    assert_eq!(st_drain_reload, StatusCode::ACCEPTED);
+    // New traffic succeeds on replacement replica while 5.3s stream still drains on old replica.
+    let mut switched = false;
+    for _ in 0..80 {
+        let (_, st) = get_json(&app, "/v1/models/drain-llm/reload").await;
+        if st["status"] == "ready" {
+            switched = true;
+            break;
+        }
+        if matches!(
+            post_json(
+                &app,
+                "/v1/chat/completions",
+                json!({ "model": "drain-llm", "messages": [{"role": "user", "content": "hi"}] }),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        ) {
+            // Confirm old stream finishes un-truncated (> 5s)!
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut long_end = Value::Null;
+    while let Ok(Some(ev)) = long_stream.next_event_timeout(Duration::from_secs(10)).await {
+        if let xf_runtime::StreamEvent::End(v) = ev {
+            long_end = v;
+            break;
+        }
+    }
+    assert_eq!(long_end["slept_ms"], 5300, "long stream must finish without 5s cutoff: {long_end}, switched={switched}");
+
     state.supervisor.shutdown_all().await;
 
     // 5. P1 Autostart Scheduler: restart with persisted enabled & disabled rows
@@ -493,6 +748,81 @@ async fn p1_all_five_model_lifecycle_contracts() {
     let (st_auto_list, auto_list) = get_json(&app2, "/v1/autostart/models").await;
     assert_eq!(st_auto_list, StatusCode::OK);
     assert_eq!(auto_list["models"][0]["state"]["status"], "active");
+
+    // 5b. Updating autostart config after retry exhaustion clears retry count & triggers immediately (P2 #5).
+    let (st_fail_seed, _) = post_json(
+        &app2,
+        "/v1/autostart/models",
+        json!({
+            "enabled": true,
+            "priority": 30,
+            "max_retries": 1,
+            "retry_interval_seconds": 1,
+            "model_name": "nonexistent-autostart-model",
+            "model_uid": "auto-retry-reset",
+            "launch": {
+                "model_name": "nonexistent-autostart-model",
+                "model_uid": "auto-retry-reset",
+                "model_type": "LLM",
+                "adapter_mode": "mock",
+                "require_xinference_v420": false,
+                "mock_load_fail": true
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_fail_seed, StatusCode::OK);
+    let mut exhausted = false;
+    for _ in 0..80 {
+        let (_, list_now) = get_json(&app2, "/v1/autostart/models").await;
+        if let Some(entry) = list_now["models"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|m| m["launch"]["model_uid"] == "auto-retry-reset"))
+        {
+            if entry["state"]["status"] == "error"
+                && entry["state"]["attempts"].as_u64().unwrap_or(0) >= 1
+                && entry["state"]["message"] == "Autostart retry limit reached."
+            {
+                exhausted = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(exhausted, "autostart entry did not exhaust retries into failed");
+
+    let (st_fix_save, _) = post_json(
+        &app2,
+        "/v1/autostart/models",
+        json!({
+            "enabled": true,
+            "priority": 30,
+            "max_retries": 1,
+            "retry_interval_seconds": 1,
+            "model_name": "qwen2.5-instruct",
+            "model_uid": "auto-retry-reset",
+            "launch": {
+                "model_name": "qwen2.5-instruct",
+                "model_uid": "auto-retry-reset",
+                "model_type": "LLM",
+                "model_engine": "vllm",
+                "adapter_mode": "mock",
+                "require_xinference_v420": false
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_fix_save, StatusCode::OK);
+    let mut reset_ready = false;
+    for _ in 0..80 {
+        let (st, _) = get_json(&app2, "/v1/models/auto-retry-reset").await;
+        if st == StatusCode::OK {
+            reset_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(reset_ready, "saving updated autostart config did not clear retry limit without restart");
 
     state2.supervisor.shutdown_all().await;
 }

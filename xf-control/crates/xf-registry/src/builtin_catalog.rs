@@ -241,3 +241,97 @@ fn parse_chunk(tasks: &[(ModelType, PathBuf)]) -> Result<Vec<CatalogEntry>, Regi
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Barrier};
+
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn valid_llm_entry(name: &str) -> Value {
+        json!({
+            "version": 2,
+            "context_length": 4096,
+            "model_name": name,
+            "model_lang": ["en"],
+            "model_ability": ["generate", "chat"],
+            "model_family": "qwen2.5",
+            "model_specs": [{
+                "model_format": "pytorch",
+                "model_size_in_billions": 7,
+                "quantization": "none",
+                "model_hub": "huggingface",
+                "model_id": format!("org/{name}")
+            }]
+        })
+    }
+
+    #[test]
+    fn concurrent_publish_preserves_both_models_and_invalid_schema_preserves_prior_catalog() {
+        let dir = tempdir().unwrap();
+        let packaged = dir.path().join("packaged");
+        let downloaded = dir.path().join("downloaded");
+        fs::create_dir_all(packaged.join("llm").join("models")).unwrap();
+
+        let (catalog, _) = BuiltinCatalog::load(packaged, downloaded.clone()).unwrap();
+        let catalog = Arc::new(catalog);
+        let barrier = Arc::new(Barrier::new(2));
+
+        let c1 = catalog.clone();
+        let b1 = barrier.clone();
+        let h1 = thread::spawn(move || {
+            b1.wait();
+            c1.publish(
+                ModelType::Llm,
+                valid_llm_entry("concurrent-alpha"),
+                Some("concurrent-alpha"),
+            )
+        });
+        let c2 = catalog.clone();
+        let b2 = barrier.clone();
+        let h2 = thread::spawn(move || {
+            b2.wait();
+            c2.publish(
+                ModelType::Llm,
+                valid_llm_entry("concurrent-beta"),
+                Some("concurrent-beta"),
+            )
+        });
+        h1.join().unwrap().unwrap();
+        h2.join().unwrap().unwrap();
+
+        let names: Vec<String> = catalog
+            .entries()
+            .iter()
+            .map(|e| e.model_name.clone())
+            .collect();
+        assert!(names.contains(&"concurrent-alpha".to_string()));
+        assert!(names.contains(&"concurrent-beta".to_string()));
+
+        let on_disk_before = fs::read_to_string(downloaded_catalog_path(&downloaded, ModelType::Llm)).unwrap();
+        let disk_rows: Vec<Value> = serde_json::from_str(&on_disk_before).unwrap();
+        assert_eq!(disk_rows.len(), 2);
+
+        // Invalid schema update (empty model_ability / unsupported format) must fail and leave both intact.
+        let invalid = json!({
+            "version": 2,
+            "context_length": 4096,
+            "model_name": "concurrent-alpha",
+            "model_lang": ["en"],
+            "model_ability": [],
+            "model_family": "qwen2.5",
+            "model_specs": []
+        });
+        assert!(matches!(
+            catalog.publish(ModelType::Llm, invalid, Some("concurrent-alpha")),
+            Err(RegistryError::UpstreamFetch(_))
+        ));
+
+        let on_disk_after = fs::read_to_string(downloaded_catalog_path(&downloaded, ModelType::Llm)).unwrap();
+        assert_eq!(on_disk_after, on_disk_before);
+        assert_eq!(catalog.entries().len(), 2);
+    }
+}

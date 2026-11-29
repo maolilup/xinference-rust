@@ -963,6 +963,86 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
         reqwest::StatusCode::OK
     );
 
+    // Realtime client IP allowlist must also enforce 403 when --no-auth (auth_enabled = false) (P2 #3).
+    let no_auth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let no_auth_addr = no_auth_listener.local_addr().unwrap();
+    let mut no_auth_cfg = AuthRuntimeConfig::from_env(false);
+    no_auth_cfg.trusted_proxies.insert("127.0.0.1".into());
+    let no_auth_paths = ResolvedStatePaths::resolve(&dir.path().join("no_auth"), catalog_dir(), None, None);
+    let no_auth_facade = AuthFacade::open(&no_auth_paths, no_auth_cfg).unwrap();
+    let no_auth_settings = Arc::new(SystemSettingsStore::open(&no_auth_paths.system_settings_file).unwrap());
+    let no_auth_history = Arc::new(LaunchHistoryStore::open(&no_auth_paths.launch_history_db).unwrap());
+    let no_auth_sup = Arc::new(
+        ReplicaSupervisor::new(
+            AbiBaseConfig::from_env(PathBuf::from(WORKSPACE_ROOT).join("python")),
+            IpcRuntimeConfig::default(),
+            no_auth_paths.xinference_home.clone(),
+            None,
+            no_auth_paths.writable_cache_dir.clone(),
+            no_auth_paths.writable_virtualenv_dir.clone(),
+            None,
+        ),
+    );
+    let no_auth_ops = OpsService::open(
+        &no_auth_paths,
+        &no_auth_addr.to_string(),
+        CONTRACT_VERSION,
+        no_auth_settings.clone(),
+        no_auth_sup.clone(),
+    )
+    .unwrap();
+    let no_auth_state = Arc::new(AppState {
+        paths: no_auth_paths.clone(),
+        auth: no_auth_facade,
+        favorites: FavoritesStore::open(&no_auth_paths.auth_db).unwrap(),
+        history: no_auth_history.clone(),
+        settings: no_auth_settings,
+        monitor_config: Arc::new(MonitorConfigStore::open(&no_auth_paths.monitor_config_db).unwrap()),
+        metrics: MetricsRegistry::new(),
+        ops: no_auth_ops,
+        oidc: OidcService::new(),
+        benchmarks: BenchmarkService::open(no_auth_paths.benchmark_dir(), None).unwrap(),
+        registry: RegistryFacade::load(&no_auth_paths).unwrap(),
+        supervisor: no_auth_sup.clone(),
+        autostart: Arc::new(AutostartScheduler::new(no_auth_sup, no_auth_history)),
+        downloads: Arc::new(
+            DownloadManager::open(
+                &no_auth_paths.download_tasks_db,
+                &no_auth_paths.writable_cache_dir,
+                &no_auth_addr.to_string(),
+            )
+            .unwrap(),
+        ),
+        maintenance: Arc::new(MaintenanceService::new(
+            no_auth_paths.writable_virtualenv_dir.clone(),
+            None,
+            no_auth_paths.writable_cache_dir.clone(),
+            None,
+            no_auth_paths.xinference_home.clone(),
+            no_auth_addr.to_string(),
+        )),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
+        started_at: Instant::now(),
+        bind_addr: no_auth_addr.to_string(),
+    });
+    let no_auth_srv = tokio::spawn(async move {
+        let _ = axum::serve(no_auth_listener, build_router(no_auth_state)).await;
+    });
+    let mut no_auth_ip_req = format!("ws://{no_auth_addr}/v1/models/p4-audio/realtime")
+        .into_client_request()
+        .unwrap();
+    no_auth_ip_req
+        .headers_mut()
+        .insert("Origin", "https://allowed.example".parse().unwrap());
+    no_auth_ip_req
+        .headers_mut()
+        .insert("X-Forwarded-For", "198.51.100.20".parse().unwrap());
+    match tokio_tungstenite::connect_async(no_auth_ip_req).await {
+        Err(tungstenite::Error::Http(resp)) => assert_eq!(resp.status().as_u16(), 403),
+        other => panic!("expected 403 Forbidden under --no-auth for disallowed IP, got: {other:?}"),
+    }
+    no_auth_srv.abort();
+
     benchmarks.close().await;
     downloads.shutdown_all();
     supervisor.shutdown_all().await;
