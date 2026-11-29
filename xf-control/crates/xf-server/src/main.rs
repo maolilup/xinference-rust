@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -32,6 +32,7 @@ use xf_server::{
     build_router, AppState, BenchmarkService, MetricsRegistry, OidcService, OpsService,
 };
 
+mod startup_defaults;
 mod state_cli;
 mod stop_write_guard;
 
@@ -54,11 +55,15 @@ struct CliArgs {
     #[command(subcommand)]
     command: Option<ServerCommand>,
 
-    #[arg(long, env = "XINFERENCE_HOST", default_value = "127.0.0.1")]
+    #[arg(long, short = 'H', env = "XINFERENCE_HOST", default_value = "127.0.0.1")]
     host: String,
 
-    #[arg(long, env = "XINFERENCE_PORT", default_value_t = 19997)]
+    #[arg(long, short = 'p', env = "XINFERENCE_PORT", default_value_t = 9997)]
     port: u16,
+
+    /// Logger level matching `xinference-local --log-level` (DEBUG/INFO/WARNING/ERROR/CRITICAL).
+    #[arg(long, env = "XINFERENCE_LOG_LEVEL", default_value = "INFO")]
+    log_level: String,
 
     /// Isolated XINFERENCE_HOME for auth DB, secrets, launch history, settings, and custom models.
     #[arg(long, env = "XINFERENCE_HOME")]
@@ -121,20 +126,54 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run_server(args: CliArgs) -> anyhow::Result<()> {
+    let fallback_filter = match args.log_level.trim().to_ascii_lowercase().as_str() {
+        "warning" => "warn".to_string(),
+        "critical" => "error".to_string(),
+        other if !other.is_empty() => other.to_string(),
+        _ => "info".to_string(),
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&fallback_filter)),
         )
         .init();
 
-    let xinference_home = args.xinference_home.clone().ok_or_else(|| {
-        anyhow::anyhow!("--xinference-home (or XINFERENCE_HOME) is required in server mode")
-    })?;
-    let model_dir = args.model_dir.clone().ok_or_else(|| {
-        anyhow::anyhow!("--model-dir (or XINFERENCE_MODEL_CATALOG_DIR) is required in server mode")
-    })?;
-    let bind_addr = format!("{}:{}", args.host, args.port);
-    let auth_cfg = AuthRuntimeConfig::from_env(!args.no_auth);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+
+    let xinference_home = startup_defaults::resolve_xinference_home(args.xinference_home)?;
+    let fallback_venv = startup_defaults::discover_fallback_venv(
+        args.fallback_venv,
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+    );
+    let model_dir = startup_defaults::resolve_model_dir(
+        args.model_dir,
+        fallback_venv.as_deref(),
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+    )?;
+    let frontend_dist = startup_defaults::resolve_frontend_dist(
+        args.frontend_dist,
+        fallback_venv.as_deref(),
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+    );
+    let adapter_parent = startup_defaults::resolve_adapter_dir(
+        args.adapter_dir,
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+    );
+
+    let addr = tokio::net::lookup_host((args.host.as_str(), args.port))
+        .await?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("No listen address found for {}", args.host))?;
+    let auth_enabled =
+        !args.no_auth && startup_defaults::parse_env_bool("XINFERENCE_AUTH_ADVANCED", true)?;
+    let auth_cfg = AuthRuntimeConfig::from_env(auth_enabled);
     let oidc = OidcService::from_config(OidcConfig::from_env(), auth_cfg.auth_enabled)?;
 
     if args.hosted {
@@ -142,7 +181,7 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
             &xinference_home,
             &model_dir,
             args.cache_dir.clone(),
-            args.frontend_dist.clone(),
+            frontend_dist.clone(),
         );
         let exe_path = std::env::current_exe()?;
         let child_args: Vec<String> = std::env::args()
@@ -152,7 +191,7 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
         return run_hosted_supervisor(HostedLaunchConfig {
             exe_path,
             child_args,
-            bind_addr,
+            bind_addr: addr.to_string(),
             system_settings_file: paths.system_settings_file,
             upgrade_target: HostedUpgradeTarget::from_env()?,
         })
@@ -164,9 +203,13 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
         &xinference_home,
         &model_dir,
         args.cache_dir.clone(),
-        args.frontend_dist,
+        frontend_dist,
     );
     let _server_lock = stop_write_guard::ensure_clean_startup_state(&paths)?;
+    // Fail on an occupied port before opening databases or starting model autostart.
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let addr = listener.local_addr()?;
+    let bind_addr = addr.to_string();
     let auth = AuthFacade::open(&paths, auth_cfg)?;
     if auth.config().auth_enabled {
         if let Some(setup_token) = auth.setup_token()? {
@@ -191,12 +234,8 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
         stats.load_elapsed_ms
     );
 
-    let addr: SocketAddr = bind_addr.parse()?;
-
-    let adapter_parent = args
-        .adapter_dir
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python"));
-    let abi_config = AbiBaseConfig::from_env(adapter_parent);
+    let mut abi_config = AbiBaseConfig::from_env(adapter_parent);
+    startup_defaults::enrich_abi_config_from_venv(&mut abi_config, fallback_venv.as_deref());
     let mut ipc_config = IpcRuntimeConfig::default();
     ipc_config.max_in_flight = args.max_in_flight.max(1);
     let local_worker = Arc::new(LocalWorker::new(
@@ -216,14 +255,14 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
             paths.cache_dir.clone(),
             paths.writable_cache_dir.clone(),
             paths.writable_virtualenv_dir.clone(),
-            args.fallback_venv.clone(),
+            fallback_venv.clone(),
         )
         .with_system_settings(settings.clone())
         .with_local_worker(local_worker),
     );
 
     let worker_cfg = DownloadWorkerConfig::from_server_paths(
-        args.fallback_venv.as_deref(),
+        fallback_venv.as_deref(),
         abi_config.clone(),
         paths.xinference_home.clone(),
         std::env::var_os("XF_DOWNLOAD_MIRROR_DIR").map(PathBuf::from),
@@ -254,7 +293,7 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
         supervisor.clone(),
     )
     .map_err(|e| anyhow::anyhow!("Failed initializing ops service: {e:?}"))?;
-    let benchmarks = BenchmarkService::open(paths.benchmark_dir(), args.fallback_venv.clone())
+    let benchmarks = BenchmarkService::open(paths.benchmark_dir(), fallback_venv.clone())
         .map_err(|e| anyhow::anyhow!("Failed initializing benchmark service: {e:?}"))?;
 
     let autostart = Arc::new(AutostartScheduler::new(supervisor.clone(), history.clone()));
@@ -285,7 +324,6 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
     });
 
     let app = build_router(state);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(
         "xf-server listening on http://{} (startup {} ms)",
         addr,
@@ -394,5 +432,33 @@ async fn wait_for_shutdown(mut shutdown_rx: watch::Receiver<bool>) {
         _ = shutdown_rx.wait_for(|&v| v) => {
             tracing::info!("Received shutdown signal, shutting down xf-server");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_zero_args_and_upstream_short_flags_match_xinference_local() {
+        let default_args = CliArgs::try_parse_from(["xf-server"]).unwrap();
+        assert!(default_args.command.is_none());
+        assert_eq!(default_args.host, "127.0.0.1");
+        assert_eq!(default_args.port, 9997);
+        assert_eq!(default_args.log_level, "INFO");
+
+        let custom = CliArgs::try_parse_from([
+            "xf-server",
+            "-H",
+            "0.0.0.0",
+            "-p",
+            "19997",
+            "--log-level",
+            "DEBUG",
+        ])
+        .unwrap();
+        assert_eq!(custom.host, "0.0.0.0");
+        assert_eq!(custom.port, 19997);
+        assert_eq!(custom.log_level, "DEBUG");
     }
 }

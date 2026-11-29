@@ -106,29 +106,28 @@ cargo build --manifest-path xf-control/Cargo.toml --release --bin xf-server
 
 ### 2. 启动
 
-```powershell
-# 指向现有的模型虚拟环境和 v4.2.0 基础 site-packages（只读使用）
-$env:XINFERENCE_VIRTUAL_ENV_DIR = "D:\xinference\virtualenv\v4"
-$env:XINFERENCE_ABI_BASE_312    = "D:\path\to\v420-venv\Lib\site-packages"
+从本分支构建后，激活装有 Xinference `v4.2.0` 的 Python 虚拟环境即可直接启动。默认监听 `127.0.0.1:9997`，数据目录为 `~/.xinference`。
 
-.\xf-control\target\release\xf-server.exe `
-  --host 127.0.0.1 `
-  --port 19997 `
-  --xinference-home "D:\xinference-rust-home" `
-  --model-dir ".\xinference\model" `
-  --cache-dir "D:\xinference\cache\v2" `
-  --adapter-dir ".\xf-control\python" `
-  --frontend-dist ".\xinference\ui\web\dist"
+```powershell
+# 直接启动（自动读取当前激活的 VIRTUAL_ENV、模型目录与前端资源）
+.\xf-control\target\release\xf-server.exe
+
+# 与现有服务并行验证时，使用独立目录和端口
+.\xf-control\target\release\xf-server.exe -H 127.0.0.1 -p 19997 --xinference-home "$PWD\xf-test-state" --log-level INFO
 ```
 
-- 需要支持接口触发服务自重启时，加上 `--hosted`。
-- 查看二进制对应的代码提交：`xf-server.exe build-info`。
+常用可选参数与环境变量：
+- 使用本次构建的二进制时，解压的发行包可直接运行 `.\xf-server.exe`，程序会发现同目录的 `model`、`python` 和 `web-dist`。`-H`、`-p`、`--log-level` 与上游 `xinference-local` 对应。
+- `--xinference-home` / `XINFERENCE_HOME`：指定数据根目录（默认 `~/.xinference`）。
+- `--fallback-venv <VENV_DIR>`：未在当前终端激活虚拟环境时，显式指定你的 Xinference `v4.2.0` Python 环境；程序会自动读取其 Python ABI 底座。
+- `--cache-dir <EXISTING_CACHE_V2_DIR>` 与 `XINFERENCE_VIRTUAL_ENV_DIR=<EXISTING_V4_VENV_DIR>`：只读复用已有 Xinference 权重缓存或 `v4` 模型虚拟环境（不写入原目录）。
+- `--hosted`：启用受管子进程自重启；`xf-server.exe build-info` 查看产物提交信息。
 - 切换前备份与恢复：
 
 ```powershell
-xf-server.exe state snapshot --xinference-home <HOME> --model-dir <MODEL_DIR> --output <SNAPSHOT_DIR> --check-stopped-addr 127.0.0.1:9997
-xf-server.exe state verify   --snapshot-dir <SNAPSHOT_DIR>
-xf-server.exe state restore  --xinference-home <HOME> --model-dir <MODEL_DIR> --snapshot-dir <SNAPSHOT_DIR> --check-stopped-addr 127.0.0.1:9997
+xf-server.exe state snapshot --xinference-home <HOME> --snapshot-dir <SNAPSHOT_DIR> --check-stopped-addr 127.0.0.1:9997
+xf-server.exe state verify   --xinference-home <HOME> --snapshot-dir <SNAPSHOT_DIR>
+xf-server.exe state restore  --xinference-home <HOME> --snapshot-dir <SNAPSHOT_DIR> --check-stopped-addr 127.0.0.1:9997
 ```
 
 ## 协议

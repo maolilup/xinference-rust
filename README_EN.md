@@ -106,29 +106,28 @@ cargo build --manifest-path xf-control/Cargo.toml --release --bin xf-server
 
 ### 2. Run
 
-```powershell
-# Point to existing model virtualenvs and v4.2.0 base site-packages (read-only)
-$env:XINFERENCE_VIRTUAL_ENV_DIR = "D:\xinference\virtualenv\v4"
-$env:XINFERENCE_ABI_BASE_312    = "D:\path\to\v420-venv\Lib\site-packages"
+After building from this branch, activate your Xinference `v4.2.0` Python virtual environment and start with a single command. The default address is `127.0.0.1:9997` and the default state root is `~/.xinference`.
 
-.\xf-control\target\release\xf-server.exe `
-  --host 127.0.0.1 `
-  --port 19997 `
-  --xinference-home "D:\xinference-rust-home" `
-  --model-dir ".\xinference\model" `
-  --cache-dir "D:\xinference\cache\v2" `
-  --adapter-dir ".\xf-control\python" `
-  --frontend-dist ".\xinference\ui\web\dist"
+```powershell
+# Start directly (auto-discovers active VIRTUAL_ENV, model catalog, and static Web UI)
+.\xf-control\target\release\xf-server.exe
+
+# Use a separate state root and port when validating alongside an existing service
+.\xf-control\target\release\xf-server.exe -H 127.0.0.1 -p 19997 --xinference-home "$PWD\xf-test-state" --log-level INFO
 ```
 
-- Pass `--hosted` if you want API-triggered self-relaunch enabled.
-- Check the binary commit info: `xf-server.exe build-info`.
+Optional overrides:
+- With the binary built from this branch, run `.\xf-server.exe` from the extracted bundle. It discovers the bundled `model`, `python`, and `web-dist` directories. The `-H`, `-p`, and `--log-level` flags match `xinference-local`.
+- `--xinference-home` / `XINFERENCE_HOME`: custom state root (defaults to `~/.xinference`).
+- `--fallback-venv <VENV_DIR>`: point to your Xinference `v4.2.0` Python environment when no `VIRTUAL_ENV` is active; its base `site-packages` ABI is picked up automatically.
+- `--cache-dir <EXISTING_CACHE_V2_DIR>` and `XINFERENCE_VIRTUAL_ENV_DIR=<EXISTING_V4_VENV_DIR>`: reuse existing model caches or `v4` virtualenvs in read-only mode (zero writes to those directories).
+- `--hosted`: enable API-triggered self-relaunch; `xf-server.exe build-info` prints binary commit info.
 - Back up or restore state before switching over:
 
 ```powershell
-xf-server.exe state snapshot --xinference-home <HOME> --model-dir <MODEL_DIR> --output <SNAPSHOT_DIR> --check-stopped-addr 127.0.0.1:9997
-xf-server.exe state verify   --snapshot-dir <SNAPSHOT_DIR>
-xf-server.exe state restore  --xinference-home <HOME> --model-dir <MODEL_DIR> --snapshot-dir <SNAPSHOT_DIR> --check-stopped-addr 127.0.0.1:9997
+xf-server.exe state snapshot --xinference-home <HOME> --snapshot-dir <SNAPSHOT_DIR> --check-stopped-addr 127.0.0.1:9997
+xf-server.exe state verify   --xinference-home <HOME> --snapshot-dir <SNAPSHOT_DIR>
+xf-server.exe state restore  --xinference-home <HOME> --snapshot-dir <SNAPSHOT_DIR> --check-stopped-addr 127.0.0.1:9997
 ```
 
 ## License
