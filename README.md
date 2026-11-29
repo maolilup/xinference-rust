@@ -1,226 +1,136 @@
-<div align="center">
-<img src="./assets/xorbits-logo.png" width="180px" alt="xorbits" />
+# Xinference Rust Control Plane
 
-# Xorbits Inference: Model Serving Made Easy 🤖
+[简体中文](./README.md) · [English](./README_EN.md)
 
-<p align="center">
-  <a href="https://xinference.co">Xinference Enterprise</a> ·
-  <a href="https://inference.readthedocs.io/en/latest/getting_started/installation.html#installation">Self-hosting</a> ·
-  <a href="https://inference.readthedocs.io/">Documentation</a>
-</p>
+基于上游 [Xorbits Inference (Xinference) `v4.2.0`](https://github.com/xorbitsai/inference)（`02e362e3`）的单机控制平面 Rust 重写版本，主要面向 Windows 本地部署。
 
-[![PyPI Latest Release](https://img.shields.io/pypi/v/xinference.svg?style=for-the-badge)](https://pypi.org/project/xinference/)
-[![License](https://img.shields.io/pypi/l/xinference.svg?style=for-the-badge)](https://github.com/xorbitsai/inference/blob/main/LICENSE)
-[![Build Status](https://img.shields.io/github/actions/workflow/status/xorbitsai/inference/python.yaml?branch=main&style=for-the-badge&label=GITHUB%20ACTIONS&logo=github)](https://actions-badge.atrox.dev/xorbitsai/inference/goto?ref=main)
-[![Docker Pulls](https://img.shields.io/docker/pulls/xprobe/xinference?style=for-the-badge&logo=docker)](https://hub.docker.com/r/xprobe/xinference)
-[![Discord](https://img.shields.io/badge/join_Discord-5462eb.svg?logo=discord&style=for-the-badge&logoColor=%23f5f5f5)](https://discord.gg/Xw9tszSkr5)
-[![Telegram](https://img.shields.io/badge/join_Telegram-26A5E4.svg?logo=telegram&style=for-the-badge&logoColor=white)](https://t.me/+nCNpwmySwk9iYmI1)
-[![Twitter](https://img.shields.io/twitter/follow/xorbitsio?logo=x&style=for-the-badge)](https://twitter.com/xorbitsio)
+这个项目没有额外加新功能，目标很单纯：**尽量 1:1 兼容原版 v4.2.0 的单机接口、Web UI、Python SDK 和本地数据**，把原来常驻后台的 Python 控制平面换成 Rust，解决单机使用时的几个痛点：启动慢、空载占内存高、卸载模型慢、偶尔残留子进程。
 
-<p align="center">
-  <a href="./README.md"><img alt="English" src="https://img.shields.io/badge/English-454545?style=for-the-badge"></a>
-  <a href="./READMES/README_ja_JP.md"><img alt="日本語" src="https://img.shields.io/badge/日本語-d9d9d9?style=for-the-badge"></a>
-  <a href="./READMES/README_ko.md"><img alt="한국어" src="https://img.shields.io/badge/한국어-d9d9d9?style=for-the-badge"></a>
-  <a href="./READMES/README_de.md"><img alt="Deutsch" src="https://img.shields.io/badge/Deutsch-d9d9d9?style=for-the-badge"></a>
-  <a href="./READMES/README_fr.md"><img alt="Français" src="https://img.shields.io/badge/Français-d9d9d9?style=for-the-badge"></a>
-  <br>
-  <a href="./READMES/README_es.md"><img alt="Español" src="https://img.shields.io/badge/Español-d9d9d9?style=for-the-badge"></a>
-  <a href="./READMES/README_it.md"><img alt="Italiano" src="https://img.shields.io/badge/Italiano-d9d9d9?style=for-the-badge"></a>
-  <a href="./READMES/README_pt_BR.md"><img alt="Português" src="https://img.shields.io/badge/Português-d9d9d9?style=for-the-badge"></a>
-  <a href="./READMES/README_zh_TW.md"><img alt="繁體中文" src="https://img.shields.io/badge/繁體中文-d9d9d9?style=for-the-badge"></a>
-  <a href="./READMES/README_zh_CN.md"><img alt="简体中文" src="https://img.shields.io/badge/简体中文-d9d9d9?style=for-the-badge"></a>
-</p>
-</div>
-<br />
+## 和原版 Xinference v4.2.0 的区别
 
+### 主要改动
 
-Xorbits Inference(Xinference) is a powerful and versatile library designed to serve language, 
-speech recognition, and multimodal models. With Xorbits Inference, you can effortlessly deploy 
-and serve your or state-of-the-art built-in models using just a single command. Whether you are a 
-researcher, developer, or data scientist, Xorbits Inference empowers you to unleash the full 
-potential of cutting-edge AI models.
+- **控制平面改用 Rust**：API 网关、鉴权、模型目录、配置存储、下载任务管理和前端静态页面托管都由单个 Rust 程序（`xf-server`）负责。没有加载模型时，后台不常驻 Python 进程，也不再启动 Xoscar。
+- **推理继续复用原版模型生态**：加载模型时再按需拉起对应的 Python 模型进程，直接跑原版 Xinference 的模型实现。Rust 和模型进程之间用本地 TCP 通信（数据和取消信号分开传，避免流式输出慢时取消卡住），Python 适配层只用标准库，不需要往各个模型的虚拟环境里额外装依赖。
+- **Windows 子进程清理更彻底**：每个模型对应的进程树交给 Windows Job Object 管理，卸载模型或服务退出时会把相关子进程一起清掉，避免残留。同时支持只重启本机 Worker 而不中断已经加载的模型。
+- **缓存与虚拟环境隔离**：可以直接只读复用你原来 Xinference 的模型缓存和 `v4` 虚拟环境，新下载的权重和新创建的虚拟环境写入独立目录，不污染原有目录；首次启动找不到模型环境时，支持自动用 `uv` 创建。
+- **同副本并发取消与权限收敛**：同一模型副本同时处理多个请求时，取消其中一个不会误伤另一个；接口不再允许客户端自己传入 Python 解释器路径或内部调试开关。
+- **内置备份与回退命令**：提供 `xf-server state snapshot / verify / restore` 命令，升级切换前可以先备份鉴权库、历史记录、配置和自定义模型，也实测过和原版 `v4.2.0` 之间互相切换与恢复。
 
-<div align="center">
-<i><a href="https://discord.gg/Xw9tszSkr5">👉 Join our Discord community!</a> · <a href="https://t.me/+nCNpwmySwk9iYmI1">Join our Telegram group!</a></i>
-</div>
+### 单机兼容范围
 
-## 🔥 Hot Topics
-### Framework Enhancements
-- Xinference 4.0.0 is available with multi-engine Xavier, heterogeneous P/D, and runtime model reconfiguration: [Release Notes](https://github.com/xorbitsai/inference/releases/tag/v4.0.0)
-- Agent-native Serving: Xinference integrates with [Xagent](https://github.com/xorbitsai/xagent) to enable dynamic planning, tool use, and autonomous multi-step reasoning — moving beyond static pipelines.
-- Auto batch: Multiple concurrent requests are automatically batched, significantly improving throughput: [#4197](https://github.com/xorbitsai/inference/pull/4197)
-- [Xllamacpp](https://github.com/xorbitsai/xllamacpp): New llama.cpp Python binding, maintained by Xinference team, supports continuous batching and is more production-ready.: [#2997](https://github.com/xorbitsai/inference/pull/2997)
-- Distributed inference: running models across workers: [#2877](https://github.com/xorbitsai/inference/pull/2877)
-- VLLM enhancement: Shared KV cache across multiple replicas: [#2732](https://github.com/xorbitsai/inference/pull/2732)
-### New Models
-- Built-in support for [FLUX 3 Image Klein](https://huggingface.co/black-forest-labs/flux-3-image-klein): [#5792](https://github.com/xorbitsai/inference/pull/5792)
-- Built-in support for FIBO 2.0 series ([Dev](https://huggingface.co/briaai/Fibo-2.0-dev), [Edit Turbo](https://huggingface.co/briaai/Fibo-2.0-edit-turbo)): [#5790](https://github.com/xorbitsai/inference/pull/5790)
-- Built-in support for Ming-3.0 TTS series ([Tiny](https://huggingface.co/inclusionAI/Ming-3.0-tts-tiny), [0.5B](https://huggingface.co/inclusionAI/Ming-3.0-tts-0.5B)): [#5788](https://github.com/xorbitsai/inference/pull/5788)
-- Built-in support for [Xiaomi-OCR-0](https://huggingface.co/SeerRay-Lab/Xiaomi-OCR-0): [#5764](https://github.com/xorbitsai/inference/pull/5764)
-- Built-in support for [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT): [#5755](https://github.com/xorbitsai/inference/pull/5755)
-- Built-in support for [DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017): [#5753](https://github.com/xorbitsai/inference/pull/5753)
-- Built-in support for Iris-3B series ([Base](https://huggingface.co/speridlabs/iris-3b), [Turbo](https://huggingface.co/speridlabs/iris-3b/tree/main/turbo)): [#5686](https://github.com/xorbitsai/inference/pull/5686)
-- Built-in support for MiniCPM-V-4.7 series ([1B](https://huggingface.co/openbmb/MiniCPM-V-4.7-1B), [35B-A3B](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B)): [#5676](https://github.com/xorbitsai/inference/pull/5676)
-- Built-in support for Qwen3.8-Flash-Next series ([Base](https://huggingface.co/Qwen/Qwen3.8-Flash-Next), [FP8](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8)): [#5673](https://github.com/xorbitsai/inference/pull/5673)
-- Built-in support for GLM-5.3 series ([BF16](https://huggingface.co/zai-org/GLM-5.3-BF16), [FP8](https://huggingface.co/zai-org/GLM-5.3)): [#5666](https://github.com/xorbitsai/inference/pull/5666)
-- Built-in support for [Qwen-Image-2.1-Turbo](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo): [#5665](https://github.com/xorbitsai/inference/pull/5665)
-- Built-in support for [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash): [#5661](https://github.com/xorbitsai/inference/pull/5661)
-- Built-in support for [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2): [#5644](https://github.com/xorbitsai/inference/pull/5644)
-- Built-in support for [Confucius4-TTS](https://huggingface.co/netease-youdao/Confucius4-TTS): [#5591](https://github.com/xorbitsai/inference/pull/5591)
-- Built-in support for [jina-ocr-v1](https://huggingface.co/jinaai/jina-ocr-v1): [#5588](https://github.com/xorbitsai/inference/pull/5588)
-### Integrations
-- [Xagent](https://github.com/xorbitsai/xagent): an enterprise agent platform for building and running AI agents with planning, memory, and tool use — not limited to rigid workflows.
-- [Dify](https://marketplace.dify.ai/plugin/langgenius/xinference): an LLMOps platform that enables developers (and even non-developers) to quickly build useful applications based on large language models, ensuring they are visual, operable, and improvable.
-- [FastGPT](https://github.com/labring/FastGPT): a knowledge-based platform built on the LLM, offers out-of-the-box data processing and model invocation capabilities, allows for workflow orchestration through Flow visualization.
-- [RAGFlow](https://github.com/infiniflow/ragflow): is an open-source RAG engine based on deep document understanding.
-- [MaxKB](https://github.com/1Panel-dev/MaxKB): MaxKB = Max Knowledge Brain, it is a powerful and easy-to-use AI assistant that integrates Retrieval-Augmented Generation (RAG) pipelines, supports robust workflows, and provides advanced MCP tool-use capabilities.
+单机常用能力基本都保留了，原版 Web UI、官方 Python SDK 和 OpenAI / Anthropic 客户端都可以直接连：
 
+- **推理接口**：OpenAI 兼容接口（Chat、Completions、Responses、Embedding、Rerank、Audio、Image、Video、World、OCR）、Anthropic 兼容接口（`/v1/messages`、`count_tokens` 等）、请求进度查询与中止（`/v1/requests/{id}/progress`、`/abort`）、Realtime WebSocket。
+- **模型管理**：异步启动（`wait_ready=false`）、进度与启动取消、`n_gpu`/`gpu_idx` 分配、运行中增删副本、热重载（`/reload`）、开机自启、自定义模型注册、目录在线刷新、下载暂停与断点续传。
+- **鉴权与运维**：兼容原版 `auth.db`、密钥文件、模型收藏、启动历史、监控配置和系统设置；支持高级鉴权、Refresh Token 轮换、登录限流封禁、OIDC 登录、Prometheus 指标、Benchmark 任务、本机 Worker 重启和 `--hosted` 自重启模式。
 
-## Key Features
-🌟 **Model Serving Made Easy**: Simplify the process of serving large language, speech 
-recognition, and multimodal models. You can set up and deploy your models
-for experimentation and production with a single command.
+### 刻意删掉的功能和已知差异
 
-⚡️ **State-of-the-Art Models**: Experiment with cutting-edge built-in models using a single 
-command. Inference provides access to state-of-the-art open-source models!
+- **不做的部分**：多机 Xoscar 集群、Xavier / P-D 分离、分布式 Token Router、远程 Worker 管控、Elasticsearch 审计检索、外部 Grafana 连通性检查。
+- **单机下的几处差异**：
+  - Benchmark 任务在单机默认一次只跑一个，后面的排队，防止同时压测把显存撑爆。
+  - 直接运行 `xf-server` 时，API/Supervisor 的自重启接口会按原版无托管模式返回 `409`；加上 `--hosted` 启动才会开启受管热重启。本机 Worker 重启不受影响。
+  - 客户端不能在请求里指定外部 Python 路径或虚拟环境目录。
 
-🖥 **Heterogeneous Hardware Utilization**: Make the most of your hardware resources with
-[ggml](https://github.com/ggerganov/ggml). Xorbits Inference intelligently utilizes heterogeneous
-hardware, including GPUs and CPUs, to accelerate your model inference tasks.
+## 实测性能对比
 
-⚙️ **Flexible API and Interfaces**: Offer multiple interfaces for interacting
-with your models, supporting OpenAI compatible RESTful API (including Function Calling API), RPC, CLI 
-and WebUI for seamless model management and interaction.
+下面数据全部在**同一台机器**上测得（Windows 11，RTX 4060 Laptop 8 GB，24 逻辑核）。两套服务按顺序单独跑，都开启高级鉴权，用同一份只读模型权重和相同测试请求。
 
-🌐 **Distributed Deployment**: Excel in distributed deployment scenarios, 
-allowing the seamless distribution of model inference across multiple devices or machines.
+### 控制平面（空载与接口响应）
 
-🔌 **Built-in Integration with Third-Party Libraries**: Xorbits Inference seamlessly integrates
-with popular third-party libraries including [LangChain](https://reference.langchain.com/python/langchain-community/llms/xinference/Xinference), [LlamaIndex](https://developers.llamaindex.ai/python/framework/integrations/llm/xinference_local_deployment/), [Dify](https://marketplace.dify.ai/plugin/langgenius/xinference), and [Chatbox](https://chatboxai.app/).
+| 测试项 | 原版 Python `v4.2.0` | Rust 版 (`xf-server`) | 对比 |
+|---|---:|---:|---|
+| 首次冷启动就绪（含初始化、登录、`/v1/models`） | `76.95 s` | **`0.98 s`** | 快 `78.2×` |
+| 已有数据库重启就绪（含登录、`/v1/models`、首次目录） | `72.08 s` | **`0.81 s`** | 快 `88.8×` |
+| 300 秒空载内存（Private Bytes） | `3,722 MiB`（5 进程） | **`18.9 MiB`**（2 进程） | 降 `197×`（省约 `3.62 GiB`） |
+| 300 秒空载内存（Working Set） | `1,530 MiB` | **`34.0 MiB`** | 降 `45×` |
+| 300 秒空载稳态 CPU（后 285 秒） | `8.48 s`（单核 `2.98%`） | **`0.00 s`** | 采样窗口内无明显 CPU 占用 |
+| 16 并发 `GET /status` | `930 RPS`（p50 `16 ms`） | **`3,404 RPS`**（p50 `0 ms`） | `3.66×` |
+| 16 并发 `GET /v1/models`（带 JWT） | `144 RPS`（p50 `109 ms`） | **`394 RPS`**（p50 `31 ms`） | `2.73×`，p50 降 `71.6%` |
+| 16 并发 `GET /v1/model_registrations/LLM`（带 JWT） | `131 RPS`（p50 `125 ms`） | **`341 RPS`**（p50 `32 ms`） | `2.60×`，p50 降 `74.4%` |
 
-## Why Xinference
-| Feature                                        | Xinference | FastChat | OpenLLM | RayLLM |
-|------------------------------------------------|------------|----------|---------|--------|
-| OpenAI-Compatible RESTful API                  | ✅ | ✅ | ✅ | ✅ |
-| vLLM Integrations                              | ✅ | ✅ | ✅ | ✅ |
-| More Inference Engines (GGML, TensorRT)        | ✅ | ❌ | ✅ | ✅ |
-| More Platforms (CPU, Metal)                    | ✅ | ✅ | ❌ | ❌ |
-| Multi-node Cluster Deployment                  | ✅ | ❌ | ❌ | ✅ |
-| Image Models (Text-to-Image)                   | ✅ | ✅ | ❌ | ❌ |
-| Text Embedding Models                          | ✅ | ❌ | ❌ | ❌ |
-| Multimodal Models                              | ✅ | ❌ | ❌ | ❌ |
-| Audio Models                                   | ✅ | ❌ | ❌ | ❌ |
-| More OpenAI Functionalities (Function Calling) | ✅ | ❌ | ❌ | ❌ |
+### 真实 GPU 模型加载、推理与卸载
 
-## Using Xinference
+| 测试项 | 原版 Python `v4.2.0` | Rust 版 (`xf-server`) | 对比 |
+|---|---:|---:|---|
+| `whisper-small` 加载后 30 秒稳态内存 | Private `7,828 MiB` / WS `3,045 MiB` | **Private `4,106 MiB` / WS `1,517 MiB`** | Private 省约 `3.63 GiB`（`-47.5%`） |
+| `whisper-small` 加载后稳态 CPU（20 秒窗口） | `1.56 s`（单核 `7.82%`） | **`0.0625 s`**（单核 `0.31%`） | 降约 `25×` |
+| `whisper-small` GPU 卸载耗时 | `32.11 s` | **`0.97 s`**（5 轮 `0.89–0.99 s`） | 快 `33.2×`，无残留进程 |
+| `whisper-small` 音频转写（热请求） | `468–469 ms` | **`328–360 ms`** | 快 `23%–30%`（结果一致） |
+| `Hy-MT2-1.8B` GPU 加载耗时 | `43.11 s` | 首次 `29.52 s`，热盘 `19.5–22.7 s`（最新实测 `14.43 s`） | 快 `1.9–2.2×` |
+| `Hy-MT2-1.8B` SSE 流式推理（42 chunks） | TTFT `47 ms` / `85.29 tok/s` | **TTFT `47 ms` / `91.32 tok/s`** | 首字无额外延迟，速度 `+7.1%` |
+| `Hy-MT2-1.8B` GPU 卸载耗时 | `32.19 s` | **`2.00 s`**（5 轮 `1.61–2.09 s`） | 快 `16.1×`，无残留进程 |
 
-- **Self-hosting Xinference Community Edition</br>**
-Quickly get Xinference running in your environment with this [starter guide](#getting-started).
-Use our [documentation](https://inference.readthedocs.io/) for further references and more in-depth instructions.
+说明两处不占优势或未达早期理想值的细节：
+- `whisper-small` 第一次冷盘加载，Rust 这边测得 `58.17 s`（那次配对原版是 `49.20 s`），后面 5 轮热盘稳定在 `18.20–21.86 s`。
+- `whisper-small` 加载后空载单核 CPU 降到了 `0.313%`（24 核合计 `0.013%`），比原版低 25 倍，但比早期设想的 `<0.1%` 单核目标略高一点。
 
-- **Xinference for enterprise / organizations</br>**
-**Xinference Enterprise** is the commercial edition for teams running models in production. Deploy it in your own cloud or data centre, or choose a managed dedicated deployment with **Xinference Cloud**. The hosted **Model API** gives you access to supported models through an OpenAI-compatible API without managing inference infrastructure. Learn more at [xinference.co](https://xinference.co).
-For enterprise enquiries, [email us](mailto:info@xinference.co?subject=[GitHub]Business%20License%20Inquiry).
+### 稳定性与已验证模型
 
-## Staying Ahead
+- **10 轮连续加载/推理/卸载**（交替跑 `whisper-small` 和 `Hy-MT2-1.8B`，混入慢消费和中途断流）：控制平面内存一直在 `20–22 MiB`，每次卸载后显存正常回落，0 残留子进程。
+- **RTX 4060 已跑通的 12 个真实模型**：
+  - LLM / VLM：`Hy-MT2-1.8B`、`gemma-4`、`Qwen2.5-VL-3B-Instruct-AWQ`
+  - 音频：`whisper-small`、`CosyVoice2-0.5B`、`F5-TTS`、`IndexTTS-2.5`、`speech_campplus_sv_zh-cn_16k-common`
+  - 向量 / 重排：`bge-small-zh-v1.5`（含首次自动建 venv）、`bge-reranker-base`
+  - 图像 / OCR：`stable-diffusion-v1.5`（含真实进度、中止返回 `409` 与重试）、`PaddleOCR-VL`
+- **已验证的单机运维流程**：在 `Hy-MT2-1.8B` 运行中重启本机 Worker，Worker PID 更换、模型 PID 不变且推理和 `xinference` Benchmark 正常完成；与原版 `v4.2.0` 的双向数据切换与快照回滚也已完成实测。
+- **未做 Windows 实卡验证的部分**：`vLLM` / `SGLang` 热重载和 `FunASR` / `vLLM` 原生 Realtime 音频后端因为当前 Windows 测试机上没有对应部署环境，只跑了非 GPU 契约测试，还没在真卡上实测。
 
-Star Xinference on GitHub and be instantly notified of new releases.
+## 目录结构
 
-![star-us](assets/stay_ahead.gif)
-
-## Getting Started
-
-* [Docs](https://inference.readthedocs.io/en/latest/index.html)
-* [Built-in Models](https://inference.readthedocs.io/en/latest/models/builtin/index.html)
-* [Custom Models](https://inference.readthedocs.io/en/latest/models/custom.html)
-* [Deployment Docs](https://inference.readthedocs.io/en/latest/getting_started/using_xinference.html)
-
-### Quick Start
-
-**pip**
-
-```bash
-pip install xinference
-xinference-local
+```text
+xf-control/
+├── Cargo.toml
+├── crates/
+│   ├── xf-config/      # 启动配置、环境变量与路径解析
+│   ├── xf-protocol/    # Rust/Python 本地 TCP 通信协议
+│   ├── xf-process/     # Windows Job Object 与子进程启动管理
+│   ├── xf-store/       # SQLite 鉴权、历史、下载、配置与快照恢复
+│   ├── xf-registry/    # 内置与自定义模型目录
+│   ├── xf-runtime/     # 模型副本管理、GPU 分配、自启、热重载与 venv 管理
+│   └── xf-server/      # HTTP/WebSocket 服务、前端托管、OIDC/Benchmark 与 CLI
+└── python/xf_adapter/  # 轻量 Python 模型宿主（仅依赖标准库）
 ```
 
-**One-command installer**
+## 快速开始（Windows）
 
-Linux/macOS:
+需要 Rust 1.78+ 和已有的 Xinference v4.2.0 Python 环境（用于运行具体模型）。
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/xorbitsai/inference/main/scripts/install.sh | sh
-```
-
-Windows PowerShell:
+### 1. 编译
 
 ```powershell
-irm https://raw.githubusercontent.com/xorbitsai/inference/main/scripts/install.ps1 | iex
+$env:XF_BUILD_COMMIT = (git rev-parse HEAD)
+cargo build --manifest-path xf-control/Cargo.toml --release --bin xf-server
 ```
 
-[Installation guide](https://inference.readthedocs.io/en/latest/getting_started/installation.html#one-line-install) · [Usage guide](https://inference.readthedocs.io/en/latest/getting_started/using_xinference.html#run-xinference-locally)
+### 2. 启动
 
-### Docker
+```powershell
+# 指向现有的模型虚拟环境和 v4.2.0 基础 site-packages（只读使用）
+$env:XINFERENCE_VIRTUAL_ENV_DIR = "D:\xinference\virtualenv\v4"
+$env:XINFERENCE_ABI_BASE_312    = "D:\path\to\v420-venv\Lib\site-packages"
 
-Nvidia GPU users can start Xinference server using [Xinference Docker Image](https://inference.readthedocs.io/en/latest/getting_started/using_docker_image.html). Prior to executing the installation command, ensure that both [Docker](https://docs.docker.com/get-docker/) and [CUDA](https://developer.nvidia.com/cuda-downloads) are set up on your system.
-
-```bash
-docker run --name xinference -d -p 9997:9997 -e XINFERENCE_HOME=/data -v </on/your/host>:/data --gpus all xprobe/xinference:latest xinference-local -H 0.0.0.0
+.\xf-control\target\release\xf-server.exe `
+  --host 127.0.0.1 `
+  --port 19997 `
+  --xinference-home "D:\xinference-rust-home" `
+  --model-dir ".\xinference\model" `
+  --cache-dir "D:\xinference\cache\v2" `
+  --adapter-dir ".\xf-control\python" `
+  --frontend-dist ".\xinference\ui\web\dist"
 ```
 
-### K8s via helm
+- 需要支持接口触发服务自重启时，加上 `--hosted`。
+- 查看二进制对应的代码提交：`xf-server.exe build-info`。
+- 切换前备份与恢复：
 
-Ensure that you have GPU support in your Kubernetes cluster, then install as follows.
-
-```
-# add repo
-helm repo add xinference https://xorbitsai.github.io/xinference-helm-charts
-
-# update indexes and query xinference versions
-helm repo update xinference
-helm search repo xinference/xinference --devel --versions
-
-# install xinference
-helm install xinference xinference/xinference -n xinference --version 0.0.1-v<xinference_release_version>
+```powershell
+xf-server.exe state snapshot --xinference-home <HOME> --model-dir <MODEL_DIR> --output <SNAPSHOT_DIR> --check-stopped-addr 127.0.0.1:9997
+xf-server.exe state verify   --snapshot-dir <SNAPSHOT_DIR>
+xf-server.exe state restore  --xinference-home <HOME> --model-dir <MODEL_DIR> --snapshot-dir <SNAPSHOT_DIR> --check-stopped-addr 127.0.0.1:9997
 ```
 
-For more customized installation methods on K8s, please refer to the [documentation](https://inference.readthedocs.io/en/latest/getting_started/using_kubernetes.html).
+## 协议
 
-![web UI](assets/screenshot.png)
-
-## Getting involved
-
-| Platform                                                                                        | Purpose                                     |
-|-------------------------------------------------------------------------------------------------|---------------------------------------------|
-| [Github Issues](https://github.com/xorbitsai/inference/issues)                                  | Reporting bugs and filing feature requests. |
-| [Discord](https://discord.gg/Xw9tszSkr5) | Collaborating with other Xinference users.  |
-| [Telegram](https://t.me/+nCNpwmySwk9iYmI1)                                                       | Chatting with other Xinference users.       |
-| [Twitter](https://twitter.com/xorbitsio)                                                        | Staying up-to-date on new features.         |
-
-## Citation
-
-If this work is helpful, please kindly cite as:
-
-```bibtex
-@inproceedings{lu2024xinference,
-    title = "Xinference: Making Large Model Serving Easy",
-    author = "Lu, Weizheng and Xiong, Lingfeng and Zhang, Feng and Qin, Xuye and Chen, Yueguo",
-    booktitle = "Proceedings of the 2024 Conference on Empirical Methods in Natural Language Processing: System Demonstrations",
-    month = nov,
-    year = "2024",
-    address = "Miami, Florida, USA",
-    publisher = "Association for Computational Linguistics",
-    url = "https://aclanthology.org/2024.emnlp-demo.30",
-    pages = "291--300",
-}
-```
-
-## Contributors
-
-<a href="https://github.com/xorbitsai/inference/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=xorbitsai/inference" />
-</a>
-
-## Star History
-
-[![Star History Chart](https://star-history.dera.page/svg?repos=xorbitsai/inference&type=Date)](https://star-history.dera.page/#xorbitsai/inference&Date)
+基于 [Xorbits Inference (Xinference)](https://github.com/xorbitsai/inference) 修改，继续采用 **Apache-2.0** 协议（见 [LICENSE](./LICENSE)）。
