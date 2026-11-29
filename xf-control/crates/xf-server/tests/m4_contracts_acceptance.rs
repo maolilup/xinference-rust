@@ -118,14 +118,14 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
     let monitor_config = Arc::new(MonitorConfigStore::open(&paths.monitor_config_db).unwrap());
     let metrics = MetricsRegistry::new();
     let ops = OpsService::open(
-        &paths.xinference_home,
+        &paths,
         "127.0.0.1:19997",
         CONTRACT_VERSION,
         settings.clone(),
         supervisor.clone(),
     )
     .unwrap();
-    let benchmarks = BenchmarkService::open(&paths.xinference_home, None).unwrap();
+    let benchmarks = BenchmarkService::open(paths.benchmark_dir(), None).unwrap();
     let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
     let state = Arc::new(AppState {
         paths,
@@ -1139,14 +1139,14 @@ async fn http_rejects_client_mock_adapter_and_disable_v420_by_default() {
     let monitor_config = Arc::new(MonitorConfigStore::open(&paths.monitor_config_db).unwrap());
     let metrics = MetricsRegistry::new();
     let ops = OpsService::open(
-        &paths.xinference_home,
+        &paths,
         "127.0.0.1:19997",
         CONTRACT_VERSION,
         settings.clone(),
         supervisor.clone(),
     )
     .unwrap();
-    let benchmarks = BenchmarkService::open(&paths.xinference_home, None).unwrap();
+    let benchmarks = BenchmarkService::open(paths.benchmark_dir(), None).unwrap();
     let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
     let state = Arc::new(AppState {
         paths,

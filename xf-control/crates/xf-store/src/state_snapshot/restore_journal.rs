@@ -8,11 +8,10 @@ use xf_config::{ResolvedStatePaths, StatePathKind};
 
 use super::restore_lock::acquire_restore_lock;
 use super::{
-    io_err, normalized_key_path, paths_equal, prune_nested_specs, remove_path_any,
-    sibling_temp_path, sqlite_sidecar_paths, unique_nonce, SnapshotError,
+    io_err, normalized_key_path, paths_equal, remove_path_any, sibling_temp_path,
+    sqlite_sidecar_paths, state_specs_for_version, unique_nonce, SnapshotError,
 };
 
-const JOURNAL_VERSION: u32 = 2;
 const JOURNAL_FILENAME: &str = ".xf-restore-journal.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,12 +50,13 @@ pub struct RestoreJournal {
 
 impl RestoreJournal {
     pub(super) fn new_swapping(
+        version: u32,
         nonce: String,
         xinference_home: PathBuf,
         entries: Vec<JournalEntry>,
     ) -> Self {
         Self {
-            version: JOURNAL_VERSION,
+            version,
             nonce,
             xinference_home,
             phase: RestorePhase::Swapping,
@@ -120,12 +120,7 @@ pub(super) fn validate_journal_against_paths(
     journal: &RestoreJournal,
     expected_paths: &ResolvedStatePaths,
 ) -> Result<(), SnapshotError> {
-    if journal.version != JOURNAL_VERSION {
-        return Err(SnapshotError::IntegrityCheckFailed(format!(
-            "Unsupported restore journal version: {}",
-            journal.version
-        )));
-    }
+    let expected_specs = state_specs_for_version(expected_paths, journal.version)?;
     if journal.nonce.is_empty()
         || !journal
             .nonce
@@ -144,7 +139,6 @@ pub(super) fn validate_journal_against_paths(
         &expected_paths.xinference_home,
     )?;
 
-    let expected_specs = prune_nested_specs(expected_paths.snapshot_specs())?;
     if journal.entries.len() != expected_specs.len() {
         return Err(SnapshotError::TargetPathMismatch(format!(
             "Restore journal entry count ({}) does not match current runtime config ({})",

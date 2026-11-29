@@ -43,4 +43,5 @@ xf-store = { path = "../xf-store" }
 [dev-dependencies]
 http-body-util.workspace = true
 rusqlite.workspace = true
+sha2.workspace = true
 tower = { workspace = true, features = ["util"] }

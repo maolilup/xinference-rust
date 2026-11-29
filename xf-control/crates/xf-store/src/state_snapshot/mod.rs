@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,7 +27,8 @@ use restore_lock::acquire_restore_lock;
 
 static NONCE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const MANIFEST_VERSION: u32 = 2;
+const LEGACY_STATE_VERSION: u32 = 2;
+const STATE_VERSION: u32 = 3;
 const SQLITE_SIDECAR_SUFFIXES: &[&str] = &["-wal", "-shm", "-journal"];
 
 #[derive(Debug, Error)]
@@ -224,6 +225,20 @@ fn prune_nested_specs(raw: Vec<StatePathSpec>) -> Result<Vec<StatePathSpec>, Sna
         .collect())
 }
 
+fn state_specs_for_version(
+    paths: &ResolvedStatePaths,
+    version: u32,
+) -> Result<Vec<StatePathSpec>, SnapshotError> {
+    let specs = match version {
+        LEGACY_STATE_VERSION => paths.legacy_snapshot_specs(),
+        STATE_VERSION => paths.snapshot_specs(),
+        _ => return Err(SnapshotError::IntegrityCheckFailed(format!(
+            "Unsupported state format version: {version}"
+        ))),
+    };
+    prune_nested_specs(specs)
+}
+
 fn hash_file(path: &Path) -> Result<(u64, String), SnapshotError> {
     let data = fs::read(path).map_err(|e| io_err(path, e))?;
     let mut hasher = Sha256::new();
@@ -339,7 +354,7 @@ pub fn capture_state_snapshot(
     let items_dir = snapshot_dir.join("items");
     fs::create_dir_all(&items_dir).map_err(|e| io_err(&items_dir, e))?;
 
-    let specs = prune_nested_specs(paths.snapshot_specs())?;
+    let specs = state_specs_for_version(paths, STATE_VERSION)?;
     let mut entries = Vec::with_capacity(specs.len());
 
     for (idx, spec) in specs.into_iter().enumerate() {
@@ -400,7 +415,7 @@ pub fn capture_state_snapshot(
     }
 
     let manifest = StateSnapshotManifest {
-        version: MANIFEST_VERSION,
+        version: STATE_VERSION,
         xinference_home: paths.xinference_home.clone(),
         entries,
     };
@@ -419,14 +434,14 @@ pub fn verify_state_snapshot(
     let manifest_path = snapshot_dir.join("manifest.json");
     let manifest_raw = fs::read(&manifest_path).map_err(|e| io_err(&manifest_path, e))?;
     let manifest: StateSnapshotManifest = serde_json::from_slice(&manifest_raw)?;
-    if manifest.version != MANIFEST_VERSION {
-        return Err(SnapshotError::IntegrityCheckFailed(format!(
-            "Unsupported snapshot manifest version: {}",
-            manifest.version
-        )));
+    let expected_specs = state_specs_for_version(expected_paths, manifest.version)?;
+    if !paths_equal(
+        &normalized_key_path(&manifest.xinference_home)?,
+        &normalized_key_path(&expected_paths.xinference_home)?,
+    ) {
+        return Err(SnapshotError::TargetPathMismatch("Snapshot home does not match runtime config".into()));
     }
 
-    let expected_specs = prune_nested_specs(expected_paths.snapshot_specs())?;
     if manifest.entries.len() != expected_specs.len() {
         return Err(SnapshotError::TargetPathMismatch(format!(
             "Manifest entry count ({}) does not match current runtime config ({})",
@@ -436,7 +451,13 @@ pub fn verify_state_snapshot(
     }
 
     let items_dir = snapshot_dir.join("items");
-    for entry in &manifest.entries {
+    let mut seen_keys = BTreeSet::new();
+    for (idx, entry) in manifest.entries.iter().enumerate() {
+        if !seen_keys.insert(entry.key.as_str()) || entry.id != format!("item_{idx:02}") {
+            return Err(SnapshotError::IntegrityCheckFailed(format!(
+                "Duplicate state key or invalid snapshot item ID for `{}`", entry.key
+            )));
+        }
         let Some(expected) = expected_specs.iter().find(|s| s.key == entry.key) else {
             return Err(SnapshotError::TargetPathMismatch(format!(
                 "Manifest contains unknown state key `{}`",
@@ -706,6 +727,7 @@ where
         });
     }
     let mut journal = RestoreJournal::new_swapping(
+        manifest.version,
         nonce.clone(),
         expected_paths.xinference_home.clone(),
         journal_entries,

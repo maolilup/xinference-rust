@@ -2551,6 +2551,7 @@ dependencies = [
 name = "xf-process"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "thiserror 1.0.69",
  "tracing",
  "windows",
@@ -2633,6 +2634,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "subtle",
  "sysinfo",
  "tempfile",

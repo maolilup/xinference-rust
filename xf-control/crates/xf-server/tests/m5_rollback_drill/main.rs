@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use xf_config::{ResolvedStatePaths, ISOLATED_STATE_ENV_VARS};
 use xf_store::StateSnapshotManifest;
@@ -19,8 +20,50 @@ use http_client::{http_request, wait_for_service_ready};
 use mock_hf_hub::{MockHfHubServer, MOCK_REPO_ID};
 use service_runner::{
     build_isolated_env, catalog_dir, pick_ephemeral_port, resolve_report_path, resolve_v420_python,
-    workspace_root, ManagedService,
+    ManagedService,
 };
+
+const M6_BENCHMARK_PATH: &str = "/v1/benchmarks/pre-cutover-job";
+const M6_BASELINE_WORKER_OP: &str = "/v1/worker-relaunches/pre-cutover-worker-operation";
+
+fn seed_m6_operational_state(paths: &ResolvedStatePaths) {
+    fs::create_dir_all(paths.benchmark_dir()).unwrap();
+    fs::write(paths.benchmark_dir().join("pre-cutover-job.json"), json!({
+        "id": "pre-cutover-job", "state": "completed", "results": [], "created_at": "2026-11-29T00:00:00Z"
+    }).to_string()).unwrap();
+    fs::write(paths.worker_relaunch_journal(), json!({
+        "version": 1,
+        "operations": {"pre-cutover-worker-operation": {
+            "operation_id": "pre-cutover-worker-operation", "status": "succeeded",
+            "source_worker": "isolated-source", "source_incarnation": "isolated-generation-1",
+            "target_worker": "isolated-target", "target_incarnation": "isolated-generation-2",
+            "created_at": 1.0, "python_executable": null
+        }}
+    }).to_string()).unwrap();
+}
+
+async fn relaunch_m6_worker(address: std::net::SocketAddr, bearer: &str) -> String {
+    let url = format!("/v1/workers/{address}/relaunch");
+    let accepted = http_request(address, "POST", &url, Some(bearer), Some(&json!({"request_id": "rollback-drill-worker"})))
+        .await.unwrap();
+    assert_eq!(accepted.status, 202, "worker relaunch: {}", accepted.text());
+    let row = accepted.json();
+    let id = row["operation_id"].as_str().unwrap();
+    let path = format!("/v1/worker-relaunches/{id}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let response = http_request(address, "GET", &path, Some(bearer), None).await.unwrap();
+        assert_eq!(response.status, 200);
+        let job = response.json();
+        if job["status"] != "starting" {
+            assert_eq!(job["status"], "succeeded", "worker relaunch: {job}");
+            assert_ne!(job["source_pid"], job["target_pid"]);
+            return path;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "worker relaunch timed out");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
 
 fn run_xf_server_state_cli(
     paths: &ResolvedStatePaths,
@@ -52,14 +95,9 @@ fn read_setup_token_readonly(auth_db: &Path) -> String {
     .expect("read setup_token from system_config")
 }
 
-fn current_git_commit() -> String {
-    Command::new("git")
-        .args(["-C", &workspace_root().to_string_lossy(), "rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| "unknown".to_string())
+fn candidate_artifact_sha256() -> String {
+    let binary = fs::read(env!("CARGO_BIN_EXE_xf-server")).expect("read tested executable");
+    hex::encode(Sha256::digest(binary))
 }
 
 fn custom_pytorch_model_json(model_name: &str) -> String {
@@ -138,6 +176,16 @@ async fn start_v420_with_retry(
 ///   propagation), custom model registrations, and real HTTP download + pause + upstream resume.
 #[tokio::test]
 async fn m5_real_dual_service_bidirectional_rollback_drill() {
+    let artifact_sha256 = candidate_artifact_sha256();
+    let build_info = Command::new(env!("CARGO_BIN_EXE_xf-server"))
+        .arg("build-info")
+        .output()
+        .expect("run build-info on tested executable");
+    assert!(build_info.status.success(), "build-info: {}", String::from_utf8_lossy(&build_info.stderr));
+    let build_info: Value = serde_json::from_slice(&build_info.stdout).unwrap();
+    if let Ok(expected) = std::env::var("XF_BUILD_COMMIT") {
+        assert_eq!(build_info["source_revision"], expected, "artifact/source revision mismatch");
+    }
     let v420_python = resolve_v420_python();
     assert!(
         v420_python.is_file(),
@@ -191,6 +239,7 @@ async fn m5_real_dual_service_bidirectional_rollback_drill() {
         .expect("every writable path must stay inside isolated tempdir");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&custom_dir).unwrap();
+    seed_m6_operational_state(&paths);
 
     let service_env = build_isolated_env(&paths, &v420_venv_root, &adapter_python_dir);
     let mock_hub = MockHfHubServer::start(256 * 1024, 120).await;
@@ -392,6 +441,9 @@ async fn m5_real_dual_service_bidirectional_rollback_drill() {
         &fs::read(snapshot_dir.join("manifest.json")).expect("read manifest.json"),
     )
     .expect("parse snapshot manifest");
+    for key in ["benchmark_dir", "worker_relaunch_journal"] {
+        assert!(manifest.entries.iter().any(|entry| entry.key == key && entry.existed), "snapshot missing {key}");
+    }
     assert!(
         manifest.entries.iter().any(|e| e.key == "monitor_config_db" && e.existed),
         "monitor_config_db must be captured"
@@ -649,6 +701,10 @@ async fn m5_real_dual_service_bidirectional_rollback_drill() {
     assert_eq!(pause_resp.status, 200, "rust pause failed: {}", pause_resp.text());
     assert_eq!(pause_resp.json()["status"], "paused");
 
+    let deleted_job = http_request(rust_srv.addr, "DELETE", M6_BENCHMARK_PATH, Some(&rust_bearer), None).await.unwrap();
+    assert_eq!(deleted_job.status, 200, "delete existing benchmark: {}", deleted_job.text());
+    let m6_worker_operation = relaunch_m6_worker(rust_srv.addr, &rust_bearer).await;
+
     // Stop Rust server cleanly before Drill A rollback
     rust_srv.stop_and_drain();
 
@@ -691,6 +747,11 @@ async fn m5_real_dual_service_bidirectional_rollback_drill() {
     assert_eq!(drill_a_rot.status, 200, "rust_rt refresh failed on v4.2.0: {}", drill_a_rot.text());
     let py_a_jwt = drill_a_rot.json()["access_token"].as_str().unwrap().to_string();
     let py_a_bearer = format!("Bearer {py_a_jwt}");
+    let worker_a = http_request(py_srv_a.addr, "GET", &m6_worker_operation, Some(&py_a_bearer), None).await.unwrap();
+    assert_eq!(worker_a.status, 200, "Python reads Rust Worker ledger: {}", worker_a.text());
+    assert_eq!(worker_a.json()["status"], "succeeded");
+    let job_a = http_request(py_srv_a.addr, "GET", M6_BENCHMARK_PATH, Some(&py_a_bearer), None).await.unwrap();
+    assert_eq!(job_a.status, 404, "Python sees removed Benchmark job: {}", job_a.text());
 
     assert_eq!(
         http_request(py_srv_a.addr, "GET", "/v1/models", Some(&format!("Bearer {old_key_plain}")), None)
@@ -939,6 +1000,10 @@ async fn m5_real_dual_service_bidirectional_rollback_drill() {
     .unwrap();
     assert_eq!(drill_b_rot.status, 200, "pre-cutover py_rt failed after snapshot restore: {}", drill_b_rot.text());
     let py_b_bearer = format!("Bearer {}", drill_b_rot.json()["access_token"].as_str().unwrap());
+    for (path, expected) in [(M6_BASELINE_WORKER_OP, 200), (&m6_worker_operation, 404), (M6_BENCHMARK_PATH, 200)] {
+        let restored = http_request(py_srv_b.addr, "GET", path, Some(&py_b_bearer), None).await.unwrap();
+        assert_eq!(restored.status, expected, "restored {path}: {}", restored.text());
+    }
 
     assert_eq!(
         http_request(py_srv_b.addr, "GET", "/v1/models", Some(&format!("Bearer {rust_key_plain}")), None)
@@ -1038,10 +1103,12 @@ async fn m5_real_dual_service_bidirectional_rollback_drill() {
 
     py_srv_b.stop_and_drain();
 
-    // Write structured parameterized verification report (P2 metadata included)
+    assert_eq!(candidate_artifact_sha256(), artifact_sha256, "candidate binary changed during drill");
+    // Bind the report to the executable rather than the checkout's HEAD at test time.
     let report = json!({
         "milestone": "M5-real-dual-service-rollback-drill",
-        "tested_git_commit": current_git_commit(),
+        "artifact_sha256": artifact_sha256,
+        "artifact_build_info": build_info,
         "cli_binary_path": env!("CARGO_BIN_EXE_xf-server"),
         "snapshot_cli_rejected_while_v420_running": snapshot_cli_rejected_while_v420_running,
         "restore_cli_rejected_while_v420_running": restore_cli_rejected_while_v420_running,
@@ -1068,6 +1135,11 @@ async fn m5_real_dual_service_bidirectional_rollback_drill() {
         },
         "snapshot_manifest_version": manifest.version,
         "snapshot_manifest_entries": manifest.entries.len(),
+        "m6_operational_state": {
+            "v420_read_rust_worker_relaunch_in_drill_a": true,
+            "v420_observed_rust_benchmark_delete_in_drill_a": true,
+            "v420_read_pre_cutover_benchmark_and_worker_ledger_in_drill_b": true,
+        },
         "system_settings_runtime_verified": {
             "rust_get_masked": true,
             "rust_put_partial_and_invalid_422": true,

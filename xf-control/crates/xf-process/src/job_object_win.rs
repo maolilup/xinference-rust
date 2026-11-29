@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{PipeReader, PipeWriter};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::thread;
@@ -30,6 +31,7 @@ use windows::Win32::System::Threading::{
 };
 
 mod stdio;
+pub mod worker_spawn;
 
 #[derive(Debug, Error)]
 pub enum ProcessError {
@@ -58,7 +60,7 @@ pub struct JobShutdownSummary {
 }
 
 /// Pure specification for spawning a Job-bound Win32 child process.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RawProcessSpawn {
     pub executable: PathBuf,
     pub args: Vec<String>,
@@ -119,7 +121,7 @@ impl JobBoundChild {
 
     fn spawn_inner<FBefore, FAfter>(
         spec: &RawProcessSpawn,
-        mut stdio: Option<[HANDLE; 3]>,
+        stdio: Option<[HANDLE; 3]>,
         before_create_process: FBefore,
         after_create_process: FAfter,
     ) -> Result<Self, ProcessError>
@@ -127,13 +129,18 @@ impl JobBoundChild {
         FBefore: FnOnce(),
         FAfter: FnOnce(u32),
     {
-        if !spec.executable.is_file() {
-            return Err(ProcessError::InvalidSpec(format!(
-                "executable not found: {}",
-                spec.executable.display()
-            )));
-        }
+        let job = Self::create_job()?;
+        let (process, pid) = Self::spawn_in_job(
+            spec, &job, stdio, None, before_create_process, after_create_process,
+        )?;
+        Ok(Self {
+            job: HANDLE(job.into_raw_handle() as isize),
+            process: HANDLE(process.into_raw_handle() as isize),
+            pid,
+        })
+    }
 
+    fn create_job() -> Result<OwnedHandle, ProcessError> {
         // 1. Create anonymous, non-inheritable Job Object with KILL_ON_JOB_CLOSE.
         let sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -165,20 +172,37 @@ impl JobBoundChild {
                 source: e,
             });
         }
+        Ok(unsafe { OwnedHandle::from_raw_handle(job.0 as _) })
+    }
+
+    fn spawn_in_job<FBefore, FAfter>(
+        spec: &RawProcessSpawn,
+        job: &OwnedHandle,
+        mut stdio: Option<[HANDLE; 3]>,
+        parent: Option<&OwnedHandle>,
+        before_create_process: FBefore,
+        after_create_process: FAfter,
+    ) -> Result<(OwnedHandle, u32), ProcessError>
+    where
+        FBefore: FnOnce(),
+        FAfter: FnOnce(u32),
+    {
+        if !spec.executable.is_file() {
+            return Err(ProcessError::InvalidSpec(format!(
+                "executable not found: {}", spec.executable.display()
+            )));
+        }
 
         // 2. Initialize PROC_THREAD_ATTRIBUTE_LIST with PROC_THREAD_ATTRIBUTE_JOB_LIST
         //    so the kernel binds the child process into `job` atomically inside CreateProcessW.
         let mut attr_size: usize = 0;
-        let attr_count = if stdio.is_some() { 2 } else { 1 };
+        let attr_count = 1 + u32::from(stdio.is_some()) + u32::from(parent.is_some());
         let init_probe =
             unsafe { InitializeProcThreadAttributeList(LPPROC_THREAD_ATTRIBUTE_LIST(null_mut()), attr_count, 0, &mut attr_size) };
         if init_probe.is_ok() {
             // Unexpected success with NULL buffer; still require non-zero size.
         } else if let Err(e) = init_probe {
             if e.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult() || attr_size == 0 {
-                unsafe {
-                    let _ = CloseHandle(job);
-                }
                 return Err(ProcessError::Win32 {
                     op: "InitializeProcThreadAttributeList(size)",
                     source: e,
@@ -192,16 +216,13 @@ impl JobBoundChild {
         let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_storage.as_mut_ptr().cast());
 
         if let Err(e) = unsafe { InitializeProcThreadAttributeList(attr_list, attr_count, 0, &mut attr_size) } {
-            unsafe {
-                let _ = CloseHandle(job);
-            }
             return Err(ProcessError::Win32 {
                 op: "InitializeProcThreadAttributeList(init)",
                 source: e,
             });
         }
 
-        let mut job_list = [job];
+        let mut job_list = [HANDLE(job.as_raw_handle() as isize)];
         let update_res = unsafe {
             UpdateProcThreadAttribute(
                 attr_list,
@@ -216,12 +237,28 @@ impl JobBoundChild {
         if let Err(e) = update_res {
             unsafe {
                 DeleteProcThreadAttributeList(attr_list);
-                let _ = CloseHandle(job);
             }
             return Err(ProcessError::Win32 {
                 op: "UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_JOB_LIST)",
                 source: e,
             });
+        }
+
+        // A broker is in its own service-owned Job. Anchor the adapter in the API's
+        // job ancestry so replacing the broker cannot tear down the adapter.
+        let mut parent_handle = parent.map(|h| HANDLE(h.as_raw_handle() as isize));
+        if let Some(handle) = &mut parent_handle {
+            let result = unsafe {
+                UpdateProcThreadAttribute(
+                    attr_list, 0,
+                    windows::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize,
+                    Some((handle as *mut HANDLE).cast()), size_of::<HANDLE>(), None, None,
+                )
+            };
+            if let Err(source) = result {
+                unsafe { DeleteProcThreadAttributeList(attr_list) };
+                return Err(ProcessError::Win32 { op: "UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_PARENT_PROCESS)", source });
+            }
         }
 
         // 3. Build command line, Unicode environment block, and STARTUPINFOEXW.
@@ -251,7 +288,6 @@ impl JobBoundChild {
             } {
                 unsafe {
                     DeleteProcThreadAttributeList(attr_list);
-                    let _ = CloseHandle(job);
                 }
                 return Err(ProcessError::Win32 {
                     op: "UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_HANDLE_LIST)",
@@ -294,9 +330,6 @@ impl JobBoundChild {
         }
 
         if let Err(e) = create_res {
-            unsafe {
-                let _ = CloseHandle(job);
-            }
             return Err(ProcessError::Win32 {
                 op: "CreateProcessW",
                 source: e,
@@ -308,11 +341,7 @@ impl JobBoundChild {
             let _ = CloseHandle(proc_info.hThread);
         }
 
-        Ok(Self {
-            job,
-            process: proc_info.hProcess,
-            pid: proc_info.dwProcessId,
-        })
+        Ok((unsafe { OwnedHandle::from_raw_handle(proc_info.hProcess.0 as _) }, proc_info.dwProcessId))
     }
 
     pub fn pid(&self) -> u32 {

@@ -218,7 +218,7 @@ fn write_interrupted_swapping_journal(
     fs::write(
         &jpath,
         serde_json::to_vec_pretty(&serde_json::json!({
-            "version": 2,
+            "version": manifest["version"],
             "nonce": nonce,
             "xinference_home": home,
             "phase": "swapping",

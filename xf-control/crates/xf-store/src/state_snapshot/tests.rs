@@ -43,6 +43,49 @@ fn isolated_custom_paths(root: &std::path::Path) -> ResolvedStatePaths {
 }
 
 #[test]
+fn restores_m6_state_and_keeps_v2_snapshot_scope_compatible() {
+    let tmp = tempdir().unwrap();
+    let paths = isolated_custom_paths(tmp.path());
+    let baseline_files = [
+        paths.custom_model_v2_dir.join("builtin").join("llm").join("llm_models.json"),
+        paths.benchmark_dir().join("job.json"),
+        paths.worker_relaunch_journal(),
+    ];
+    for path in &baseline_files {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"baseline").unwrap();
+    }
+    let snap_dir = tmp.path().join("snapshot");
+    let manifest = capture_state_snapshot(&paths, &snap_dir).unwrap();
+    assert_eq!(manifest.version, super::STATE_VERSION);
+    for path in &baseline_files {
+        fs::write(path, b"after cutover").unwrap();
+    }
+
+    let added_log = paths.benchmark_dir().join("new-job.log");
+    fs::write(&added_log, b"added after cutover").unwrap();
+    restore_state_snapshot(&snap_dir, &paths).unwrap();
+    for path in &baseline_files {
+        assert_eq!(fs::read(path).unwrap(), b"baseline");
+    }
+    assert!(!added_log.exists());
+
+    // A v2 bundle has the exact prior key set. It still covers catalogs via `model`.
+    let mut legacy_manifest = manifest;
+    legacy_manifest.version = super::LEGACY_STATE_VERSION;
+    legacy_manifest.entries.retain(|entry| !matches!(entry.key.as_str(), "benchmark_dir" | "worker_relaunch_journal"));
+    fs::write(snap_dir.join("manifest.json"), serde_json::to_vec(&legacy_manifest).unwrap()).unwrap();
+    for path in &baseline_files {
+        fs::write(path, b"latest").unwrap();
+    }
+    restore_state_snapshot(&snap_dir, &paths).unwrap();
+    assert_eq!(fs::read(&baseline_files[0]).unwrap(), b"baseline");
+    for path in &baseline_files[1..] {
+        assert_eq!(fs::read(path).unwrap(), b"latest");
+    }
+}
+
+#[test]
 fn captures_uncheckpointed_wal_and_non_db_filename_via_online_backup() {
     let tmp = tempdir().unwrap();
     let paths = isolated_custom_paths(tmp.path());

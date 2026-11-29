@@ -19,6 +19,7 @@ use xf_protocol::{
 };
 
 use crate::hello_validator::{validate_hello, HelloExpectation, HelloValidationError};
+use crate::local_worker::LocalWorker;
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -76,6 +77,14 @@ impl DualChannelSession {
         opts: ReplicaStartOptions,
         system_settings: Option<&xf_store::SystemSettings>,
     ) -> Result<Self, RuntimeError> {
+        Self::start_with_worker(opts, system_settings, None).await
+    }
+
+    pub(crate) async fn start_with_worker(
+        opts: ReplicaStartOptions,
+        system_settings: Option<&xf_store::SystemSettings>,
+        local_worker: Option<&LocalWorker>,
+    ) -> Result<Self, RuntimeError> {
         let control_listener = TcpListener::bind("127.0.0.1:0").await?;
         let data_listener = TcpListener::bind("127.0.0.1:0").await?;
         let control_addr: SocketAddr = control_listener.local_addr()?;
@@ -103,7 +112,10 @@ impl DualChannelSession {
         if let Some(ss) = system_settings {
             ss.apply_to_env_map(&mut spawn_spec.env);
         }
-        let child = JobBoundChild::spawn(&spawn_spec)?;
+        let child = match local_worker {
+            Some(worker) => worker.spawn_adapter(spawn_spec).await?,
+            None => JobBoundChild::spawn(&spawn_spec)?,
+        };
 
         let hello_deadline = Duration::from_millis(opts.ipc.hello_timeout_ms);
         let allowed_roots: Vec<String> = opts

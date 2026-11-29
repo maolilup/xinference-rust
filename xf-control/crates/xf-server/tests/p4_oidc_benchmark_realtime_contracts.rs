@@ -300,7 +300,7 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
         bind_addr.clone(),
     ));
     let ops = OpsService::open(
-        &paths.xinference_home,
+        &paths,
         &bind_addr,
         CONTRACT_VERSION,
         settings.clone(),
@@ -315,7 +315,7 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
         redirect_uri: format!("{base_url}/api/oidc/callback"),
     }, auth.config().auth_enabled).unwrap();
     let benchmarks =
-        BenchmarkService::open(&paths.xinference_home, Some(PathBuf::from(FALLBACK_VENV))).unwrap();
+        BenchmarkService::open(paths.benchmark_dir(), Some(PathBuf::from(FALLBACK_VENV))).unwrap();
 
     // Verify stale active benchmark recovery -> "interrupted".
     let recovered = benchmarks.get("stale-running-1", false).unwrap();

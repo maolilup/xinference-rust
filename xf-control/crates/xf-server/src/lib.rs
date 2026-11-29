@@ -125,7 +125,7 @@ mod tests {
         let monitor_config = Arc::new(MonitorConfigStore::open(&paths.monitor_config_db).unwrap());
         let metrics = MetricsRegistry::new();
         let ops = OpsService::open(
-            &paths.xinference_home,
+            &paths,
             "127.0.0.1:19997",
             CONTRACT_VERSION,
             settings.clone(),
@@ -133,7 +133,7 @@ mod tests {
         )
         .unwrap();
         let oidc = OidcService::new();
-        let benchmarks = BenchmarkService::open(&paths.xinference_home, None).unwrap();
+        let benchmarks = BenchmarkService::open(paths.benchmark_dir(), None).unwrap();
         let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
 
         let state = Arc::new(AppState {

@@ -361,6 +361,7 @@ type LaunchPreparation = (
 );
 
 pub struct ReplicaSupervisor {
+    local_worker: Option<Arc<crate::local_worker::LocalWorker>>,
     abi_config: AbiBaseConfig,
     ipc_config: IpcRuntimeConfig,
     xinference_home: PathBuf,
@@ -403,6 +404,7 @@ impl ReplicaSupervisor {
             fallback_python_venv.clone(),
         );
         Self {
+            local_worker: None,
             abi_config,
             ipc_config,
             xinference_home,
@@ -435,6 +437,15 @@ impl ReplicaSupervisor {
     pub fn with_system_settings(mut self, settings: Arc<xf_store::SystemSettingsStore>) -> Self {
         self.system_settings = Some(settings);
         self
+    }
+
+    pub fn with_local_worker(mut self, worker: Arc<crate::local_worker::LocalWorker>) -> Self {
+        self.local_worker = Some(worker);
+        self
+    }
+
+    pub fn local_worker(&self) -> Option<&Arc<crate::local_worker::LocalWorker>> {
+        self.local_worker.as_ref()
     }
 
     pub fn with_test_adapter_overrides(mut self, allow: bool) -> Self {
@@ -860,7 +871,7 @@ impl ReplicaSupervisor {
         abi_for_session.writable_cache_dir = Some(self.writable_cache_dir.clone());
 
         let current_settings = self.system_settings.as_ref().map(|s| s.current());
-        let start_fut = MultiplexedSession::start_with_settings(
+        let start_fut = MultiplexedSession::start_with_worker(
             ReplicaStartOptions {
                 runtime_id: plan.replica_model_uid.clone(),
                 generation: self.next_generation(),
@@ -873,6 +884,7 @@ impl ReplicaSupervisor {
                 ipc,
             },
             current_settings.as_ref(),
+            self.local_worker.as_deref(),
         );
         let session = tokio::select! {
             res = start_fut => res?,

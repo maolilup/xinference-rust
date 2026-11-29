@@ -84,14 +84,14 @@ fn build_test_state(home: &Path, auth_enabled: bool, with_autostart_bg: bool) ->
     let monitor_config = Arc::new(MonitorConfigStore::open(&paths.monitor_config_db).unwrap());
     let metrics = MetricsRegistry::new();
     let ops = OpsService::open(
-        &paths.xinference_home,
+        &paths,
         "127.0.0.1:19997",
         CONTRACT_VERSION,
         settings.clone(),
         supervisor.clone(),
     )
     .unwrap();
-    let benchmarks = BenchmarkService::open(&paths.xinference_home, None).unwrap();
+    let benchmarks = BenchmarkService::open(paths.benchmark_dir(), None).unwrap();
     let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
     let state = Arc::new(AppState {
         paths,

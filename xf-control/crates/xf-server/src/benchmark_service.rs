@@ -211,10 +211,9 @@ pub struct BenchmarkService {
 
 impl BenchmarkService {
     pub fn open(
-        xinference_home: &Path,
+        directory: PathBuf,
         fallback_venv: Option<PathBuf>,
     ) -> anyhow::Result<Arc<Self>> {
-        let directory = xinference_home.join("benchmarks");
         fs::create_dir_all(&directory)?;
         let mut jobs = HashMap::new();
 

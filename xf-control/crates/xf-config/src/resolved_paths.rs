@@ -153,10 +153,34 @@ impl ResolvedStatePaths {
         }
     }
 
-    /// Typed dynamic list of writable state paths required for consistent backup / rollback snapshots
-    /// (SQLite DBs including `auth.db` favorites & `monitor_config.db`, persisted secrets, settings,
-    /// v2 + legacy custom registrations, and instance writable cache containing partial downloads).
+    pub fn benchmark_dir(&self) -> PathBuf {
+        self.xinference_home.join("benchmarks")
+    }
+
+    pub fn worker_relaunch_journal(&self) -> PathBuf {
+        self.xinference_home.join("worker-relaunches.json")
+    }
+
+    /// Include the entire instance model directory, including refreshed `v2/builtin` catalogs.
     pub fn snapshot_specs(&self) -> Vec<StatePathSpec> {
+        let mut specs = self.legacy_snapshot_specs();
+        specs.extend([
+            StatePathSpec {
+                key: "benchmark_dir".into(),
+                path: self.benchmark_dir(),
+                kind: StatePathKind::Directory,
+            },
+            StatePathSpec {
+                key: "worker_relaunch_journal".into(),
+                path: self.worker_relaunch_journal(),
+                kind: StatePathKind::File,
+            },
+        ]);
+        specs
+    }
+
+    /// Targets recorded by version 2 snapshots and restore journals.
+    pub fn legacy_snapshot_specs(&self) -> Vec<StatePathSpec> {
         vec![
             StatePathSpec {
                 key: "auth_db".to_string(),

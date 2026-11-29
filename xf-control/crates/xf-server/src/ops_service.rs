@@ -1,6 +1,5 @@
 use std::cmp::Ordering;
-use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
@@ -12,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use xf_config::ResolvedStatePaths;
 use xf_runtime::ReplicaSupervisor;
+use xf_runtime::local_worker::{LocalWorker, WorkerArtifact};
 use xf_store::SystemSettingsStore;
 
 mod worker_relaunch_journal;
@@ -289,22 +290,26 @@ pub struct OpsService {
     contract_version: String,
     bind_addr: String,
     settings: Arc<SystemSettingsStore>,
-    worker_journal: WorkerRelaunchJournal,
+    local_worker: Option<Arc<LocalWorker>>,
+    worker_journal: Mutex<WorkerRelaunchJournal>,
+    worker_submit: tokio::sync::Mutex<()>,
 }
 
 impl OpsService {
     pub fn open(
-        xinference_home: &Path,
+        paths: &ResolvedStatePaths,
         bind_addr: impl Into<String>,
         contract_version: impl Into<String>,
         settings: Arc<SystemSettingsStore>,
-        _supervisor: Arc<ReplicaSupervisor>,
+        supervisor: Arc<ReplicaSupervisor>,
     ) -> Result<Arc<Self>, OpsError> {
         Ok(Arc::new(Self {
             contract_version: contract_version.into(),
             bind_addr: bind_addr.into(),
             settings,
-            worker_journal: WorkerRelaunchJournal::open(xinference_home)?,
+            local_worker: supervisor.local_worker().cloned(),
+            worker_journal: Mutex::new(WorkerRelaunchJournal::open(&paths.worker_relaunch_journal())?),
+            worker_submit: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -379,11 +384,15 @@ impl OpsService {
             )));
         }
         let index_url = resolve_upgrade_index_url(&self.settings);
-        check_package_updates(&self.contract_version, &index_url).await
+        let version = match &self.local_worker {
+            Some(worker) => worker.identity().await.map_err(|e| OpsError::ServiceUnavailable(e.to_string()))?.version,
+            None => self.contract_version.clone(),
+        };
+        check_package_updates(&version, &index_url).await
     }
 
     pub async fn relaunch_worker(
-        &self,
+        self: &Arc<Self>,
         worker_address: &str,
         raw_body: &[u8],
     ) -> Result<WorkerRelaunchRecord, OpsError> {
@@ -393,34 +402,60 @@ impl OpsService {
             )));
         }
         let params = parse_relaunch_body(raw_body)?;
-        if let Some(existing) = params
-            .request_id
-            .as_deref()
-            .and_then(|id| self.worker_journal.find_by_request_id(id))
+        let _submit = self.worker_submit.lock().await;
         {
-            if !existing.matches_request(worker_address, params.version.as_deref()) {
-                return Err(OpsError::Conflict(
-                    "request_id already names a different worker relaunch".into(),
-                ));
+            let journal = self.worker_journal.lock().unwrap();
+            if let Some(existing) = params.request_id.as_deref().and_then(|id| journal.find_by_request_id(id)) {
+                if !existing.matches_request(worker_address, params.version.as_deref()) {
+                    return Err(OpsError::Conflict("request_id already names a different Worker relaunch".into()));
+                }
+                return Ok(existing.clone());
             }
-            return Ok(existing.clone());
+            if let Some(existing) = journal.in_progress() {
+                if !existing.matches_request(worker_address, params.version.as_deref()) {
+                    return Err(OpsError::Conflict("Worker already has a relaunch in progress".into()));
+                }
+                return Ok(existing.clone());
+            }
         }
-        if let Some(version) = params.version.as_deref() {
-            require_newer_version(version, &self.contract_version)?;
-        }
-        Err(OpsError::BadRequest(
-            "The embedded local Worker does not support independent relaunch".into(),
-        ))
+        let worker = self.local_worker.clone().ok_or_else(|| {
+            OpsError::BadRequest("No managed local Worker is configured".into())
+        })?;
+        let source = worker.identity().await.map_err(|e| OpsError::ServiceUnavailable(e.to_string()))?;
+        let target = params.version.as_deref().map(|version| {
+            require_newer_version(version, &source.version)?;
+            let configured = crate::hosted_supervisor::HostedUpgradeTarget::from_env()
+                .map_err(|e| OpsError::BadRequest(e.to_string()))?
+                .ok_or_else(|| OpsError::BadRequest("No server-configured Worker upgrade artifact".into()))?;
+            let requested = parse_stable_version(version).map_err(OpsError::BadRequest)?;
+            let offered = parse_stable_version(&configured.version).map_err(OpsError::BadRequest)?;
+            if compare_versions(&requested, &offered) != Ordering::Equal {
+                return Err(OpsError::BadRequest("Server-configured artifact does not match requested Worker version".into()));
+            }
+            let executable = std::fs::canonicalize(configured.executable).map_err(|e| {
+                OpsError::BadRequest(format!("Worker upgrade artifact unavailable: {e}"))
+            })?;
+            Ok(WorkerArtifact { executable, version: configured.version })
+        }).transpose()?;
+        let record = WorkerRelaunchRecord::starting(worker_address, &source, &params);
+        self.worker_journal.lock().unwrap().insert(record.clone())?;
+        let ops = self.clone();
+        let id = record.operation_id.clone();
+        tokio::spawn(async move {
+            let outcome = worker.relaunch(&source, target).await.map_err(|e| e.to_string());
+            ops.worker_journal.lock().unwrap().finish(&id, outcome);
+        });
+        Ok(record)
     }
 
     pub fn list_worker_relaunches(&self) -> Vec<WorkerRelaunchRecord> {
-        self.worker_journal.list()
+        self.worker_journal.lock().unwrap().list()
     }
 
     pub fn get_worker_relaunch(
         &self,
         operation_id: &str,
     ) -> Result<WorkerRelaunchRecord, OpsError> {
-        self.worker_journal.get(operation_id)
+        self.worker_journal.lock().unwrap().get(operation_id)
     }
 }

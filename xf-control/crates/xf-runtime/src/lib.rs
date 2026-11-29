@@ -3,6 +3,7 @@ pub mod download_manager;
 pub mod dual_channel_session;
 pub mod gpu_allocator;
 mod launch_progress;
+pub mod local_worker;
 pub mod hello_validator;
 pub mod maintenance_service;
 pub mod model_reload;

@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 use xf_config::{AbiBaseConfig, AuthRuntimeConfig, IpcRuntimeConfig, ResolvedStatePaths};
 use xf_registry::RegistryFacade;
+use xf_runtime::local_worker::{LocalWorker, WorkerArtifact};
 use xf_runtime::{AutostartScheduler, DownloadManager, MaintenanceService, ReplicaSupervisor};
 use xf_server::routes::cluster_routes::CONTRACT_VERSION;
 use xf_server::{
@@ -86,6 +87,14 @@ fn build_test_state(
         .with_test_adapter_overrides(true)
         .with_auto_create_venv(false)
         .with_system_settings(settings.clone())
+        .with_local_worker(Arc::new(LocalWorker::new(
+            WorkerArtifact {
+                executable: PathBuf::from(env!("CARGO_BIN_EXE_xf-server")),
+                version: CONTRACT_VERSION.into(),
+            },
+            IpcRuntimeConfig::default().hello_timeout_ms,
+            IpcRuntimeConfig::default().shutdown_grace_ms,
+        )))
         .with_host_gpus(vec!["0".to_string()]),
     );
     let autostart = Arc::new(AutostartScheduler::new(supervisor.clone(), history.clone()));
@@ -106,14 +115,14 @@ fn build_test_state(
         "127.0.0.1:19997".to_string(),
     ));
     let ops = OpsService::open(
-        &paths.xinference_home,
+        &paths,
         "127.0.0.1:19997",
         CONTRACT_VERSION,
         settings.clone(),
         supervisor.clone(),
     )
     .unwrap();
-    let benchmarks = BenchmarkService::open(&paths.xinference_home, None).unwrap();
+    let benchmarks = BenchmarkService::open(paths.benchmark_dir(), None).unwrap();
     let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
 
     let state = Arc::new(AppState {
@@ -311,7 +320,7 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
     assert_eq!(ui2["grafana_url"], "");
 
     // 2. Prometheus /metrics after mock LLM request
-    let (st_launch, _) = send_req(
+    let (st_launch, launch_body) = send_req(
         &app,
         Method::POST,
         "/v1/models",
@@ -326,7 +335,7 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
         })),
     )
     .await;
-    assert_eq!(st_launch, StatusCode::OK);
+    assert_eq!(st_launch, StatusCode::OK, "model Worker launch: {launch_body}");
 
     let (st_chat, _) = send_req(
         &app,
@@ -525,18 +534,59 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
         Method::POST,
         "/v1/workers/127.0.0.1:19997/relaunch",
         Some(&jwt),
-        Some(json!({ "request_id": "wk-new", "version": "4.3.0" })),
+        Some(json!({ "request_id": "wk-new" })),
     )
     .await;
     assert_eq!(
         st_wk_rel,
-        StatusCode::BAD_REQUEST,
+        StatusCode::ACCEPTED,
         "worker relaunch: {wk_rel}"
     );
-    assert!(wk_rel["detail"]
-        .as_str()
-        .unwrap()
-        .contains("independent relaunch"));
+    assert_eq!(wk_rel["status"], "starting");
+    let source_worker_pid = wk_rel["source_pid"].as_u64().unwrap() as u32;
+    let model_pid = state.supervisor.get_replicas("prom-llm").unwrap()[0].pid;
+    let worker_operation = wk_rel["operation_id"].as_str().unwrap();
+    let operation_path = format!("/v1/worker-relaunches/{worker_operation}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let done = loop {
+        let (status, row) = send_req(&app, Method::GET, &operation_path, Some(&jwt), None).await;
+        assert_eq!(status, StatusCode::OK);
+        if row["status"] != "starting" {
+            break row;
+        }
+        assert!(Instant::now() < deadline, "Worker did not finish relaunch");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(done["status"], "succeeded", "worker result: {done}");
+    assert_eq!(done["target_version"], CONTRACT_VERSION);
+    let target_worker_pid = done["target_pid"].as_u64().unwrap() as u32;
+    assert_ne!(target_worker_pid, source_worker_pid);
+    let processes = sysinfo::System::new_all();
+    assert!(processes.process(sysinfo::Pid::from_u32(source_worker_pid)).is_none());
+    assert!(processes.process(sysinfo::Pid::from_u32(target_worker_pid)).is_some());
+    assert_eq!(state.supervisor.get_replicas("prom-llm").unwrap()[0].pid, model_pid);
+    let (retry_status, retry) = send_req(
+        &app, Method::POST, "/v1/workers/127.0.0.1:19997/relaunch", Some(&jwt),
+        Some(json!({ "request_id": "wk-new" })),
+    ).await;
+    assert_eq!(retry_status, StatusCode::ACCEPTED);
+    assert_eq!(retry["operation_id"], worker_operation);
+    assert_eq!(retry["target_pid"], target_worker_pid);
+
+    // The replacement executable reports 4.2.0 even when the provisioned target is 4.3.0.
+    // A bad target must leave the same live Worker and the model's session usable.
+    let worker = state.supervisor.local_worker().unwrap();
+    let healthy = worker.identity().await.unwrap();
+    let rejected = worker.relaunch(&healthy, Some(WorkerArtifact {
+        executable: PathBuf::from(env!("CARGO_BIN_EXE_xf-server")),
+        version: "4.3.0".into(),
+    })).await;
+    assert!(rejected.is_err());
+    assert_eq!(worker.identity().await.unwrap().pid, target_worker_pid);
+    let (status, reply) = send_req(&app, Method::POST, "/v1/chat/completions", Some(&jwt), Some(json!({
+        "model": "prom-llm", "messages": [{"role": "user", "content": "still alive"}]
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "model after Worker relaunch: {reply}");
 
     let (st_wk_idem, wk_idem) = send_req(
         &app,
@@ -563,7 +613,8 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
 
     let journal: Value = serde_json::from_slice(&fs::read(worker_journal).unwrap()).unwrap();
     let records = journal["operations"].as_object().unwrap();
-    assert_eq!(records.len(), 2);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[worker_operation]["target_pid"], target_worker_pid);
     let legacy = &records["legacy-operation"];
     assert_eq!(legacy["status"], "failed");
     for field in ["source_incarnation", "target_worker", "python_executable"] {
@@ -598,6 +649,8 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
     let hosted_home = tmp.path().join("xf-hosted-home");
     fs::create_dir_all(&hosted_home).unwrap();
     let bin_path = env!("CARGO_BIN_EXE_xf-server");
+    let wrong_version_candidate = tmp.path().join("xf-server-upgrade-candidate.exe");
+    fs::copy(bin_path, &wrong_version_candidate).unwrap();
     let mut hosted_proc = tokio::process::Command::new(bin_path)
         .args([
             "--host",
@@ -615,8 +668,8 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
             "XINFERENCE_UPGRADE_INDEX_URL",
             format!("http://{pypi_addr}/simple"),
         )
-        .env_remove("XF_HOSTED_UPGRADE_EXECUTABLE")
-        .env_remove("XF_HOSTED_UPGRADE_VERSION")
+        .env("XF_HOSTED_UPGRADE_EXECUTABLE", &wrong_version_candidate)
+        .env("XF_HOSTED_UPGRADE_VERSION", "4.3.0")
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -659,7 +712,7 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
 
     let unavailable_upgrade = client
         .post(format!("{base_url}/v1/api/relaunch"))
-        .json(&json!({ "request_id": "api-upgrade-1", "version": "4.3.0" }))
+        .json(&json!({ "request_id": "api-upgrade-missing", "version": "4.4.0" }))
         .send()
         .await
         .unwrap();
@@ -667,6 +720,35 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
         unavailable_upgrade.status(),
         reqwest::StatusCode::SERVICE_UNAVAILABLE
     );
+
+    // Metadata advertises 4.3.0, but the actual replacement still reports 4.2.0.
+    let bad_artifact = client.post(format!("{base_url}/v1/api/relaunch"))
+        .json(&json!({ "request_id": "api-version-mismatch", "version": "4.3.0" }))
+        .send().await.unwrap();
+    assert_eq!(bad_artifact.status(), reqwest::StatusCode::ACCEPTED);
+    let bad_artifact: Value = bad_artifact.json().await.unwrap();
+    let operation = bad_artifact["operation_id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(response) = client.get(format!("{base_url}/v1/api-relaunches/{operation}")).send().await {
+            if response.status().is_success() {
+                let state: Value = response.json().await.unwrap();
+                assert_ne!(state["status"], "succeeded", "bad-version artifact was accepted: {state}");
+                if state["status"] == "failed" {
+                    let error = state["error"].as_str().unwrap();
+                    assert!(error.contains("reported 4.2.0"), "{state}");
+                    assert!(error.contains("original version 4.2.0 is serving as PID"), "{state}");
+                    break;
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "original hosted service did not recover");
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+    let recovered: Value = client.get(format!("{base_url}/v1/cluster/version"))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(recovered["version"], CONTRACT_VERSION);
+    // A successful same-version relaunch below confirms the recovered host is usable.
 
     let rel_resp = client
         .post(format!("{base_url}/v1/api/relaunch"))

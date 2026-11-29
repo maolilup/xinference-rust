@@ -212,10 +212,18 @@ impl MultiplexedSession {
         opts: ReplicaStartOptions,
         system_settings: Option<&xf_store::SystemSettings>,
     ) -> Result<Arc<Self>, RuntimeError> {
+        Self::start_with_worker(opts, system_settings, None).await
+    }
+
+    pub(crate) async fn start_with_worker(
+        opts: ReplicaStartOptions,
+        system_settings: Option<&xf_store::SystemSettings>,
+        local_worker: Option<&crate::local_worker::LocalWorker>,
+    ) -> Result<Arc<Self>, RuntimeError> {
         let send_bound = opts.ipc.data_send_queue_bound.max(1);
         let recv_bound = opts.ipc.data_recv_queue_bound.max(1);
         let ctrl_bound = opts.ipc.control_queue_bound.max(1);
-        let raw = DualChannelSession::start_with_settings(opts, system_settings).await?;
+        let raw = DualChannelSession::start_with_worker(opts, system_settings, local_worker).await?;
         Ok(Self::from_handshaked_with_bounds(
             raw, send_bound, recv_bound, ctrl_bound,
         ))

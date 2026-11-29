@@ -15,6 +15,7 @@ use xf_runtime::{
     AutostartScheduler, DownloadManager, DownloadWorkerConfig, MaintenanceService,
     ReplicaSupervisor,
 };
+use xf_runtime::local_worker::{run_local_worker, LocalWorker, WorkerArtifact};
 use xf_store::{
     AuthFacade, FavoritesStore, LaunchHistoryStore, MonitorConfigStore, SystemSettingsStore,
 };
@@ -36,6 +37,10 @@ mod stop_write_guard;
 
 #[derive(Debug, Subcommand)]
 enum ServerCommand {
+    #[command(hide = true)]
+    WorkerHost,
+    /// Report build metadata for the exact executable being qualified for release.
+    BuildInfo,
     /// Offline / pre-cutover state snapshot, verification, restore, and crash-journal recovery.
     State {
         #[command(subcommand)]
@@ -92,13 +97,30 @@ struct CliArgs {
     hosted: bool,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let args = CliArgs::parse();
-    if let Some(ServerCommand::State { action }) = args.command {
-        return state_cli::run_state_command(action);
+    match args.command {
+        Some(ServerCommand::State { action }) => return state_cli::run_state_command(action),
+        Some(ServerCommand::WorkerHost) => {
+            return Ok(tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(run_local_worker(CONTRACT_VERSION))?);
+        }
+        Some(ServerCommand::BuildInfo) => {
+            println!("{}", json!({
+                "source_revision": option_env!("XF_BUILD_COMMIT"),
+                "contract_version": CONTRACT_VERSION,
+                "debug_assertions": cfg!(debug_assertions),
+            }));
+            return Ok(());
+        }
+        None => {}
     }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run_server(args))
+}
 
+async fn run_server(args: CliArgs) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -177,6 +199,14 @@ async fn main() -> anyhow::Result<()> {
     let abi_config = AbiBaseConfig::from_env(adapter_parent);
     let mut ipc_config = IpcRuntimeConfig::default();
     ipc_config.max_in_flight = args.max_in_flight.max(1);
+    let local_worker = Arc::new(LocalWorker::new(
+        WorkerArtifact {
+            executable: std::env::current_exe()?,
+            version: CONTRACT_VERSION.into(),
+        },
+        ipc_config.hello_timeout_ms,
+        ipc_config.shutdown_grace_ms,
+    ));
 
     let supervisor = Arc::new(
         ReplicaSupervisor::new(
@@ -188,7 +218,8 @@ async fn main() -> anyhow::Result<()> {
             paths.writable_virtualenv_dir.clone(),
             args.fallback_venv.clone(),
         )
-        .with_system_settings(settings.clone()),
+        .with_system_settings(settings.clone())
+        .with_local_worker(local_worker),
     );
 
     let worker_cfg = DownloadWorkerConfig::from_server_paths(
@@ -216,14 +247,14 @@ async fn main() -> anyhow::Result<()> {
     ));
 
     let ops = OpsService::open(
-        &paths.xinference_home,
+        &paths,
         &bind_addr,
         CONTRACT_VERSION,
         settings.clone(),
         supervisor.clone(),
     )
     .map_err(|e| anyhow::anyhow!("Failed initializing ops service: {e:?}"))?;
-    let benchmarks = BenchmarkService::open(&paths.xinference_home, args.fallback_venv.clone())
+    let benchmarks = BenchmarkService::open(paths.benchmark_dir(), args.fallback_venv.clone())
         .map_err(|e| anyhow::anyhow!("Failed initializing benchmark service: {e:?}"))?;
 
     let autostart = Arc::new(AutostartScheduler::new(supervisor.clone(), history.clone()));
