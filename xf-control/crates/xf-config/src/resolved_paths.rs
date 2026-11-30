@@ -62,6 +62,8 @@ pub struct ResolvedStatePaths {
     /// `XINFERENCE_MODEL_DIR`: custom registrations live in `v2/<type>` with legacy `<type>`.
     pub custom_model_dir: PathBuf,
     pub custom_model_v2_dir: PathBuf,
+    /// Python model workers' state root, including the upstream hub caches.
+    pub model_runtime_home: PathBuf,
     /// Read-only built-in catalog directory (`xinference/model`).
     pub builtin_catalog_dir: PathBuf,
     /// Optional read-only shared weight cache root (reused for model loading; NEVER mutated).
@@ -97,6 +99,48 @@ impl ResolvedStatePaths {
         builtin_catalog_dir: &Path,
         cache_dir: Option<PathBuf>,
         frontend_dist: Option<PathBuf>,
+        env_lookup: F,
+    ) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        Self::resolve_with_defaults(
+            xinference_home,
+            builtin_catalog_dir,
+            cache_dir,
+            frontend_dist,
+            false,
+            env_lookup,
+        )
+    }
+
+    /// Preserve Xinference's state databases while writing model assets to an installed instance's own roots.
+    pub fn resolve_for_installation(
+        xinference_home: &Path,
+        builtin_catalog_dir: &Path,
+        cache_dir: Option<PathBuf>,
+        frontend_dist: Option<PathBuf>,
+    ) -> Self {
+        Self::resolve_with_defaults(
+            xinference_home,
+            builtin_catalog_dir,
+            cache_dir,
+            frontend_dist,
+            true,
+            |name| std::env::var(name).ok(),
+        )
+    }
+
+    pub fn legacy_virtualenv_dir(xinference_home: &Path) -> PathBuf {
+        xinference_home.join("virtualenv").join("v4")
+    }
+
+    fn resolve_with_defaults<F>(
+        xinference_home: &Path,
+        builtin_catalog_dir: &Path,
+        cache_dir: Option<PathBuf>,
+        frontend_dist: Option<PathBuf>,
+        installed: bool,
         mut env_lookup: F,
     ) -> Self
     where
@@ -122,8 +166,15 @@ impl ResolvedStatePaths {
         let custom_model_dir = lookup("XINFERENCE_MODEL_DIR")
             .unwrap_or_else(|| xinference_home.join("model"));
         let custom_model_v2_dir = custom_model_dir.join("v2");
+        let model_write_home = if installed {
+            xinference_home.join("xf-server")
+        } else {
+            xinference_home.to_path_buf()
+        };
+        let cache_dir =
+            cache_dir.or_else(|| installed.then(|| xinference_home.join("cache").join("v2")));
         let raw_writable_cache = lookup("XINFERENCE_WRITABLE_CACHE_DIR")
-            .unwrap_or_else(|| xinference_home.join("cache").join("v2"));
+            .unwrap_or_else(|| model_write_home.join("cache").join("v2"));
         let writable_cache_dir =
             if raw_writable_cache.file_name().and_then(|n| n.to_str()) == Some("v2") {
                 raw_writable_cache
@@ -131,7 +182,7 @@ impl ResolvedStatePaths {
                 raw_writable_cache.join("v2")
             };
         let writable_virtualenv_dir = lookup("XINFERENCE_WRITABLE_VIRTUALENV_DIR")
-            .unwrap_or_else(|| xinference_home.join("virtualenv").join("v4"));
+            .unwrap_or_else(|| Self::legacy_virtualenv_dir(&model_write_home));
 
         Self {
             xinference_home: xinference_home.to_path_buf(),
@@ -145,6 +196,7 @@ impl ResolvedStatePaths {
             system_settings_file,
             custom_model_dir,
             custom_model_v2_dir,
+            model_runtime_home: model_write_home,
             builtin_catalog_dir: builtin_catalog_dir.to_path_buf(),
             cache_dir,
             writable_cache_dir,
@@ -234,17 +286,17 @@ impl ResolvedStatePaths {
             },
             StatePathSpec {
                 key: "huggingface_hub_cache".to_string(),
-                path: self.xinference_home.join("huggingface"),
+                path: self.model_runtime_home.join("huggingface"),
                 kind: StatePathKind::Directory,
             },
             StatePathSpec {
                 key: "modelscope_cache".to_string(),
-                path: self.xinference_home.join("modelscope"),
+                path: self.model_runtime_home.join("modelscope"),
                 kind: StatePathKind::Directory,
             },
             StatePathSpec {
                 key: "openmind_hub_cache".to_string(),
-                path: self.xinference_home.join("openmind_hub"),
+                path: self.model_runtime_home.join("openmind_hub"),
                 kind: StatePathKind::Directory,
             },
         ]
@@ -330,6 +382,12 @@ pub fn normalize_path_for_containment(path: &Path) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
+pub fn model_paths_overlap(first: &Path, second: &Path) -> Result<bool, String> {
+    let first = normalize_path_for_containment(first)?;
+    let second = normalize_path_for_containment(second)?;
+    Ok(path_is_within(&first, &second) || path_is_within(&second, &first))
+}
+
 fn path_is_within(candidate: &Path, root: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -349,6 +407,28 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::fs;
+
+    #[test]
+    fn installed_migration_preserves_account_state_and_separates_model_assets() {
+        let home = Path::new("test-home");
+        let paths =
+            ResolvedStatePaths::resolve_with_defaults(home, home, None, None, true, |_| None);
+        assert_eq!(paths.auth_db, home.join("auth/auth.db"));
+        assert_eq!(paths.model_runtime_home, home.join("xf-server"));
+        assert_eq!(
+            paths.legacy_snapshot_specs().into_iter()
+                .find(|spec| spec.key == "huggingface_hub_cache").unwrap().path,
+            home.join("xf-server/huggingface")
+        );
+        assert_eq!(paths.cache_dir, Some(home.join("cache/v2")));
+        assert_eq!(paths.writable_cache_dir, home.join("xf-server/cache/v2"));
+        assert_eq!(
+            paths.writable_virtualenv_dir,
+            home.join("xf-server/virtualenv/v4")
+        );
+        assert!(!model_paths_overlap(&paths.writable_cache_dir, &home.join("cache/v2")).unwrap());
+        assert!(model_paths_overlap(&home.join("cache/v2/child"), &home.join("cache/v2")).unwrap());
+    }
 
     #[test]
     fn rejects_external_override_without_touching_sentinel_file() {

@@ -17,8 +17,8 @@ pub use rate_limit_config::{
     DEFAULT_KEY_MAX_FAILURES, DEFAULT_KEY_WINDOW_SECONDS,
 };
 pub use resolved_paths::{
-    normalize_path_for_containment, ResolvedStatePaths, StatePathKind, StatePathSpec,
-    ISOLATED_STATE_ENV_VARS,
+    model_paths_overlap, normalize_path_for_containment, ResolvedStatePaths, StatePathKind,
+    StatePathSpec, ISOLATED_STATE_ENV_VARS,
 };
 pub use runtime_config::{
     AuthRuntimeConfig, DEFAULT_ACCESS_TOKEN_EXPIRE_MINUTES, DEFAULT_PASSWORD_MIN_LENGTH,

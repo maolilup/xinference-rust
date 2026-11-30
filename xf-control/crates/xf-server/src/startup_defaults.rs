@@ -297,6 +297,7 @@ mod tests {
             adapter_python_dir: dir.path().to_path_buf(),
             abi_site_packages: BTreeMap::new(),
             extra_path_entries: Vec::new(),
+            model_runtime_paths: None,
         };
         enrich_abi_config_from_venv(&mut abi_cfg, Some(&found_venv));
         assert_eq!(
@@ -374,6 +375,7 @@ mod tests {
             adapter_python_dir: explicit_adapter.clone(),
             abi_site_packages: BTreeMap::from([("3.12".to_string(), vec![explicit_abi.clone()])]),
             extra_path_entries: Vec::new(),
+            model_runtime_paths: None,
         };
         enrich_abi_config_from_venv(&mut abi_cfg, Some(&venv));
         assert_eq!(abi_cfg.base_paths_for_abi("3.12").unwrap(), &[explicit_abi]);

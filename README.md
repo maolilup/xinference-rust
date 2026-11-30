@@ -97,15 +97,15 @@ xf-control/
 
 ### 安装
 
-在仓库根目录使用 Rust 1.91 从源码安装。
+在仓库根目录打开 PowerShell。安装需要 Rust 1.91，脚本会从源码编译 `xf-server` 并准备 Python 3.12 和 Xinference v4.2.0 运行环境。
 
 ```powershell
-cargo install --path xf-control/crates/xf-server --locked
+.\xf-control\scripts\install.ps1
 ```
 
 ### 启动
 
-在仓库根目录运行以下命令。运行模型需要 Xinference v4.2.0 Python 环境，已有环境可在启动前激活。
+安装完成后，打开新的终端，在任意目录启动。
 
 ```powershell
 xf-server
@@ -117,8 +117,8 @@ xf-server
 - `-H`、`-p`、`--log-level` 与上游 `xinference-local` 对应。第一次启用鉴权时，从启动终端的标准错误输出读取管理员初始化令牌。
 - 如需在另一台机器上使用自己的构建，可在仓库根目录用 `.\xf-control\scripts\build-portable.ps1` 编译，重映射构建机的源码和依赖路径。迁移时显式配置目标机器的 `--model-dir`、`--adapter-dir` 和 Python 环境，或让程序从源码检出及已激活的环境发现这些资源。
 - `--xinference-home` / `XINFERENCE_HOME`：指定数据根目录（默认 `~/.xinference`）。
-- `--fallback-venv <VENV_DIR>`：未在当前终端激活虚拟环境时，显式指定你的 Xinference `v4.2.0` Python 环境；程序会自动读取其 Python ABI 底座。
-- `--cache-dir <EXISTING_CACHE_V2_DIR>` 与 `XINFERENCE_VIRTUAL_ENV_DIR=<EXISTING_V4_VENV_DIR>`：只读复用已有 Xinference 权重缓存或 `v4` 模型虚拟环境（不写入原目录）。
+- `--fallback-venv <VENV_DIR>`：显式覆盖安装时准备的 Python 底座，需要是兼容的 Xinference `v4.2.0` 环境。
+- `--cache-dir <EXISTING_CACHE_V2_DIR>` 与 `XINFERENCE_VIRTUAL_ENV_DIR=<EXISTING_V4_VENV_DIR>`：指定用于只读复用的模型缓存与虚拟环境。安装版默认从 `XINFERENCE_HOME` 下原有的 `cache/v2` 和 `virtualenv/v4` 读取，新缓存和虚拟环境写入 `XINFERENCE_HOME/xf-server/`。
 - `--hosted`：启用受管子进程自重启。`xf-server build-info` 查看构建信息。
 - 切换前备份与恢复：
 

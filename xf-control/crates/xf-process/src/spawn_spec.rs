@@ -72,6 +72,9 @@ pub fn build_adapter_spawn_spec(
         "XINFERENCE_HOME".to_string(),
         launch.xinference_home.to_string_lossy().into_owned(),
     );
+    env_map.extend(abi_cfg.model_environment().map(|(k, p)| {
+        (k.into(), p.to_string_lossy().into_owned())
+    }));
     if let Some(ref writable_cache) = launch.writable_cache_dir {
         let writable_root = if writable_cache.file_name().and_then(|n| n.to_str()) == Some("v2") {
             writable_cache.parent().unwrap_or(writable_cache).to_path_buf()

@@ -97,15 +97,15 @@ xf-control/
 
 ### Install
 
-From the repository root, install from source using Rust 1.91.
+Open PowerShell in the repository root with Rust 1.91 installed. The script builds `xf-server` from source and prepares a Python 3.12 environment with Xinference v4.2.0.
 
 ```powershell
-cargo install --path xf-control/crates/xf-server --locked
+.\xf-control\scripts\install.ps1
 ```
 
 ### Start
 
-Run the following command from the repository root. Running models requires a Xinference v4.2.0 Python environment. If you already have one, activate it before starting.
+After installation, open a new terminal and run this command from any directory.
 
 ```powershell
 xf-server
@@ -117,8 +117,8 @@ Optional overrides:
 - The `-H`, `-p`, and `--log-level` flags match `xinference-local`. On first startup with authentication enabled, read the admin setup token from the server terminal's standard error stream.
 - To build for another machine, run `.\xf-control\scripts\build-portable.ps1` from the repository root to remap source and dependency paths. On the target machine, set `--model-dir`, `--adapter-dir`, and the Python environment, or let the server discover them from the source checkout and the active environment.
 - `--xinference-home` / `XINFERENCE_HOME`: custom state root (defaults to `~/.xinference`).
-- `--fallback-venv <VENV_DIR>`: point to your Xinference `v4.2.0` Python environment when no `VIRTUAL_ENV` is active; its base `site-packages` ABI is picked up automatically.
-- `--cache-dir <EXISTING_CACHE_V2_DIR>` and `XINFERENCE_VIRTUAL_ENV_DIR=<EXISTING_V4_VENV_DIR>`: reuse existing model caches or `v4` virtualenvs in read-only mode (zero writes to those directories).
+- `--fallback-venv <VENV_DIR>` overrides the installed Python environment with a compatible Xinference `v4.2.0` environment.
+- Use `--cache-dir <EXISTING_CACHE_V2_DIR>` and `XINFERENCE_VIRTUAL_ENV_DIR=<EXISTING_V4_VENV_DIR>` for read-only reuse. By default the installed server reads from the existing `cache/v2` and `virtualenv/v4` under `XINFERENCE_HOME` and writes new caches and virtualenvs under `XINFERENCE_HOME/xf-server/`.
 - `--hosted` enables API-triggered self-relaunch. Run `xf-server build-info` to inspect the build.
 - Back up or restore state before switching over:
 

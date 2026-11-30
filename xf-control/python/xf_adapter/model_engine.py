@@ -106,10 +106,14 @@ def _install_lazy_model_pkg_shim() -> None:
     while `XF_READONLY_CACHE_DIR` serves strictly as a read-only fallback via two-tier lookup.
     """
     cache_override = os.environ.get("XINFERENCE_CACHE_DIR", "").strip()
-    if cache_override:
+    registry_dir = os.environ.get("XF_MODEL_REGISTRY_DIR", "").strip()
+    if cache_override or registry_dir:
         import xinference.constants as _xf_const  # type: ignore
 
-        _xf_const.XINFERENCE_CACHE_DIR = cache_override
+        if cache_override:
+            _xf_const.XINFERENCE_CACHE_DIR = cache_override
+        if registry_dir:
+            _xf_const.XINFERENCE_MODEL_DIR = registry_dir
 
     if "xinference.model" not in sys.modules:
         import xinference  # type: ignore

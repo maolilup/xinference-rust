@@ -8,6 +8,7 @@ use xf_store::{
     verify_state_snapshot,
 };
 
+use crate::installed_layout;
 use crate::stop_write_guard::StopWriteGuard;
 
 #[derive(Debug, Args)]
@@ -26,16 +27,18 @@ pub struct StatePathArgs {
 }
 
 impl StatePathArgs {
-    pub fn resolve(&self) -> ResolvedStatePaths {
+    pub fn resolve(&self) -> anyhow::Result<ResolvedStatePaths> {
         let catalog_dir = self
             .model_dir
             .clone()
             .unwrap_or_else(|| self.xinference_home.join("model"));
-        ResolvedStatePaths::resolve(
+        let exe = std::env::current_exe()?;
+        installed_layout::resolve_state_paths(
             &self.xinference_home,
             &catalog_dir,
             self.cache_dir.clone(),
             None,
+            installed_layout::discover(exe.parent())?.as_deref(),
         )
     }
 }
@@ -111,7 +114,7 @@ pub fn run_state_command(cmd: StateCommand) -> anyhow::Result<()> {
             check_stopped_addr,
             check_stopped_pids,
         } => {
-            let paths = path_args.resolve();
+            let paths = path_args.resolve()?;
             let guard = StopWriteGuard::verify_before(
                 &paths,
                 &check_stopped_addr,
@@ -138,7 +141,7 @@ pub fn run_state_command(cmd: StateCommand) -> anyhow::Result<()> {
             paths: path_args,
             snapshot_dir,
         } => {
-            let paths = path_args.resolve();
+            let paths = path_args.resolve()?;
             let manifest = verify_state_snapshot(&snapshot_dir, &paths)?;
             println!(
                 "{}",
@@ -157,7 +160,7 @@ pub fn run_state_command(cmd: StateCommand) -> anyhow::Result<()> {
             check_stopped_addr,
             check_stopped_pids,
         } => {
-            let paths = path_args.resolve();
+            let paths = path_args.resolve()?;
             let guard = StopWriteGuard::verify_before(
                 &paths,
                 &check_stopped_addr,
@@ -182,7 +185,7 @@ pub fn run_state_command(cmd: StateCommand) -> anyhow::Result<()> {
             check_stopped_addr,
             check_stopped_pids,
         } => {
-            let paths = path_args.resolve();
+            let paths = path_args.resolve()?;
             let guard = StopWriteGuard::verify_before(
                 &paths,
                 &check_stopped_addr,

@@ -220,6 +220,12 @@ impl VenvProvisioner {
             writable_cache_dir
         };
 
+        let uv_bin = self
+            .abi_config
+            .extra_path_entries
+            .iter()
+            .map(|dir| dir.join("uv.exe"))
+            .find(|path| path.is_absolute() && path.is_file());
         let payload = json!({
             "model_type": req.model_type,
             "model_name": req.model_name,
@@ -231,6 +237,7 @@ impl VenvProvisioner {
             "model_path": req.model_path,
             "target_dir": target_dir.to_string_lossy(),
             "base_python": base.python_exe.to_string_lossy(),
+            "uv_bin": uv_bin,
             "extra_packages": req.extra_kwargs.get("virtual_env_packages").cloned().unwrap_or(Value::Null),
             "index_url": req.extra_kwargs.get("virtual_env_index_url").cloned().unwrap_or(Value::Null),
             "extra_index_urls": req.extra_kwargs.get("virtual_env_extra_index_urls").cloned().unwrap_or(Value::Null),
@@ -251,6 +258,7 @@ impl VenvProvisioner {
             cmd.env("XF_ABI_SITE_PACKAGES", abi_joined);
         }
         cmd.env("XINFERENCE_HOME", xinference_home);
+        cmd.envs(self.abi_config.model_environment());
         cmd.env("XINFERENCE_CACHE_DIR", cache_parent);
         cmd.env("PYTHONUNBUFFERED", "1");
         cmd.stdin(Stdio::null());

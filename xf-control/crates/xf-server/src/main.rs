@@ -9,7 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
-use xf_config::{AbiBaseConfig, AuthRuntimeConfig, IpcRuntimeConfig, ResolvedStatePaths};
+use xf_config::{AbiBaseConfig, AuthRuntimeConfig, IpcRuntimeConfig};
 use xf_registry::RegistryFacade;
 use xf_runtime::{
     AutostartScheduler, DownloadManager, DownloadWorkerConfig, MaintenanceService,
@@ -32,6 +32,7 @@ use xf_server::{
     build_router, AppState, BenchmarkService, MetricsRegistry, OidcService, OpsService,
 };
 
+mod installed_layout;
 mod startup_defaults;
 mod state_cli;
 mod stop_write_guard;
@@ -149,20 +150,28 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().ok();
 
     let xinference_home = startup_defaults::resolve_xinference_home(args.xinference_home)?;
-    let fallback_venv = startup_defaults::discover_fallback_venv(
-        args.fallback_venv,
-        exe_dir.as_deref(),
-        cwd.as_deref(),
-    );
+    let install_root = installed_layout::discover(exe_dir.as_deref())?;
+    let installed_venv = install_root
+        .as_deref()
+        .map(|root| installed_layout::runtime_venv(root, CONTRACT_VERSION))
+        .transpose()?;
+    let fallback_venv = args
+        .fallback_venv
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| installed_venv.clone())
+        .or_else(|| {
+            startup_defaults::discover_fallback_venv(None, exe_dir.as_deref(), cwd.as_deref())
+        });
+    let resources_venv = installed_venv.as_deref().or(fallback_venv.as_deref());
     let model_dir = startup_defaults::resolve_model_dir(
         args.model_dir,
-        fallback_venv.as_deref(),
+        resources_venv,
         exe_dir.as_deref(),
         cwd.as_deref(),
     )?;
     let frontend_dist = startup_defaults::resolve_frontend_dist(
         args.frontend_dist,
-        fallback_venv.as_deref(),
+        resources_venv,
         exe_dir.as_deref(),
         cwd.as_deref(),
     );
@@ -180,14 +189,15 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
         !args.no_auth && startup_defaults::parse_env_bool("XINFERENCE_AUTH_ADVANCED", true)?;
     let auth_cfg = AuthRuntimeConfig::from_env(auth_enabled);
     let oidc = OidcService::from_config(OidcConfig::from_env(), auth_cfg.auth_enabled)?;
+    let paths = installed_layout::resolve_state_paths(
+        &xinference_home,
+        &model_dir,
+        args.cache_dir,
+        frontend_dist,
+        install_root.as_deref(),
+    )?;
 
     if args.hosted {
-        let paths = ResolvedStatePaths::resolve(
-            &xinference_home,
-            &model_dir,
-            args.cache_dir.clone(),
-            frontend_dist.clone(),
-        );
         let exe_path = std::env::current_exe()?;
         let child_args: Vec<String> = std::env::args()
             .skip(1)
@@ -197,8 +207,9 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
         let child_resource_env = [
             (MODEL_CATALOG_ENV, Some(model_dir)),
             (ADAPTER_PARENT_ENV, Some(adapter_parent)),
-            (FRONTEND_DIST_ENV, frontend_dist),
+            (FRONTEND_DIST_ENV, paths.frontend_dist),
             (FALLBACK_VENV_ENV, fallback_venv),
+            (installed_layout::INSTALL_ROOT_ENV, install_root),
         ]
         .into_iter()
         .filter_map(|(key, path)| path.map(|path| (key, path)))
@@ -215,12 +226,19 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
     }
 
     let started_at = Instant::now();
-    let paths = ResolvedStatePaths::resolve(
-        &xinference_home,
-        &model_dir,
-        args.cache_dir.clone(),
-        frontend_dist,
-    );
+    let mut abi_config = AbiBaseConfig::from_env(adapter_parent);
+    startup_defaults::enrich_abi_config_from_venv(&mut abi_config, fallback_venv.as_deref());
+    if let Some(root) = install_root {
+        let tools = root.join("bin").join("tools");
+        anyhow::ensure!(
+            tools.join("uv.exe").is_file(),
+            "Installed uv is missing; rerun the installation script"
+        );
+        abi_config.extra_path_entries.insert(0, tools);
+        abi_config.virtualenv_root = Some(installed_layout::shared_virtualenv_dir(&xinference_home));
+        abi_config.model_runtime_paths =
+            Some((paths.model_runtime_home.clone(), paths.custom_model_dir.clone()));
+    }
     let _server_lock = stop_write_guard::ensure_clean_startup_state(&paths)?;
     // Fail on an occupied port before opening databases or starting model autostart.
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -247,8 +265,6 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
         stats.load_elapsed_ms
     );
 
-    let mut abi_config = AbiBaseConfig::from_env(adapter_parent);
-    startup_defaults::enrich_abi_config_from_venv(&mut abi_config, fallback_venv.as_deref());
     let mut ipc_config = IpcRuntimeConfig::default();
     ipc_config.max_in_flight = args.max_in_flight.max(1);
     let local_worker = Arc::new(LocalWorker::new(

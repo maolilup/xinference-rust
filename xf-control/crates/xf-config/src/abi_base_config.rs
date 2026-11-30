@@ -20,13 +20,19 @@ pub struct AbiBaseConfig {
     pub abi_site_packages: BTreeMap<String, Vec<PathBuf>>,
     /// Extra PATH entries prepended for child processes (e.g., FFmpeg or CUDA bin dirs).
     pub extra_path_entries: Vec<PathBuf>,
+    /// The model subprocess home and persistent registry path when the model assets are isolated.
+    pub model_runtime_paths: Option<(PathBuf, PathBuf)>,
 }
 
 impl AbiBaseConfig {
-    pub fn from_env(adapter_python_dir: PathBuf) -> Self {
-        let virtualenv_root = env::var_os("XINFERENCE_VIRTUAL_ENV_DIR")
+    pub fn virtualenv_root_from_env() -> Option<PathBuf> {
+        env::var_os("XINFERENCE_VIRTUAL_ENV_DIR")
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+            .map(PathBuf::from)
+    }
+
+    pub fn from_env(adapter_python_dir: PathBuf) -> Self {
+        let virtualenv_root = Self::virtualenv_root_from_env();
         let xinference_cache_dir = env::var_os("XINFERENCE_CACHE_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
@@ -57,7 +63,21 @@ impl AbiBaseConfig {
             adapter_python_dir,
             abi_site_packages,
             extra_path_entries,
+            model_runtime_paths: None,
         }
+    }
+
+    pub fn model_environment(&self) -> impl Iterator<Item = (&'static str, PathBuf)> + '_ {
+        self.model_runtime_paths.iter().flat_map(|(home, registry)| {
+            [
+                ("XINFERENCE_HOME", home.clone()),
+                ("XF_MODEL_REGISTRY_DIR", registry.clone()),
+                ("HF_HUB_CACHE", home.join("huggingface")),
+                ("HUGGINGFACE_HUB_CACHE", home.join("huggingface")),
+                ("MODELSCOPE_CACHE", home.join("modelscope")),
+                ("XDG_CACHE_HOME", home.join("openmind_hub")),
+            ]
+        })
     }
 
     pub fn with_writable_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {

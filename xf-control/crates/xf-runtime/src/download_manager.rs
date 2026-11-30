@@ -794,6 +794,9 @@ fn build_download_worker_spawn_spec(
             home.to_string_lossy().into_owned(),
         );
     }
+    env_map.extend(abi_cfg.model_environment().map(|(k, p)| {
+        (k.into(), p.to_string_lossy().into_owned())
+    }));
 
     env_map.insert(
         "XF_DOWNLOAD_TASK_JSON".to_string(),
