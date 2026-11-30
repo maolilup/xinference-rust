@@ -1,5 +1,5 @@
 use axum::extract::{Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
@@ -44,8 +44,25 @@ pub async fn get_cluster_info(
     if let Err(resp) = require_auth(&state, "GET", "/v1/cluster/info", &headers, peer.0, &[]) {
         return resp;
     }
-    let hw = collect_hardware_snapshot();
-    Json(format_cluster_info(&state.bind_addr, &hw, q.detailed)).into_response()
+    let Ok(hw) = tokio::task::spawn_blocking(collect_hardware_snapshot).await else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail": "Cluster hardware is unavailable"})),
+        )
+            .into_response();
+    };
+    let worker_version = match (q.detailed, state.supervisor.local_worker()) {
+        (true, Some(worker)) => worker.software_version().await,
+        _ => CONTRACT_VERSION.to_owned(),
+    };
+    // The local Worker uses the same registered address as the Supervisor.
+    Json(format_cluster_info(
+        &state.bind_addr,
+        &hw,
+        q.detailed,
+        &worker_version,
+    ))
+    .into_response()
 }
 
 pub async fn get_cluster_devices(

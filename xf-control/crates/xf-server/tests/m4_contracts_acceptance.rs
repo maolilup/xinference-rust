@@ -1078,7 +1078,13 @@ async fn m4_admin_crud_extended_modalities_and_telemetry() {
     .await;
     assert_eq!(cluster_info.as_array().unwrap().len(), 2);
     assert!(cluster_info[1]["cpu_count"].as_u64().unwrap() > 0);
-    assert!(cluster_info[1]["gpus"].is_object());
+    assert!(cluster_info[1]["gpu_vram_total"].is_u64());
+    assert!(cluster_info[1]["gpu_vram_available"].is_u64());
+    assert!(cluster_info[0]["cpu_available"].is_number());
+    assert!(cluster_info[0]["mem_available"].is_number());
+    assert_eq!(cluster_info[0]["ip_address"], "127.0.0.1:19997");
+    assert_eq!(cluster_info[1]["ip_address"], cluster_info[0]["ip_address"]);
+    assert_eq!(cluster_info[1]["software_version"], CONTRACT_VERSION);
 
     // Cleanup all mock models
     supervisor.shutdown_all().await;

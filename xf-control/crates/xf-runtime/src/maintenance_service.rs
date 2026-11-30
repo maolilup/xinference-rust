@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use thiserror::Error;
+use xf_store::DownloadTaskRecord;
+
+mod cache_index;
+use cache_index::{cache_row, cache_version_directory, dir_size_bytes, DownloadIndex};
 
 const MAX_RUNTIME_LOG_BYTES: usize = 256 * 1024;
 
@@ -168,17 +172,27 @@ impl MaintenanceService {
     }
 
     pub fn list_cached_models(&self, model_name_filter: Option<&str>) -> Vec<Value> {
+        self.list_cached_models_with_downloads(model_name_filter, &[])
+    }
+
+    pub fn list_cached_models_with_downloads(
+        &self,
+        model_name_filter: Option<&str>,
+        downloads: &[DownloadTaskRecord],
+    ) -> Vec<Value> {
         let mut items = Vec::new();
         let mut seen = HashSet::new();
+        let downloads = DownloadIndex::new(downloads);
         self.scan_cache_root(
             &self.writable_cache_root,
             false,
             model_name_filter,
+            Some(&downloads),
             &mut seen,
             &mut items,
         );
         if let Some(ref ro) = self.readonly_cache_root {
-            self.scan_cache_root(ro, true, model_name_filter, &mut seen, &mut items);
+            self.scan_cache_root(ro, true, model_name_filter, None, &mut seen, &mut items);
         }
         items.sort_by(|a, b| {
             a.get("model_name")
@@ -191,13 +205,13 @@ impl MaintenanceService {
     pub fn list_model_files(&self, model_version: &str) -> Result<Vec<String>, MaintenanceError> {
         validate_segment(model_version)?;
         let mut paths = Vec::new();
-        let w = self.writable_cache_root.join(model_version);
+        let w = model_version_path(&self.writable_cache_root, model_version);
         if w.exists() {
             paths.push(w.to_string_lossy().into_owned());
         } else if let Some(ro) = self
             .readonly_cache_root
             .as_ref()
-            .map(|r| r.join(model_version))
+            .map(|r| model_version_path(r, model_version))
             .filter(|p| p.exists())
         {
             paths.push(ro.to_string_lossy().into_owned());
@@ -208,14 +222,14 @@ impl MaintenanceService {
     /// Delete ONLY an instance-owned writable cache directory; rejects deleting read-only cache.
     pub fn remove_cached_model(&self, model_version: &str) -> Result<bool, MaintenanceError> {
         validate_segment(model_version)?;
-        let writable_target = self.writable_cache_root.join(model_version);
+        let writable_target = model_version_path(&self.writable_cache_root, model_version);
         if writable_target.exists() {
             ensure_contained(&self.writable_cache_root, &writable_target)?;
             fs::remove_dir_all(&writable_target)?;
             return Ok(true);
         }
         if let Some(ref ro) = self.readonly_cache_root {
-            if ro.join(model_version).exists() {
+            if model_version_path(ro, model_version).exists() {
                 return Err(MaintenanceError::Forbidden(format!(
                     "Cached model `{model_version}` belongs to read-only shared cache and cannot be deleted"
                 )));
@@ -299,6 +313,7 @@ impl MaintenanceService {
         root: &Path,
         read_only: bool,
         model_name_filter: Option<&str>,
+        downloads: Option<&DownloadIndex<'_>>,
         seen: &mut HashSet<String>,
         items: &mut Vec<Value>,
     ) {
@@ -311,31 +326,30 @@ impl MaintenanceService {
             if !path.is_dir() || name.starts_with('.') {
                 continue;
             }
-            if let Some(filter) = model_name_filter {
-                if !name.to_ascii_lowercase().contains(&filter.to_ascii_lowercase()) {
-                    continue;
-                }
-            }
-            if !seen.insert(name.clone()) {
+            if seen.contains(&name) {
                 continue;
             }
-            let real_path = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            items.push(json!({
-                "model_name": name,
-                "model_type": Value::Null,
-                "model_engine": Value::Null,
-                "model_size_in_billions": Value::Null,
-                "model_format": Value::Null,
-                "quantization": Value::Null,
-                "model_version": name,
-                "path": path.to_string_lossy(),
-                "real_path": real_path.to_string_lossy(),
-                "actor_ip_address": self.bind_addr,
-                "size_bytes": dir_size_bytes(&path),
-                "read_only": read_only,
-            }));
+            let task = downloads.and_then(|index| index.get(&name));
+            let Some(row) = cache_row(&path, &name, read_only, &self.bind_addr, task) else {
+                continue;
+            };
+            if model_name_filter.is_some_and(|filter| {
+                !row["model_name"].as_str().is_some_and(|name| name.replace('.', "_").eq_ignore_ascii_case(&filter.replace('.', "_")))
+            }) {
+                continue;
+            }
+            seen.insert(name);
+            items.push(row);
         }
     }
+}
+
+fn model_version_path(root: &Path, version: &str) -> PathBuf {
+    let path = root.join(cache_version_directory(version));
+    if path.exists() {
+        return path;
+    }
+    root.join(version)
 }
 
 fn validate_segment(s: &str) -> Result<(), MaintenanceError> {
@@ -498,25 +512,31 @@ fn read_installed_dist_info_packages(site_packages: &Path) -> Vec<(String, Strin
     out
 }
 
-fn dir_size_bytes(path: &Path) -> u64 {
-    let mut total = 0u64;
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                total += dir_size_bytes(&p);
-            } else if let Ok(m) = entry.metadata() {
-                total += m.len();
-            }
-        }
-    }
-    total
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn cache_lists_completed_gguf_weights_with_version_metadata() {
+        let dir = tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let complete = cache.join("Hy-MT2-1_8B-ggufv2-1_8b-Q4_K_M");
+        let partial = cache.join("Hy-MT2-1_8B-ggufv2-1_8b-Q5_K_M");
+        fs::create_dir_all(&complete).unwrap();
+        fs::create_dir_all(&partial).unwrap();
+        fs::write(complete.join("model.gguf"), b"weights").unwrap();
+        fs::write(partial.join("model.gguf.part"), b"partial").unwrap();
+        let svc = MaintenanceService::new(
+            dir.path().join("venv"), None, cache, None, dir.path().to_path_buf(), "local".into(),
+        );
+        let rows = svc.list_cached_models(None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["model_format"], "ggufv2");
+        assert_eq!(rows[0]["model_size_in_billions"], "1_8");
+        assert_eq!(rows[0]["quantization"], "Q4_K_M");
+        assert_eq!(rows[0]["size_bytes"], 7);
+    }
 
     #[test]
     fn runtime_log_tail_hides_setup_credentials_at_any_cursor() {

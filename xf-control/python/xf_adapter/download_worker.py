@@ -25,6 +25,7 @@ def _update_db(
     progress: float | None = None,
     download_files: List[Dict[str, Any]] | None = None,
     error: str | None = None,
+    model_version: str | None = None,
 ) -> None:
     if not db_path:
         return
@@ -46,9 +47,13 @@ def _update_db(
         if error is not None:
             sets.append("error = ?")
             vals.append(error)
+        if model_version is not None:
+            sets.append("model_version = ?")
+            vals.append(model_version)
         vals.append(cache_uid)
         conn.execute(
-            f"UPDATE download_tasks SET {', '.join(sets)} WHERE cache_uid = ?",
+            f"UPDATE download_tasks SET {', '.join(sets)} WHERE cache_uid = ? "
+            "AND status IN ('pending', 'resuming', 'downloading')",
             vals,
         )
         conn.commit()
@@ -61,7 +66,7 @@ def _run_local_mirror_transfer(
     mirror_dir: Path,
     cache_root: Path,
     db_path: str,
-) -> None:
+) -> Dict[str, Any]:
     """Resumable chunked transfer from a strictly server-configured local mirror directory."""
     cache_uid = str(task["cache_uid"])
     model_version = str(task.get("model_version") or task["model_name"].replace(".", "_"))
@@ -151,6 +156,8 @@ def _run_local_mirror_transfer(
                 if chunk_delay_ms > 0:
                     time.sleep(chunk_delay_ms / 1000.0)
 
+        if written != file_size:
+            raise OSError(f"Mirror file `{rel}` changed during download")
         os.replace(part, dst)
 
     _update_db(
@@ -159,6 +166,25 @@ def _run_local_mirror_transfer(
         progress=1.0,
         download_files=file_entries,
     )
+    info = {
+        "model_version": model_version,
+        "model_file_location": str(target_dir),
+        "cache_status": True,
+    }
+    if task.get("model_type") == "LLM":
+        model_format = task.get("model_format")
+        size = task.get("model_size_in_billions")
+        quantization = task.get("quantization")
+        cache_name = f"{model_name.replace('.', '_')}-{model_format}-{size}b-{quantization}"
+        if model_version == cache_name:
+            info["model_version"] = f"{model_name}--{size}B--{model_format}--{quantization}"
+        info.update(
+            quantization=quantization,
+            multimodal_projector=None,
+            model_format=model_format,
+            model_size_in_billions=size,
+        )
+    return info
 
 
 def resolve_v420_cache_manager(task: Dict[str, Any]):
@@ -199,7 +225,7 @@ def resolve_v420_cache_manager(task: Dict[str, Any]):
         )
         if family is None:
             raise ValueError(f"LLM model not found in v4.2.0 catalog: {model_name}")
-        return LLMCacheManager(family)
+        return LLMCacheManager(family), family
 
     _ensure_builtin_registered(model_type)
     if model_type == "audio":
@@ -212,25 +238,25 @@ def resolve_v420_cache_manager(task: Dict[str, Any]):
             model_engine=model_engine,
             quantization=quantization,
         )
-        return CacheManager(family)
+        return CacheManager(family), family
     if model_type == "embedding":
         from xinference.model.embedding.cache_manager import EmbeddingCacheManager  # type: ignore
         from xinference.model.embedding.core import match_embedding  # type: ignore
 
         family = match_embedding(model_name, model_format, quantization, download_hub)
-        return EmbeddingCacheManager(family)
+        return EmbeddingCacheManager(family), family
     if model_type == "rerank":
         from xinference.model.rerank.cache_manager import RerankCacheManager  # type: ignore
         from xinference.model.rerank.core import match_rerank  # type: ignore
 
         family = match_rerank(model_name, model_format, quantization, download_hub)
-        return RerankCacheManager(family)
+        return RerankCacheManager(family), family
     if model_type == "image":
         from xinference.model.image.cache_manager import ImageCacheManager  # type: ignore
         from xinference.model.image.core import match_diffusion  # type: ignore
 
         family = match_diffusion(model_name, download_hub=download_hub)
-        return ImageCacheManager(family)
+        return ImageCacheManager(family), family
     raise ValueError(f"Unsupported download model_type: {model_type}")
 
 
@@ -238,14 +264,22 @@ def _run_v420_real_download(
     task: Dict[str, Any],
     cache_root: Path,
     db_path: str,
-) -> None:
+) -> Dict[str, Any] | List[Dict[str, Any]]:
     """Invoke real upstream `v4.2.0` modality CacheManager to download model weights."""
     cache_parent = cache_root.parent if cache_root.name == "v2" else cache_root
     os.environ["XINFERENCE_CACHE_DIR"] = str(cache_parent)
 
-    cm = resolve_v420_cache_manager(task)
-    cm.cache()
-    _update_db(db_path, str(task["cache_uid"]), progress=1.0)
+    cm, family = resolve_v420_cache_manager(task)
+    cache_uid = str(task["cache_uid"])
+    _update_db(db_path, cache_uid, model_version=Path(cm.get_cache_dir()).name)
+    model_path = cm.cache()
+    info = family.to_version_info()
+    # The cache may have been satisfied by the server's read-only cache tier.
+    for entry in info if isinstance(info, list) else [info]:
+        entry["model_file_location"] = model_path
+        entry["cache_status"] = True
+    _update_db(db_path, cache_uid, progress=1.0)
+    return info
 
 
 def main() -> int:
@@ -271,15 +305,19 @@ def main() -> int:
     _update_db(db_path, cache_uid, status="downloading")
 
     cache_root = Path(cache_root_str)
+    result_path = Path(task_path).with_suffix(".result.json")
     try:
         if mirror_dir_str:
-            _run_local_mirror_transfer(task, Path(mirror_dir_str), cache_root, db_path)
+            version_info = _run_local_mirror_transfer(task, Path(mirror_dir_str), cache_root, db_path)
         else:
-            _run_v420_real_download(task, cache_root, db_path)
+            version_info = _run_v420_real_download(task, cache_root, db_path)
+        result_path.write_text(json.dumps({"version_info": version_info}), encoding="utf-8")
         return 0
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
         _update_db(db_path, cache_uid, error=err_msg)
+        status = 400 if isinstance(exc, ValueError) else 503 if isinstance(exc, RuntimeError) else 500
+        result_path.write_text(json.dumps({"status": status, "detail": str(exc)}), encoding="utf-8")
         sys.stderr.write(f"download_worker failed: {err_msg}\n")
         return 1
 

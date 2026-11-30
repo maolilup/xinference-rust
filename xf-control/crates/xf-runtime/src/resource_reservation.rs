@@ -133,13 +133,13 @@ impl ResourceCoordinator {
     pub(crate) fn plan_replica_progress(
         &self,
         model_uid: &str,
-        replicas: impl IntoIterator<Item = (usize, String)>,
+        replicas: impl IntoIterator<Item = LaunchReplicaProgress>,
     ) {
         let mut st = self.inner.lock().unwrap();
         let rows = st.replica_progress.entry(model_uid.to_owned()).or_default();
-        for (replica_id, replica_uid) in replicas {
-            rows.retain(|row| row.replica_id != replica_id);
-            rows.push(LaunchReplicaProgress::starting(replica_id, replica_uid));
+        for replica in replicas {
+            rows.retain(|row| row.replica_id != replica.replica_id);
+            rows.push(replica);
         }
         rows.sort_by(|a, b| a.replica_model_uid.cmp(&b.replica_model_uid));
     }
@@ -177,6 +177,21 @@ impl ResourceCoordinator {
     pub(crate) fn launch_progress_details(&self, model_uid: &str) -> Value {
         let st = self.inner.lock().unwrap();
         progress_details(st.replica_progress.get(model_uid).map(Vec::as_slice).unwrap_or_default())
+    }
+
+    pub(crate) fn planned_replica_statuses(
+        &self,
+        model_uid: &str,
+        worker_address: &str,
+    ) -> Vec<Value> {
+        let state = self.inner.lock().unwrap();
+        state
+            .replica_progress
+            .get(model_uid)
+            .into_iter()
+            .flatten()
+            .map(|replica| replica.public_status(worker_address))
+            .collect()
     }
 
     pub fn record_event(&self, model_uid: &str, event_type: &str, content: impl Into<String>) {
@@ -462,7 +477,10 @@ mod tests {
                 exclusive_gpu: false,
             })
             .unwrap();
-        coord.plan_replica_progress("m-err", [(0, "m-err-rep0".to_string())]);
+        coord.plan_replica_progress(
+            "m-err",
+            [LaunchReplicaProgress::starting(0, "m-err-rep0", "m-err-0", &[], 1)],
+        );
         g_err.rollback("ERROR", "Model launch failed", true);
         let details = coord.launch_progress_details("m-err");
         assert_eq!(details["stage"], "failed");

@@ -206,9 +206,11 @@ pub async fn create_image_edits(
             stream::iter(events.into_iter().map(Ok::<Event, Infallible>))
         });
         use futures_util::StreamExt;
-        return Sse::new(ev_stream.flatten())
-            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-            .into_response();
+        return crate::sse_framing::v420_sse(
+            Sse::new(ev_stream.flatten())
+                .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+                .into_response(),
+        );
     }
 
     match invoke_tracked_with_metrics(

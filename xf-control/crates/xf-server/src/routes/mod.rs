@@ -1,5 +1,6 @@
 pub mod admin_user_routes;
 pub mod api_key_update_routes;
+pub(crate) mod audit_routes;
 pub mod audio_routes;
 pub mod auth_routes;
 pub mod autostart_routes;

@@ -8,9 +8,10 @@ use tower_http::cors::CorsLayer;
 
 use crate::api_key_metrics_middleware::record_api_key_metrics;
 use crate::app_state::SharedState;
+use crate::audit_middleware::record_audit;
 use crate::frontend::ShellStaticRouter;
 use crate::routes::{
-    admin_user_routes, api_key_update_routes, audio_routes, auth_routes, autostart_routes,
+    admin_user_routes, api_key_update_routes, audio_routes, audit_routes, auth_routes, autostart_routes,
     benchmark_routes, cache_download_routes, cluster_routes, embedding_rerank_routes,
     image_routes, llm_routes, metrics_routes, model_lifecycle_routes, model_routes,
     monitor_routes, oidc_routes, ops_routes, realtime_routes, request_routes,
@@ -32,6 +33,8 @@ pub fn build_router(state: SharedState) -> Router {
         .route("/status", get(cluster_routes::get_status))
         .route("/v1/address", get(ops_routes::get_address))
         .route("/metrics", get(metrics_routes::get_metrics))
+        .route(audit_routes::SEARCH_PATH, get(audit_routes::search))
+        .route(audit_routes::FILTER_OPTIONS_PATH, get(audit_routes::filter_options))
         // Auth, setup, keys & users
         .route("/token", post(auth_routes::login_token))
         .route("/v1/cluster/auth", get(auth_routes::get_cluster_auth))
@@ -522,6 +525,7 @@ pub fn build_router(state: SharedState) -> Router {
         app = app.route_layer(middleware::from_fn_with_state(state.clone(), record_api_key_metrics));
     }
     app = app
+        .layer(middleware::from_fn_with_state(state.clone(), record_audit))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(CorsLayer::permissive());
 

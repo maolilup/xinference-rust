@@ -72,9 +72,11 @@ function ContextInput({
 export default function ContextLengthField({
   modelMaximum,
   extensionMaximum,
+  onChange,
 }: {
   modelMaximum?: number;
   extensionMaximum?: number;
+  onChange?: (value: number | '') => void;
 }) {
   const { t } = useI18n();
   const native =
@@ -111,7 +113,7 @@ export default function ContextLengthField({
         },
       ]}
     >
-      <ContextInput modelMaximum={native} extensionMaximum={extended} />
+      <ContextInput modelMaximum={native} extensionMaximum={extended} onChange={onChange} />
     </FormField>
   );
 }

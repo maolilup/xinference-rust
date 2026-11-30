@@ -9,6 +9,7 @@ use xf_runtime::{AddReplicaRequest, LaunchModelRequest, SupervisorError};
 
 use crate::app_state::SharedState;
 use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
+use crate::runtime_log::RUNTIME_LOG_TARGET;
 
 pub fn supervisor_error_to_response(err: SupervisorError) -> Response {
     let status = match &err {
@@ -36,6 +37,7 @@ pub fn supervisor_error_to_response(err: SupervisorError) -> Response {
     let detail = match status {
         StatusCode::INTERNAL_SERVER_ERROR | StatusCode::SERVICE_UNAVAILABLE => {
             tracing::warn!(error = %err, "Model operation failed");
+            tracing::warn!(target: RUNTIME_LOG_TARGET, %status, "Model operation failed");
             "Model operation failed; see server logs for details".into()
         }
         _ => err.to_string(),
@@ -202,7 +204,10 @@ pub async fn launch_model(
     };
 
     match state.supervisor.start_launch_model(req, q.wait_ready).await {
-        Ok(model_uid) => Json(json!({ "model_uid": model_uid })).into_response(),
+        Ok(model_uid) => {
+            tracing::info!(target: RUNTIME_LOG_TARGET, wait_ready = q.wait_ready, "Model launch accepted");
+            Json(json!({ "model_uid": model_uid })).into_response()
+        }
         Err(e) => supervisor_error_to_response(e),
     }
 }
@@ -290,7 +295,10 @@ pub async fn launch_model_by_version(
     };
 
     match state.supervisor.start_launch_model(req, q.wait_ready).await {
-        Ok(model_uid) => Json(json!({ "model_uid": model_uid })).into_response(),
+        Ok(model_uid) => {
+            tracing::info!(target: RUNTIME_LOG_TARGET, wait_ready = q.wait_ready, "Model launch accepted");
+            Json(json!({ "model_uid": model_uid })).into_response()
+        }
         Err(e) => supervisor_error_to_response(e),
     }
 }
@@ -325,7 +333,10 @@ pub async fn terminate_model(
         return resp;
     }
     match state.supervisor.terminate_model(&model_uid).await {
-        Ok(_) => Json(Value::Null).into_response(),
+        Ok(_) => {
+            tracing::info!(target: RUNTIME_LOG_TARGET, "Model terminated");
+            Json(Value::Null).into_response()
+        }
         Err(SupervisorError::ModelNotFound(msg)) => {
             (StatusCode::BAD_REQUEST, Json(json!({ "detail": msg }))).into_response()
         }
@@ -398,6 +409,7 @@ pub async fn get_model_replicas(
                         "accelerators": r.accelerators,
                         "gpu_idx": r.gpu_idx,
                         "status": r.status,
+                        "model_state": if r.status == "READY" { "ready" } else { "error" },
                         "created_ts": r.created_at as i64,
                         "error_message": Value::Null,
                         "replica_uid": r.replica_uid,
@@ -407,9 +419,9 @@ pub async fn get_model_replicas(
                 .collect();
             Json(items).into_response()
         }
-        Err(SupervisorError::ModelNotFound(msg)) => {
-            (StatusCode::BAD_REQUEST, Json(json!({ "detail": msg }))).into_response()
-        }
+        Err(SupervisorError::ModelNotFound(_)) => Json(
+            state.supervisor.get_pending_replica_statuses(&model_uid, &state.bind_addr),
+        ).into_response(),
         Err(e) => supervisor_error_to_response(e),
     }
 }

@@ -11,20 +11,59 @@ pub(crate) struct LaunchReplicaProgress {
     pub info: Option<String>,
     pub updated_at: Option<f64>,
     pub download_files: Vec<Value>,
+    #[serde(skip)]
+    pub created_ts: i64,
+    #[serde(skip)]
+    pub replica_uid: String,
+    #[serde(skip)]
+    pub gpu_idx: Vec<String>,
 }
 
 impl LaunchReplicaProgress {
-    pub fn starting(replica_id: usize, replica_model_uid: String) -> Self {
+    pub fn starting(
+        replica_id: usize,
+        replica_model_uid: &str,
+        replica_uid: &str,
+        gpu_idx: &[String],
+        created_ts: i64,
+    ) -> Self {
         Self {
             replica_id,
-            replica_model_uid,
+            replica_model_uid: replica_model_uid.to_owned(),
             status: "CREATING".into(),
             progress: 0.0,
             stage: "launching".into(),
             info: None,
             updated_at: None,
             download_files: Vec::new(),
+            created_ts,
+            replica_uid: replica_uid.to_owned(),
+            gpu_idx: gpu_idx.to_vec(),
         }
+    }
+
+    pub fn public_status(&self, worker_address: &str) -> Value {
+        let model_state = match self.status.as_str() {
+            "CREATING" => "registering",
+            "LOADING" => "loading",
+            "READY" => "ready",
+            "ERROR" => "error",
+            _ => "",
+        };
+        json!({
+            "replica_id": self.replica_id,
+            "replica_model_uid": self.replica_model_uid,
+            "replica_uid": self.replica_uid,
+            "worker_address": worker_address,
+            "model_address": null,
+            "status": self.status,
+            "model_state": model_state,
+            "created_ts": self.created_ts,
+            "error_message": self.info.as_ref().filter(|_| self.status == "ERROR"),
+            "gpu_idx": self.gpu_idx,
+            "accelerators": self.gpu_idx,
+            "pid": null,
+        })
     }
 
     pub fn set(

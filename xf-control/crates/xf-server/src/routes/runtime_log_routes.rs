@@ -7,6 +7,7 @@ use serde_json::json;
 
 use crate::app_state::SharedState;
 use crate::auth_guard::{require_auth, MaybePeerAddr};
+use crate::runtime_log::read_runtime_log;
 
 pub async fn list_runtime_log_sources(
     State(state): State<SharedState>,
@@ -43,7 +44,7 @@ pub struct RuntimeLogsQuery {
 }
 
 fn default_log_source() -> String {
-    "local".to_string()
+    "supervisor".to_string()
 }
 
 pub async fn read_runtime_logs(
@@ -62,7 +63,7 @@ pub async fn read_runtime_logs(
     ) {
         return resp;
     }
-    if q.source.len() > 256 || q.cursor.len() > 100 {
+    if q.source.chars().count() > 256 || q.cursor.chars().count() > 100 {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({ "detail": "Query parameter too long" })),
@@ -76,5 +77,21 @@ pub async fn read_runtime_logs(
         )
             .into_response();
     }
-    Json(state.maintenance.read_runtime_logs(&q.cursor)).into_response()
+    let directory = state.paths.log_dir.clone();
+    let result = tokio::task::spawn_blocking(move || read_runtime_log(&directory, &q.cursor))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|page| page.map_err(anyhow::Error::from));
+    match result {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => {
+            // Keep filesystem details out of the client response.
+            tracing::warn!(%error, "Could not read runtime logs");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "detail": "Runtime logs are unavailable" })),
+            )
+                .into_response()
+        }
+    }
 }

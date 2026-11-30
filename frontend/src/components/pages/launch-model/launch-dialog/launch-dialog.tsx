@@ -760,6 +760,14 @@ export default function LaunchDialog({
         colSpan: 2,
         content: (
           <ContextLengthField
+            onChange={() => {
+              if (modelEngineValue.toLowerCase() !== 'llama.cpp') return;
+              const kwargs = form.getFieldValue('kwargs');
+              if (!Array.isArray(kwargs)) return;
+              // A user edit replaces the restored native context-size override.
+              const nextKwargs = kwargs.filter((entry) => String(entry?.key ?? '').trim() !== 'n_ctx');
+              if (nextKwargs.length !== kwargs.length) form.setFieldValue('kwargs', nextKwargs);
+            }}
             modelMaximum={
               typeof model?.context_length === 'number' ? model.context_length : undefined
             }

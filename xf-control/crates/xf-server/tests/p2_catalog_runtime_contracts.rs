@@ -19,7 +19,7 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 use xf_config::{AbiBaseConfig, AuthRuntimeConfig, IpcRuntimeConfig, ResolvedStatePaths};
 use xf_registry::RegistryFacade;
-use xf_runtime::{AutostartScheduler, DownloadManager, MaintenanceService, ReplicaSupervisor};
+use xf_runtime::{AutostartScheduler, DownloadManager, DownloadWorkerConfig, MaintenanceService, ReplicaSupervisor};
 use xf_server::routes::cluster_routes::CONTRACT_VERSION;
 use xf_server::{build_router, AppState, BenchmarkService, MetricsRegistry, OidcService, OpsService};
 use xf_store::{
@@ -41,6 +41,10 @@ async fn read_json(resp: axum::response::Response) -> (StatusCode, Value) {
 }
 
 fn build_test_state(home: &Path) -> (Arc<AppState>, Router) {
+    build_test_state_with_downloads(home, None)
+}
+
+fn build_test_state_with_downloads(home: &Path, mirror: Option<PathBuf>) -> (Arc<AppState>, Router) {
     let paths = ResolvedStatePaths::resolve(home, support::catalog_dir(), None, None);
     let auth = AuthFacade::open(&paths, AuthRuntimeConfig::from_env(false)).unwrap();
     let favorites = FavoritesStore::open(&paths.auth_db).unwrap();
@@ -51,6 +55,14 @@ fn build_test_state(home: &Path) -> (Arc<AppState>, Router) {
     let venv = support::v420_venv();
     let abi_cfg = AbiBaseConfig::from_env(PathBuf::from(WORKSPACE_ROOT).join("python"))
         .with_abi_base("3.12", vec![venv.join("Lib/site-packages")]);
+    let worker_config = mirror.map(|mirror| {
+        let mut config = DownloadWorkerConfig::from_server_paths(
+            Some(&venv), abi_cfg.clone(), home.to_path_buf(), Some(mirror),
+        );
+        config.mirror_chunk_bytes = Some(8192);
+        config.mirror_chunk_delay_ms = Some(30);
+        config
+    });
     let supervisor = Arc::new(
         ReplicaSupervisor::new(
             abi_cfg,
@@ -66,10 +78,11 @@ fn build_test_state(home: &Path) -> (Arc<AppState>, Router) {
         .with_host_gpus(vec!["0".to_string()]),
     );
     let autostart = Arc::new(AutostartScheduler::new(supervisor.clone(), history.clone()));
-    let downloads = Arc::new(
-        DownloadManager::open(&paths.download_tasks_db, &paths.writable_cache_dir, "127.0.0.1:19997")
-            .unwrap(),
-    );
+    let downloads = DownloadManager::open(&paths.download_tasks_db, &paths.writable_cache_dir, "127.0.0.1:19997").unwrap();
+    let downloads = Arc::new(match worker_config {
+        Some(config) => downloads.with_worker_config(config),
+        None => downloads,
+    });
     let maintenance = Arc::new(MaintenanceService::new(
         paths.writable_virtualenv_dir.clone(),
         None,
@@ -137,6 +150,123 @@ async fn get_json(app: &Router, uri: &str) -> (StatusCode, Value) {
         .await
         .unwrap();
     read_json(resp).await
+}
+
+#[tokio::test]
+async fn cache_post_returns_download_worker_failure() {
+    let tmp = tempdir().unwrap();
+    let (_, app) = build_test_state(tmp.path());
+    let (status, body) = post_json(
+        &app,
+        "/v1/cache/models",
+        json!({"cache_uid": "unconfigured", "model_name": "test", "model_type": "audio"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["detail"], "Server download worker runtime is not configured");
+}
+
+#[tokio::test]
+async fn cache_post_waits_for_mirror_completion_and_cancel() {
+    let tmp = tempdir().unwrap();
+    let mirror = tmp.path().join("mirror");
+    let weights = vec![b'x'; 256 * 1024];
+    let source = mirror.join("test-model");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("weights.bin"), &weights).unwrap();
+    let (state, app) = build_test_state_with_downloads(&tmp.path().join("home"), Some(mirror));
+
+    for (cache_uid, version, cancel) in [("download", "test-complete", false), ("cancel", "test-cancel", true)] {
+        let request = tokio::spawn({
+            let app = app.clone();
+            async move {
+                post_json(&app, "/v1/cache/models", json!({
+                    "cache_uid": cache_uid, "model_name": "test-model", "model_type": "audio", "model_version": version,
+                })).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let (_, progress) = get_json(&app, &format!("/v1/cache/models/{cache_uid}/progress")).await;
+                if progress["progress"].as_f64().is_some_and(|p| p > 0.0 && p < 1.0) {
+                    break;
+                }
+                assert!(!request.is_finished(), "POST returned before partial progress");
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }).await.unwrap();
+        assert!(!request.is_finished());
+        let (_, caches) = get_json(&app, "/v1/cache/models").await;
+        assert!(!caches["list"].as_array().unwrap().iter().any(|row| row["model_version"] == version));
+
+        if cancel {
+            let (status, _) = post_json(&app, &format!("/v1/cache/models/{cache_uid}/cancel"), Value::Null).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, body) = tokio::time::timeout(Duration::from_secs(8), request).await.unwrap().unwrap();
+        if cancel {
+            assert_eq!(status.as_u16(), 499);
+            assert_eq!(body["detail"], "Download cancelled");
+            assert_eq!(state.downloads.store().get(cache_uid).unwrap().unwrap().status, "cancelled");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["version_info"]["cache_status"], true);
+            assert_eq!(body["version_info"]["model_version"], version);
+            assert_eq!(state.downloads.store().get(cache_uid).unwrap().unwrap().status, "completed");
+            assert_eq!(fs::read(state.paths.writable_cache_dir.join(version).join("weights.bin")).unwrap(), weights);
+        }
+    }
+    let (_, caches) = get_json(&app, "/v1/cache/models").await;
+    assert_eq!(caches["list"].as_array().unwrap().len(), 1);
+    assert_eq!(caches["list"][0]["size_bytes"], weights.len());
+
+    let (status, failure) = post_json(&app, "/v1/cache/models", json!({
+        "cache_uid": "missing", "model_name": "missing", "model_type": "audio",
+    })).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(failure["detail"].as_str().unwrap().contains("not found in server local mirror"));
+    assert_eq!(state.downloads.store().get("missing").unwrap().unwrap().status, "failed");
+}
+
+#[tokio::test]
+async fn cache_list_uses_registered_gguf_filename_and_version() {
+    let tmp = tempdir().unwrap();
+    let (state, app) = build_test_state(tmp.path());
+    let model_dir = state.paths.writable_cache_dir.join("Hy-MT2-1_8B-ggufv2-2b-Q4_K_M");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(model_dir.join("unrelated.gguf"), b"different weights").unwrap();
+    let (_, before) = get_json(&app, "/v1/cache/models?model_name=Hy-MT2-1.8B").await;
+    assert_eq!(before["list"], json!([]));
+
+    fs::write(model_dir.join("Hy-MT2-1.8B-Q4_K_M.gguf"), b"expected weights").unwrap();
+    let (_, after) = get_json(&app, "/v1/cache/models?model_name=Hy-MT2-1.8B").await;
+    let row = &after["list"][0];
+    assert_eq!(row["model_name"], "Hy-MT2-1.8B");
+    assert_eq!(row["model_version"], "Hy-MT2-1.8B--2B--ggufv2--Q4_K_M");
+    assert_eq!(row["model_engine"], json!(["llama.cpp"]));
+    let (_, files) = get_json(&app, "/v1/cache/models/files?model_version=Hy-MT2-1.8B--2B--ggufv2--Q4_K_M").await;
+    assert_eq!(files["paths"], json!([model_dir.to_string_lossy()]));
+}
+
+#[tokio::test]
+async fn cache_post_without_version_uses_v420_llm_cache_identity() {
+    let tmp = tempdir().unwrap();
+    let mirror = tmp.path().join("mirror");
+    let model = mirror.join("tiny-llama");
+    fs::create_dir_all(&model).unwrap();
+    fs::write(model.join("tinyllama-1.1b-chat-v0.3.Q4_K_M.gguf"), b"fixture weights").unwrap();
+    let (state, app) = build_test_state_with_downloads(&tmp.path().join("home"), Some(mirror));
+    let (status, response) = post_json(&app, "/v1/cache/models", json!({
+        "cache_uid": "tiny-fixture", "model_name": "tiny-llama", "model_type": "LLM",
+        "model_engine": "llama.cpp", "model_format": "ggufv2", "model_size_in_billions": 1,
+        "quantization": "Q4_K_M",
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let cache_dir = state.paths.writable_cache_dir.join("tiny-llama-ggufv2-1b-Q4_K_M");
+    assert_eq!(response["version_info"]["model_version"], "tiny-llama--1B--ggufv2--Q4_K_M");
+    assert_eq!(response["version_info"]["model_file_location"], cache_dir.to_string_lossy().as_ref());
+    let (_, caches) = get_json(&app, "/v1/cache/models").await;
+    assert_eq!(caches["list"][0]["model_version"], "tiny-llama--1B--ggufv2--Q4_K_M");
 }
 
 async fn mock_catalog_handler(Query(params): Query<HashMap<String, String>>) -> impl IntoResponse {

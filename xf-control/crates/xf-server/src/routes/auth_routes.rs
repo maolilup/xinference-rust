@@ -80,6 +80,7 @@ pub async fn login_token(State(state): State<SharedState>, Json(body): Json<Valu
             .into_response();
     };
 
+    crate::audit_middleware::note_login(username);
     match state.auth.login(username, password) {
         Ok(res) => Json(res).into_response(),
         Err(e) => auth_error_to_response(e, &[]),

@@ -499,6 +499,12 @@ async fn p1_all_five_model_lifecycle_contracts() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(saw_loading_cancelable, "expected LOADING instance with can_cancel_launch=true");
+    let (st_loading_replicas, loading_replicas) =
+        get_json(&app, "/v1/models/slow-cancel-llm/replicas").await;
+    assert_eq!(st_loading_replicas, StatusCode::OK);
+    assert_eq!(loading_replicas[0]["replica_model_uid"], "slow-cancel-llm-rep0");
+    assert_eq!(loading_replicas[0]["status"], "LOADING");
+    assert_eq!(loading_replicas[0]["model_state"], "loading");
     let (st_slow_cancel, _) = post_json(&app, "/v1/models/slow-cancel-llm/cancel", json!({})).await;
     assert_eq!(st_slow_cancel, StatusCode::OK);
     assert_eq!(
@@ -507,6 +513,14 @@ async fn p1_all_five_model_lifecycle_contracts() {
     );
     let (st_slow_desc, _) = get_json(&app, "/v1/models/slow-cancel-llm").await;
     assert_ne!(st_slow_desc, StatusCode::OK);
+    let (st_cancelled_replicas, cancelled_replicas) =
+        get_json(&app, "/v1/models/slow-cancel-llm/replicas").await;
+    assert_eq!(st_cancelled_replicas, StatusCode::OK);
+    assert_eq!(cancelled_replicas, json!([]));
+    let (st_unknown_replicas, unknown_replicas) =
+        get_json(&app, "/v1/models/never-launched/replicas").await;
+    assert_eq!(st_unknown_replicas, StatusCode::OK);
+    assert_eq!(unknown_replicas, json!([]));
 
     // 4c. Failed async launch retains ERROR instance + replica progress and supports DELETE (P2 #6, P2 #8).
     let (st_err_launch, _) = post_json(
@@ -546,6 +560,11 @@ async fn p1_all_five_model_lifecycle_contracts() {
     let (_, err_prog) = get_json(&app, "/v1/models/err-async-llm/progress").await;
     assert_eq!(err_prog["stage"], "failed");
     assert_eq!(err_prog["replicas"].as_array().unwrap().len(), 1);
+    let (st_err_replicas, err_replicas) =
+        get_json(&app, "/v1/models/err-async-llm/replicas").await;
+    assert_eq!(st_err_replicas, StatusCode::OK);
+    assert_eq!(err_replicas[0]["status"], "ERROR");
+    assert!(err_replicas[0]["error_message"].is_string());
     let del_err = app
         .clone()
         .oneshot(

@@ -8,7 +8,6 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
-use tracing_subscriber::EnvFilter;
 use xf_config::{AbiBaseConfig, AuthRuntimeConfig, IpcRuntimeConfig};
 use xf_registry::RegistryFacade;
 use xf_runtime::{
@@ -28,6 +27,7 @@ use xf_server::ops_service::{
     HostControlEndpoint, CHILD_IDENTITY_ENV, HOST_CONTROL_PROTOCOL_VERSION,
 };
 use xf_server::routes::cluster_routes::CONTRACT_VERSION;
+use xf_server::runtime_log::{init_tracing, RUNTIME_LOG_TARGET};
 use xf_server::{
     build_router, AppState, BenchmarkService, MetricsRegistry, OidcService, OpsService,
 };
@@ -133,18 +133,6 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run_server(args: CliArgs) -> anyhow::Result<()> {
-    let fallback_filter = match args.log_level.trim().to_ascii_lowercase().as_str() {
-        "warning" => "warn".to_string(),
-        "critical" => "error".to_string(),
-        other if !other.is_empty() => other.to_string(),
-        _ => "info".to_string(),
-    };
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&fallback_filter)),
-        )
-        .init();
-
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -203,8 +191,9 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
         frontend_dist,
         install_root.as_deref(),
     )?;
-
     if args.hosted {
+        // The managed API child owns the local runtime log.
+        init_tracing(&args.log_level, None)?;
         let exe_path = std::env::current_exe()?;
         let child_args: Vec<String> = std::env::args()
             .skip(1)
@@ -256,6 +245,7 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
     let bind_addr = addr.to_string();
+    init_tracing(&args.log_level, Some(&paths.log_dir))?;
     let auth = AuthFacade::open(&paths, auth_cfg)?;
     if auth.config().auth_enabled {
         if let Some(setup_token) = auth.setup_token()? {
@@ -271,6 +261,7 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
     let registry = RegistryFacade::load(&paths)?;
     let stats = registry.stats();
     tracing::info!(
+        target: RUNTIME_LOG_TARGET,
         "Loaded {} static model JSON files ({} entries) in {} ms",
         stats.json_files_loaded,
         stats.raw_entries_loaded,
@@ -366,6 +357,7 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
 
     let app = build_router(state);
     tracing::info!(
+        target: RUNTIME_LOG_TARGET,
         "xf-server listening on http://{} (startup {} ms)",
         addr,
         started_at.elapsed().as_millis()
@@ -468,10 +460,10 @@ async fn wait_for_shutdown(mut shutdown_rx: watch::Receiver<bool>) {
     }
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
-            tracing::info!("Received Ctrl+C, shutting down xf-server");
+            tracing::info!(target: RUNTIME_LOG_TARGET, "Received Ctrl+C, shutting down xf-server");
         }
         _ = shutdown_rx.wait_for(|&v| v) => {
-            tracing::info!("Received shutdown signal, shutting down xf-server");
+            tracing::info!(target: RUNTIME_LOG_TARGET, "Received shutdown signal, shutting down xf-server");
         }
     }
 }

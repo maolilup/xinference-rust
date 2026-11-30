@@ -9,12 +9,13 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 use xf_store::{
-    AuthError, AuthRequestContext, AuthenticatedPrincipal, ERROR_CODE_IP_BANNED,
+    AuthError, AuthRequestContext, AuthenticatedPrincipal, AuthenticationAudit, ERROR_CODE_IP_BANNED,
     ERROR_CODE_KEY_BANNED,
 };
 
-use crate::api_key_metrics_middleware::note_model_access;
+use crate::api_key_metrics_middleware;
 use crate::app_state::SharedState;
+use crate::audit_middleware;
 
 /// Optional peer socket address extractor.
 /// Returns `Some(addr)` when served via `into_make_service_with_connect_info::<SocketAddr>()`,
@@ -181,15 +182,22 @@ pub fn require_auth(
     let token = extract_bearer_or_anthropic_key(headers, allow_x_api_key);
     let client_ip = resolve_client_ip(state, headers, peer_addr);
 
-    state
-        .auth
-        .authenticate(&AuthRequestContext {
-            method,
-            path,
-            client_ip: &client_ip,
-            bearer_token: token,
-            required_scopes,
-        })
+    let context = AuthRequestContext {
+        method,
+        path,
+        client_ip: &client_ip,
+        bearer_token: token,
+        required_scopes,
+    };
+    let result = if audit_middleware::is_capturing() {
+        let mut audit = AuthenticationAudit::default();
+        let result = state.auth.authenticate_with_audit(&context, &mut audit);
+        audit_middleware::note_authentication(audit);
+        result
+    } else {
+        state.auth.authenticate(&context)
+    };
+    result
         .map(Some)
         .map_err(|e| auth_error_to_response(e, required_scopes))
 }
@@ -201,7 +209,9 @@ pub fn check_model_access(
     model_type: Option<&str>,
 ) -> Result<(), Response> {
     if let Some(AuthenticatedPrincipal::Benchmark { model_uid: target, .. }) = principal {
-        return if target == model_uid && model_type.is_none_or(|kind| kind == "LLM") {
+        let allowed = target == model_uid && model_type.is_none_or(|kind| kind == "LLM");
+        audit_middleware::note_model_access(model_uid, model_type, allowed);
+        return if allowed {
             Ok(())
         } else {
             Err((
@@ -212,6 +222,7 @@ pub fn check_model_access(
         };
     }
     let Some(AuthenticatedPrincipal::ApiKey { api_key, .. }) = principal else {
+        audit_middleware::note_model_access(model_uid, model_type, true);
         return Ok(());
     };
     let allowed = api_key.model_permissions.iter().any(|p| match p.permission_type.as_str() {
@@ -220,7 +231,8 @@ pub fn check_model_access(
         "model_id" => p.permission_value.as_deref() == Some(model_uid),
         _ => false,
     });
-    note_model_access(model_uid, model_type, allowed);
+    api_key_metrics_middleware::note_model_access(model_uid, model_type, allowed);
+    audit_middleware::note_model_access(model_uid, model_type, allowed);
     if allowed {
         Ok(())
     } else {

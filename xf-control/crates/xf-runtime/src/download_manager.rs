@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio::sync::oneshot;
 use xf_config::AbiBaseConfig;
 use xf_process::{JobBoundChild, RawProcessSpawn, ResolvedVenv};
 use xf_store::{
@@ -23,7 +25,13 @@ pub enum DownloadManagerError {
     Conflict(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("{detail}")]
+    CacheFailed { status: u16, detail: String },
 }
+
+type Completion = Result<Value, DownloadManagerError>;
+type CompletionSender = oneshot::Sender<Completion>;
+type CompletionWaiters = Arc<Mutex<HashMap<String, CompletionSender>>>;
 
 /// Strictly server-owned configuration for the ephemeral `xf_adapter.download_worker`
 /// Python subprocess. None of these fields are ever read from HTTP client payloads.
@@ -104,6 +112,8 @@ pub struct DownloadManager {
     /// Tracks tasks whose subprocess is currently being terminated outside `transition_lock`.
     draining: Arc<Mutex<HashMap<String, u64>>>,
     active: Arc<Mutex<HashMap<String, ActiveWorker>>>,
+    /// Entries are inserted and taken under `transition_lock` by the operation that owns the task.
+    completion_waiters: CompletionWaiters,
 }
 
 impl DownloadManager {
@@ -135,6 +145,7 @@ impl DownloadManager {
             task_op_id: Arc::new(Mutex::new(HashMap::new())),
             draining: Arc::new(Mutex::new(HashMap::new())),
             active: Arc::new(Mutex::new(HashMap::new())),
+            completion_waiters: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -168,14 +179,22 @@ impl DownloadManager {
     }
 
     pub fn shutdown_all(&self) {
-        let workers: Vec<(String, ActiveWorker)> = self.active.lock().unwrap().drain().collect();
+        let workers: Vec<_> = {
+            let _guard = self.transition_lock.lock().unwrap();
+            let workers: Vec<_> = self.active.lock().unwrap().drain().collect();
+            for (uid, worker) in &workers {
+                worker.cancel_requested.store(true, Ordering::SeqCst);
+                notify_completion(&self.completion_waiters, uid, Err(cache_cancelled()));
+            }
+            workers
+        };
         for (uid, worker) in workers {
-            worker.cancel_requested.store(true, Ordering::SeqCst);
             if let Some(child) = worker.child.lock().unwrap().take() {
                 let _ = child.shutdown_and_wait_job_empty(100, 3_000);
             }
             let _ = std::fs::remove_file(self.lock_file_for(&uid));
             let _ = std::fs::remove_file(self.task_file_for(&uid));
+            let _ = std::fs::remove_file(self.task_file_for(&uid).with_extension("result.json"));
         }
     }
 
@@ -183,27 +202,21 @@ impl DownloadManager {
         self.cache_root.join(".download-locks")
     }
 
-    fn safe_uid(cache_uid: &str) -> String {
-        cache_uid
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect()
+    fn task_file_key(cache_uid: &str) -> String {
+        format!(
+            "xf-download-{}",
+            hex::encode(Sha256::digest(cache_uid.as_bytes()))
+        )
     }
 
     fn lock_file_for(&self, cache_uid: &str) -> PathBuf {
         self.lock_dir()
-            .join(format!("{}.lock", Self::safe_uid(cache_uid)))
+            .join(format!("{}.lock", Self::task_file_key(cache_uid)))
     }
 
     fn task_file_for(&self, cache_uid: &str) -> PathBuf {
         self.lock_dir()
-            .join(format!("{}.task.json", Self::safe_uid(cache_uid)))
+            .join(format!("{}.task.json", Self::task_file_key(cache_uid)))
     }
 
     fn partial_dir_for(&self, model_version: &str) -> PathBuf {
@@ -222,6 +235,56 @@ impl DownloadManager {
         model_version: String,
         payload: Value,
     ) -> Result<DownloadTaskRecord, DownloadManagerError> {
+        self.start_download_inner(
+            cache_uid,
+            model_name,
+            model_type,
+            model_engine,
+            model_version,
+            payload,
+            None,
+        )
+    }
+
+    /// Await the result of this specific operation while progress and control requests proceed.
+    pub async fn cache_model(
+        &self,
+        cache_uid: String,
+        model_name: String,
+        model_type: String,
+        model_engine: Option<String>,
+        model_version: String,
+        payload: Value,
+    ) -> Completion {
+        let (sender, receiver) = oneshot::channel();
+        self.start_download_inner(
+            cache_uid,
+            model_name,
+            model_type,
+            model_engine,
+            model_version,
+            payload,
+            Some(sender),
+        )?;
+        receiver.await.unwrap_or_else(|_| {
+            Err(DownloadManagerError::CacheFailed {
+                status: 503,
+                detail: "Download worker stopped before returning a result".to_string(),
+            })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_download_inner(
+        &self,
+        cache_uid: String,
+        model_name: String,
+        model_type: String,
+        model_engine: Option<String>,
+        model_version: String,
+        payload: Value,
+        waiter: Option<CompletionSender>,
+    ) -> Result<DownloadTaskRecord, DownloadManagerError> {
         if model_name.trim().is_empty() {
             return Err(DownloadManagerError::BadRequest(
                 "model_name is required".to_string(),
@@ -231,6 +294,8 @@ impl DownloadManager {
             || model_version.contains("..")
             || model_version.contains('/')
             || model_version.contains('\\')
+            || model_version.contains(':')
+            || model_version == "."
         {
             return Err(DownloadManagerError::BadRequest(
                 "Invalid model_version".to_string(),
@@ -255,7 +320,10 @@ impl DownloadManager {
             }
         }
         let op_id = self.next_op_id.fetch_add(1, Ordering::SeqCst);
-        self.task_op_id.lock().unwrap().insert(cache_uid.clone(), op_id);
+        self.task_op_id
+            .lock()
+            .unwrap()
+            .insert(cache_uid.clone(), op_id);
         let now = now_ts();
         let rec = DownloadTaskRecord {
             cache_uid: cache_uid.clone(),
@@ -273,7 +341,7 @@ impl DownloadManager {
             updated_at: now,
         };
         self.store.upsert(&rec)?;
-        self.spawn_worker_locked(rec.clone(), false)?;
+        self.spawn_or_record_error(rec.clone(), false, waiter)?;
         Ok(self.store.get(&cache_uid)?.unwrap_or(rec))
     }
 
@@ -289,8 +357,7 @@ impl DownloadManager {
             let existing = self.store.get(cache_uid)?.ok_or_else(|| {
                 DownloadManagerError::Conflict(format!("Download task `{cache_uid}` not found"))
             })?;
-            if existing.status == "pausing"
-                || self.draining.lock().unwrap().contains_key(cache_uid)
+            if existing.status == "pausing" || self.draining.lock().unwrap().contains_key(cache_uid)
             {
                 return Err(DownloadManagerError::Conflict(format!(
                     "Download `{cache_uid}` is already transitioning (`{}`)",
@@ -303,6 +370,13 @@ impl DownloadManager {
                     existing.status
                 )));
             }
+            self.store.update(
+                cache_uid,
+                DownloadTaskPatch {
+                    status: Some("pausing".to_string()),
+                    ..Default::default()
+                },
+            )?;
             let my_op_id = self.next_op_id.fetch_add(1, Ordering::SeqCst);
             self.task_op_id
                 .lock()
@@ -315,13 +389,6 @@ impl DownloadManager {
             if let Some(worker) = self.active.lock().unwrap().get(cache_uid) {
                 worker.pause_requested.store(true, Ordering::SeqCst);
             }
-            let _ = self.store.update(
-                cache_uid,
-                DownloadTaskPatch {
-                    status: Some("pausing".to_string()),
-                    ..Default::default()
-                },
-            )?;
             let worker = self.active.lock().unwrap().remove(cache_uid);
             (existing, worker, my_op_id)
         };
@@ -358,13 +425,24 @@ impl DownloadManager {
 
         let _ = std::fs::remove_file(self.lock_file_for(cache_uid));
         let _ = std::fs::remove_file(self.task_file_for(cache_uid));
-        let _ = self.store.update(
+        let result = self.store.update(
             cache_uid,
             DownloadTaskPatch {
                 status: Some("paused".to_string()),
                 ..Default::default()
             },
-        )?;
+        );
+        notify_completion(
+            &self.completion_waiters,
+            cache_uid,
+            Err(result.as_ref().err().map_or_else(cache_cancelled, |err| {
+                DownloadManagerError::CacheFailed {
+                    status: 500,
+                    detail: err.to_string(),
+                }
+            })),
+        );
+        result?;
         Ok(self.store.get(cache_uid)?.unwrap_or(existing))
     }
 
@@ -408,7 +486,7 @@ impl DownloadManager {
             },
         )?;
         let updated = self.store.get(cache_uid)?.unwrap_or(existing);
-        self.spawn_worker_locked(updated.clone(), true)?;
+        self.spawn_or_record_error(updated.clone(), true, None)?;
         Ok(self.store.get(cache_uid)?.unwrap_or(updated))
     }
 
@@ -429,6 +507,13 @@ impl DownloadManager {
                     existing.status
                 )));
             }
+            self.store.update(
+                cache_uid,
+                DownloadTaskPatch {
+                    status: Some("cancelled".to_string()),
+                    ..Default::default()
+                },
+            )?;
             let my_op_id = self.next_op_id.fetch_add(1, Ordering::SeqCst);
             self.task_op_id
                 .lock()
@@ -442,13 +527,7 @@ impl DownloadManager {
                     .unwrap()
                     .insert(cache_uid.to_string(), my_op_id);
             }
-            self.store.update(
-                cache_uid,
-                DownloadTaskPatch {
-                    status: Some("cancelled".to_string()),
-                    ..Default::default()
-                },
-            )?;
+            notify_completion(&self.completion_waiters, cache_uid, Err(cache_cancelled()));
             (worker, my_op_id)
         };
         if let Some(worker) = maybe_worker {
@@ -466,6 +545,31 @@ impl DownloadManager {
         if self.task_op_id.lock().unwrap().get(cache_uid).copied() == Some(my_op_id) {
             let _ = std::fs::remove_file(self.lock_file_for(cache_uid));
             let _ = std::fs::remove_file(self.task_file_for(cache_uid));
+            let _ =
+                std::fs::remove_file(self.task_file_for(cache_uid).with_extension("result.json"));
+        }
+        Ok(())
+    }
+
+    fn spawn_or_record_error(
+        &self,
+        rec: DownloadTaskRecord,
+        is_resume: bool,
+        waiter: Option<CompletionSender>,
+    ) -> Result<(), DownloadManagerError> {
+        let cache_uid = rec.cache_uid.clone();
+        if let Err(err) = self.spawn_worker_locked(rec, is_resume, waiter) {
+            self.store.update(
+                &cache_uid,
+                DownloadTaskPatch {
+                    status: Some("failed".into()),
+                    error: Some(Some(err.to_string())),
+                    ..Default::default()
+                },
+            )?;
+            let _ = std::fs::remove_file(self.lock_file_for(&cache_uid));
+            let _ = std::fs::remove_file(self.task_file_for(&cache_uid));
+            return Err(err);
         }
         Ok(())
     }
@@ -593,6 +697,7 @@ impl DownloadManager {
         &self,
         rec: DownloadTaskRecord,
         is_resume: bool,
+        waiter: Option<CompletionSender>,
     ) -> Result<(), DownloadManagerError> {
         std::fs::create_dir_all(self.lock_dir())?;
         let lock_path = self.lock_file_for(&rec.cache_uid);
@@ -603,19 +708,28 @@ impl DownloadManager {
             self.worker_config.python_venv.clone(),
             self.worker_config.abi_config.clone(),
         ) else {
-            let _ = self.store.update(
+            let detail = "Server download worker runtime is not configured".to_string();
+            self.store.update(
                 &rec.cache_uid,
                 DownloadTaskPatch {
                     status: Some("failed".to_string()),
-                    error: Some(Some(
-                        "Server download worker runtime is not configured".to_string(),
-                    )),
+                    error: Some(Some(detail.clone())),
                     ..Default::default()
                 },
-            );
+            )?;
+            if let Some(waiter) = waiter {
+                let _ = waiter.send(Err(DownloadManagerError::CacheFailed {
+                    status: 503,
+                    detail,
+                }));
+            }
             return Ok(());
         };
 
+        let result_path = task_path.with_extension("result.json");
+        if result_path.exists() {
+            std::fs::remove_file(&result_path)?;
+        }
         std::fs::write(&lock_path, format!("{}\n", rec.cache_uid))?;
         let task_json = json!({
             "cache_uid": rec.cache_uid,
@@ -650,6 +764,12 @@ impl DownloadManager {
             .lock()
             .unwrap()
             .insert(rec.cache_uid.clone(), worker);
+        if let Some(waiter) = waiter {
+            self.completion_waiters
+                .lock()
+                .unwrap()
+                .insert(rec.cache_uid.clone(), waiter);
+        }
 
         let store = self.store.clone();
         let active_map = self.active.clone();
@@ -658,6 +778,7 @@ impl DownloadManager {
         let db_path = self.db_path.clone();
         let cache_uid = rec.cache_uid.clone();
         let worker_cfg = self.worker_config.clone();
+        let completion_waiters = self.completion_waiters.clone();
 
         let current_settings = self.system_settings.as_ref().map(|s| s.current());
         let spec = build_download_worker_spawn_spec(
@@ -673,59 +794,53 @@ impl DownloadManager {
 
         std::thread::spawn(move || {
             let _ = std::fs::create_dir_all(&cache_root);
-            let run_result: Result<(), String> = match JobBoundChild::spawn(&spec) {
-                Ok(child) => {
-                    let pid = child.pid();
-                    *child_pid.lock().unwrap() = Some(pid);
-                    *child_slot.lock().unwrap() = Some(child);
-                    loop {
-                        if cancel_requested.load(Ordering::SeqCst)
-                            || pause_requested.load(Ordering::SeqCst)
-                        {
-                            let _tg = transition_lock.lock().unwrap();
-                            remove_if_token_matches(&active_map, &cache_uid, my_token);
-                            return;
-                        }
-                        let done = {
-                            let guard = child_slot.lock().unwrap();
-                            match guard.as_ref() {
-                                Some(c) => match c.try_exit_code() {
-                                    Ok(Some(code)) => Some(code),
-                                    Ok(None) => None,
-                                    Err(_) => Some(1),
-                                },
-                                None => {
-                                    let _tg = transition_lock.lock().unwrap();
-                                    remove_if_token_matches(&active_map, &cache_uid, my_token);
-                                    return;
-                                }
-                            }
-                        };
-                        if let Some(code) = done {
-                            if code == 0 {
-                                break;
-                            } else {
-                                finish_terminal_if_owned(
-                                    &transition_lock,
-                                    &store,
-                                    &active_map,
-                                    &cache_uid,
-                                    my_token,
-                                    &lock_path,
-                                    &task_path,
-                                    &cancel_requested,
-                                    &pause_requested,
-                                    Err(format!(
-                                        "Server download worker exited with non-zero code {code}"
-                                    )),
-                                );
+            let spawn_result = {
+                // A pausing or cancelling caller must account for an in-flight process spawn.
+                let mut slot = child_slot.lock().unwrap();
+                if cancel_requested.load(Ordering::SeqCst) || pause_requested.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                JobBoundChild::spawn(&spec).map(|child| {
+                    *child_pid.lock().unwrap() = Some(child.pid());
+                    *slot = Some(child);
+                })
+            };
+            let run_result: Result<(), String> = match spawn_result {
+                Ok(()) => loop {
+                    if cancel_requested.load(Ordering::SeqCst)
+                        || pause_requested.load(Ordering::SeqCst)
+                    {
+                        let _tg = transition_lock.lock().unwrap();
+                        remove_if_token_matches(&active_map, &cache_uid, my_token);
+                        return;
+                    }
+                    let done = {
+                        let guard = child_slot.lock().unwrap();
+                        match guard.as_ref() {
+                            Some(c) => match c.try_exit_code() {
+                                Ok(Some(code)) => Some(code),
+                                Ok(None) => None,
+                                Err(_) => Some(1),
+                            },
+                            None => {
+                                let _tg = transition_lock.lock().unwrap();
+                                remove_if_token_matches(&active_map, &cache_uid, my_token);
                                 return;
                             }
                         }
-                        std::thread::sleep(Duration::from_millis(40));
+                    };
+                    if let Some(code) = done {
+                        break if code == 0 {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "Server download worker exited with non-zero code {code}"
+                            ))
+                        };
                     }
-                    Ok(())
-                }
+                    std::thread::sleep(Duration::from_millis(40));
+                },
                 Err(e) => Err(format!("Failed to spawn server download worker: {e}")),
             };
 
@@ -733,6 +848,8 @@ impl DownloadManager {
                 &transition_lock,
                 &store,
                 &active_map,
+                &completion_waiters,
+                &rec,
                 &cache_uid,
                 my_token,
                 &lock_path,
@@ -780,7 +897,10 @@ fn build_download_worker_spawn_spec(
         path_parts.extend(std::env::split_paths(&existing_path));
     }
     if let Ok(joined_path) = std::env::join_paths(&path_parts) {
-        env_map.insert("PATH".to_string(), joined_path.to_string_lossy().into_owned());
+        env_map.insert(
+            "PATH".to_string(),
+            joined_path.to_string_lossy().into_owned(),
+        );
     }
 
     env_map.insert("PYTHONUTF8".to_string(), "1".to_string());
@@ -794,9 +914,11 @@ fn build_download_worker_spawn_spec(
             home.to_string_lossy().into_owned(),
         );
     }
-    env_map.extend(abi_cfg.model_environment().map(|(k, p)| {
-        (k.into(), p.to_string_lossy().into_owned())
-    }));
+    env_map.extend(
+        abi_cfg
+            .model_environment()
+            .map(|(k, p)| (k.into(), p.to_string_lossy().into_owned())),
+    );
 
     env_map.insert(
         "XF_DOWNLOAD_TASK_JSON".to_string(),
@@ -873,6 +995,8 @@ fn finish_terminal_if_owned(
     transition_lock: &Arc<Mutex<()>>,
     store: &Arc<DownloadTaskStore>,
     active_map: &Arc<Mutex<HashMap<String, ActiveWorker>>>,
+    completion_waiters: &CompletionWaiters,
+    rec: &DownloadTaskRecord,
     cache_uid: &str,
     token: u64,
     lock_path: &Path,
@@ -892,18 +1016,39 @@ fn finish_terminal_if_owned(
     }
     let _ = std::fs::remove_file(lock_path);
     let _ = std::fs::remove_file(task_path);
-    match run_result {
-        Ok(()) => {
-            let _ = store.update(
-                cache_uid,
-                DownloadTaskPatch {
-                    status: Some("completed".to_string()),
-                    progress: Some(1.0),
-                    error: Some(None),
-                    ..Default::default()
-                },
-            );
-        }
+    let result_path = task_path.with_extension("result.json");
+    let worker_result: Option<Value> = std::fs::read(&result_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let _ = std::fs::remove_file(result_path);
+    let result = run_result.and_then(|()| {
+        worker_result
+            .as_ref()
+            .and_then(|result| result.get("version_info"))
+            .filter(|info| {
+                info.is_object()
+                    || info.as_array().is_some_and(|entries| {
+                        !entries.is_empty() && entries.iter().all(Value::is_object)
+                    })
+            })
+            .ok_or_else(|| "Download worker did not return version info".to_string())
+    });
+    let (patch, completion) = match result {
+        Ok(version_info) => (
+            DownloadTaskPatch {
+                status: Some("completed".to_string()),
+                progress: Some(1.0),
+                error: Some(None),
+                ..Default::default()
+            },
+            Ok(json!({
+                "cache_uid": cache_uid,
+                "model_name": rec.model_name,
+                "model_engine": rec.model_engine,
+                "worker_address": rec.worker_address,
+                "version_info": version_info,
+            })),
+        ),
         Err(msg) => {
             let existing_err = store
                 .get(cache_uid)
@@ -912,15 +1057,48 @@ fn finish_terminal_if_owned(
                 .and_then(|r| r.error)
                 .filter(|s| !s.trim().is_empty());
             let final_err = existing_err.unwrap_or(msg);
-            let _ = store.update(
-                cache_uid,
+            let response = worker_result.as_ref();
+            let status = response.and_then(|v| v["status"].as_u64()).unwrap_or(500) as u16;
+            let detail = response
+                .and_then(|v| v["detail"].as_str())
+                .unwrap_or(&final_err)
+                .to_string();
+            (
                 DownloadTaskPatch {
                     status: Some("failed".to_string()),
                     error: Some(Some(final_err)),
                     ..Default::default()
                 },
-            );
+                Err(DownloadManagerError::CacheFailed { status, detail }),
+            )
         }
+    };
+    let outcome = store
+        .update(cache_uid, patch)
+        .map_err(DownloadManagerError::from)
+        .and_then(|updated| {
+            if updated {
+                completion
+            } else {
+                Err(DownloadManagerError::CacheFailed {
+                    status: 500,
+                    detail: "Download task disappeared before completion".to_string(),
+                })
+            }
+        });
+    notify_completion(completion_waiters, cache_uid, outcome);
+}
+
+fn notify_completion(waiters: &CompletionWaiters, cache_uid: &str, result: Completion) {
+    if let Some(waiter) = waiters.lock().unwrap().remove(cache_uid) {
+        let _ = waiter.send(result);
+    }
+}
+
+fn cache_cancelled() -> DownloadManagerError {
+    DownloadManagerError::CacheFailed {
+        status: 499,
+        detail: "Download cancelled".to_string(),
     }
 }
 

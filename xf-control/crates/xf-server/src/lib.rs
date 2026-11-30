@@ -1,5 +1,6 @@
 mod api_key_metrics_middleware;
 pub mod app_state;
+mod audit_middleware;
 pub mod auth_guard;
 pub mod benchmark_service;
 pub mod frontend;
@@ -11,6 +12,8 @@ pub mod oidc_service;
 pub mod ops_service;
 pub mod router;
 pub mod routes;
+pub mod runtime_log;
+mod sse_framing;
 
 pub use app_state::{AppState, SharedState};
 pub use benchmark_service::BenchmarkService;

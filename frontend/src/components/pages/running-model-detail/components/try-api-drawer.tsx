@@ -508,7 +508,10 @@ export function TryApiDrawer({
   const { canAccessKeysPage } = useMenuAuth();
   const [language, setLanguage] = useState(CODE_LANGUAGE_OPTIONS[0].value);
   const codeExample = getCodeExample(ability);
-  const url = codeExample ? `${getApiUrl()}${codeExample.requestApi}` : '';
+  const requestUrl = codeExample ? `${getApiUrl()}${codeExample.requestApi}` : '';
+  const url = requestUrl && typeof window !== 'undefined'
+    ? new URL(requestUrl, window.location.href).href
+    : requestUrl;
   const code = useMemo(() => {
     if (!codeExample) return '';
     return generateCodeExample(language, codeExample.config, url, modelUid, t);

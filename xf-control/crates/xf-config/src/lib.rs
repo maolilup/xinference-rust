@@ -1,10 +1,12 @@
 pub mod abi_base_config;
+mod audit_log_config;
 pub mod ipc_limits;
 pub mod rate_limit_config;
 pub mod resolved_paths;
 pub mod runtime_config;
 
 pub use abi_base_config::AbiBaseConfig;
+pub use audit_log_config::AuditLogConfig;
 pub use ipc_limits::{
     IpcRuntimeConfig, DEFAULT_CANCEL_WAIT_WINDOW_MS, DEFAULT_DATA_CHUNK_BYTES,
     DEFAULT_HELLO_TIMEOUT_MS, DEFAULT_SETTLED_CAPACITY, DEFAULT_SHUTDOWN_GRACE_MS,

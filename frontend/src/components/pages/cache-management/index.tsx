@@ -902,7 +902,7 @@ export default function CacheManagement() {
                         {item.actor_ip_address}
                       </TableCell>
                       <TableCell className="text-center">
-                        {canViewDownloads || canDeleteCache ? (
+                        {canViewDownloads || (canDeleteCache && !item.read_only) ? (
                           <div className="flex items-center justify-center gap-1">
                             {canViewDownloads && (
                               <InfoTooltip content={t('menu.launchModel')}>
@@ -917,7 +917,7 @@ export default function CacheManagement() {
                                 </Button>
                               </InfoTooltip>
                             )}
-                            {canDeleteCache && (
+                            {canDeleteCache && !item.read_only && (
                               <InfoTooltip content={t('cacheManagement.deleteCache')}>
                                 <Button
                                   variant="ghost"
@@ -1011,7 +1011,7 @@ export default function CacheManagement() {
                                 <Package />
                               </Button>
                             </InfoTooltip>
-                            {canDeleteEnvironments && (
+                            {canDeleteEnvironments && !item.read_only && (
                               <InfoTooltip content={t('cacheManagement.deleteEnvironment')}>
                                 <Button
                                   variant="ghost"

@@ -636,25 +636,27 @@ async fn m5_real_dual_service_bidirectional_rollback_drill() {
     assert_eq!(ss_update.json()["hf_token"], "hf_d********4321");
 
     // Start REAL cache download under Rust (omitting `download_hub` so saved SystemSettings applies!)
-    let dl_start = http_request(
-        rust_srv.addr,
-        "POST",
-        "/v1/cache/models",
-        Some(&rust_bearer),
-        Some(&json!({
-            "model_name": "rust-custom-gguf",
-            "model_type": "LLM",
-            "model_engine": "Transformers",
-            "model_format": "pytorch",
-            "model_size_in_billions": 1,
-            "quantization": "none",
-            "enable_virtual_env": false
-        })),
-    )
-    .await
-    .unwrap();
-    assert_eq!(dl_start.status, 200, "rust POST /v1/cache/models failed: {}", dl_start.text());
-    let cache_uid = dl_start.json()["cache_uid"].as_str().unwrap().to_string();
+    let cache_uid = "rust-rollback-download";
+    let download_address = rust_srv.addr;
+    let download_bearer = rust_bearer.clone();
+    let download = tokio::spawn(async move {
+        http_request(
+            download_address,
+            "POST",
+            "/v1/cache/models",
+            Some(&download_bearer),
+            Some(&json!({
+                "cache_uid": cache_uid,
+                "model_name": "rust-custom-gguf",
+                "model_type": "LLM",
+                "model_engine": "Transformers",
+                "model_format": "pytorch",
+                "model_size_in_billions": 1,
+                "quantization": "none",
+                "enable_virtual_env": false
+            })),
+        ).await.unwrap()
+    });
 
     // Wait until our local mock HF Hub actually receives the first chunk request with our saved hf_token
     let dl_wait_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
@@ -700,6 +702,8 @@ async fn m5_real_dual_service_bidirectional_rollback_drill() {
     .unwrap();
     assert_eq!(pause_resp.status, 200, "rust pause failed: {}", pause_resp.text());
     assert_eq!(pause_resp.json()["status"], "paused");
+    let interrupted = download.await.unwrap();
+    assert_eq!(interrupted.status, 499, "rust cache POST returned {}", interrupted.text());
 
     let deleted_job = http_request(rust_srv.addr, "DELETE", M6_BENCHMARK_PATH, Some(&rust_bearer), None).await.unwrap();
     assert_eq!(deleted_job.status, 200, "delete existing benchmark: {}", deleted_job.text());

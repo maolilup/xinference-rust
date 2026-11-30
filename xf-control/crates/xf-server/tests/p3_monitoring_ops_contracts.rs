@@ -55,7 +55,8 @@ fn build_test_state(
     auth_enabled: bool,
     oidc: Arc<OidcService>,
 ) -> (Arc<AppState>, Router, String) {
-    let paths = ResolvedStatePaths::resolve(home, support::catalog_dir(), None, None);
+    let paths =
+        ResolvedStatePaths::resolve_with_lookup(home, support::catalog_dir(), None, None, |_| None);
     let auth = AuthFacade::open(&paths, AuthRuntimeConfig::from_env(auth_enabled)).unwrap();
     let setup_tok = auth.setup_token().unwrap().unwrap_or_default();
     let favorites = FavoritesStore::open(&paths.auth_db).unwrap();
@@ -169,6 +170,90 @@ async fn send_req(
     read_json(resp).await
 }
 
+#[tokio::test]
+async fn cluster_info_uses_registered_single_node_address_and_detailed_telemetry() {
+    let tmp = tempdir().unwrap();
+    let (state, app, _) = build_test_state(tmp.path(), false, OidcService::new());
+    let (status, basic) = send_req(&app, Method::GET, "/v1/cluster/info", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(basic[0]["ip_address"], state.bind_addr);
+    assert_eq!(basic[1]["ip_address"], state.bind_addr);
+    assert_eq!(basic[0]["gpu_count"], 0);
+    assert!(basic[0].get("cpu_available").is_none());
+
+    let details_path = "/v1/cluster/info?detailed=true";
+    let (status, detailed) = send_req(&app, Method::GET, details_path, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    for node in detailed.as_array().unwrap() {
+        assert_eq!(node["ip_address"], state.bind_addr);
+        assert!(node["cpu_available"].is_number());
+        assert!(node["mem_available"].is_u64());
+        assert!(node["gpu_vram_total"].is_u64());
+        assert!(node["gpu_vram_available"].is_u64());
+    }
+    assert_eq!(detailed[1]["software_version"], CONTRACT_VERSION);
+    let (status, ui_config) = send_req(&app, Method::GET, "/v1/cluster/ui_config", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ui_config["es_enabled"], false);
+}
+
+#[tokio::test]
+async fn runtime_log_route_drains_retained_archives_before_the_active_file() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("xf-runtime-log-home");
+    let (state, app, _) = build_test_state(&home, false, OidcService::new());
+    let dir = &state.paths.log_dir;
+    let active = dir.join("runtime.log");
+    let first_archive = dir.join("runtime.log.2026-09-27.1");
+    let second_archive = dir.join("runtime.log.2026-09-27.2");
+    let endpoint = "/v1/cluster/runtime-logs";
+    fs::create_dir_all(dir).unwrap();
+    fs::write(&active, "first\n").unwrap();
+    let (status, sources) = send_req(
+        &app,
+        Method::GET,
+        "/v1/cluster/runtime-logs/sources",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sources["sources"], json!([{
+        "id": "local", "label": "Local", "role": "local", "node_name": state.bind_addr,
+    }]));
+    let (status, first) = send_req(&app, Method::GET, endpoint, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["text"], "first\n");
+    assert_eq!(first["has_more"], false);
+
+    fs::rename(&active, &first_archive).unwrap();
+    fs::write(&first_archive, "first\nlast old line\n").unwrap();
+    fs::write(&active, "intermediate line\n").unwrap();
+    fs::rename(&active, &second_archive).unwrap();
+    fs::write(&active, "active line\n").unwrap();
+
+    let mut cursor = first["cursor"].as_str().unwrap().to_owned();
+    for (text, more) in [
+        ("last old line\n", true),
+        ("intermediate line\n", true),
+        ("active line\n", false),
+    ] {
+        let (status, page) = send_req(
+            &app,
+            Method::GET,
+            &format!("{endpoint}?cursor={cursor}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["text"], text);
+        assert_eq!(page["reset"], false);
+        assert_eq!(page["has_more"], more);
+        cursor = page["cursor"].as_str().unwrap().to_owned();
+    }
+}
+
 async fn mock_pypi_simple() -> Html<&'static str> {
     Html(
         r#"<!DOCTYPE html>
@@ -255,6 +340,7 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
     let (st_ui0, ui0) = send_req(&app, Method::GET, "/v1/cluster/ui_config", None, None).await;
     assert_eq!(st_ui0, StatusCode::OK);
     assert_eq!(ui0["auth_advanced"], true);
+    assert_eq!(ui0["es_enabled"], false);
     assert_eq!(ui0["grafana_dashboard_uid"], "xinference-overview");
 
     let (st_put_mon, _) = send_req(

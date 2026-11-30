@@ -12,7 +12,7 @@ use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
 use crate::benchmark_service::{
     BenchmarkConfig, BenchmarkCredentialFactory, BenchmarkError, BENCHMARK_TIMEOUT_SECONDS,
 };
-use crate::hardware_probe::{collect_hardware_snapshot, format_cluster_info};
+use crate::hardware_probe::{collect_hardware_snapshot, format_benchmark_hardware};
 use crate::routes::cluster_routes::CONTRACT_VERSION;
 
 const CREDENTIAL_CLEANUP_GRACE_SECONDS: u64 = 60;
@@ -155,7 +155,7 @@ pub async fn create_benchmark(
         })
         .collect();
     let hw = collect_hardware_snapshot();
-    let hardware = format_cluster_info(&state.bind_addr, &hw, true);
+    let hardware = format_benchmark_hardware(&state.bind_addr, &hw);
 
     let snapshot = json!({
         "xinference_version": CONTRACT_VERSION,

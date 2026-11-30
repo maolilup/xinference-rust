@@ -45,7 +45,7 @@ pub async fn get_ui_config(State(state): State<SharedState>) -> Response {
         "grafana_dashboards": dashboards,
         "grafana_dashboards_configured": configured,
         "cluster_name": mon.get("cluster_name").cloned().unwrap_or_default(),
-        "es_enabled": std::env::var("XINFERENCE_ES_URL").ok().is_some_and(|v| !v.is_empty()),
+        "es_enabled": false,
         "auth_advanced": state.auth.config().auth_enabled,
         "oidc_enabled": state.oidc.is_enabled(),
         "token_router_enabled": false,

@@ -5,11 +5,14 @@ use axum::Json;
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use xf_registry::{ModelType, RegistryFacade};
 use xf_runtime::DownloadManagerError;
 
 use crate::app_state::SharedState;
 use crate::auth_guard::{require_auth, MaybePeerAddr};
 use crate::routes::virtualenv_routes::maintenance_err_to_response;
+
+mod cache_artifacts;
 
 const FORBIDDEN_CLIENT_KEYS: &[&str] = &[
     "worker_exe",
@@ -42,6 +45,9 @@ fn download_err_to_response(err: DownloadManagerError) -> Response {
     let status = match &err {
         DownloadManagerError::BadRequest(_) => StatusCode::BAD_REQUEST,
         DownloadManagerError::Conflict(_) => StatusCode::CONFLICT,
+        DownloadManagerError::CacheFailed { status, .. } => {
+            StatusCode::from_u16(*status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(json!({ "detail": err.to_string() }))).into_response()
@@ -75,10 +81,99 @@ pub async fn list_cached_models(
     ) {
         return resp;
     }
-    let list = state
-        .maintenance
-        .list_cached_models(q.model_name.as_deref());
-    Json(json!({ "list": list })).into_response()
+    let result = tokio::task::spawn_blocking(move || {
+        let tasks = state
+            .downloads
+            .store()
+            .list_all()
+            .map_err(DownloadManagerError::from)?;
+        let mut list = state
+            .maintenance
+            .list_cached_models_with_downloads(q.model_name.as_deref(), &tasks);
+        enrich_cached_model_metadata(&state.registry, &mut list);
+        list.retain(|row| cache_artifacts::registered_gguf_is_ready(&state.registry, row));
+        Ok::<_, DownloadManagerError>(list)
+    })
+    .await;
+    match result {
+        Ok(Ok(list)) => Json(json!({ "list": list })).into_response(),
+        Ok(Err(err)) => download_err_to_response(err),
+        Err(err) => {
+            tracing::error!(%err, "Cache list operation failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "detail": "Cache list operation failed" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+fn enrich_cached_model_metadata(registry: &RegistryFacade, rows: &mut [Value]) {
+    if rows.is_empty() {
+        return;
+    }
+    let names: std::collections::HashMap<_, _> = ModelType::ALL
+        .into_iter()
+        .flat_map(|model_type| {
+            registry
+                .list_model_registrations(model_type.as_api_str(), false)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(move |row| {
+                    row["model_name"]
+                        .as_str()
+                        .map(|name| (name.replace('.', "_"), (name.to_string(), model_type)))
+                })
+        })
+        .collect();
+    for row in rows {
+        let Some(old_name) = row["model_name"].as_str() else {
+            continue;
+        };
+        if let Some((name, model_type)) = names.get(&old_name.replace('.', "_")) {
+            if let Some(version) = row["model_version"]
+                .as_str()
+                .and_then(|version| version.strip_prefix(old_name))
+                .filter(|suffix| suffix.starts_with("--"))
+            {
+                row["model_version"] = json!(format!("{name}{version}"));
+            }
+            row["model_name"] = json!(name);
+            row["model_type"] = json!(model_type.as_api_str());
+        }
+        if let Some(engine) = row["model_engine"].as_str() {
+            row["model_engine"] = json!([engine]);
+            continue;
+        }
+        let (Some(model_name), Some(model_type)) =
+            (row["model_name"].as_str(), row["model_type"].as_str())
+        else {
+            continue;
+        };
+        if let Ok(engines) = registry.query_engines_by_model_name(Some(model_type), model_name) {
+            let mut engines: Vec<_> = engines
+                .into_iter()
+                .filter_map(|(engine, specs)| {
+                    let matches = specs.iter().any(|spec| {
+                        (row["model_format"].is_null()
+                            || spec["model_format"] == row["model_format"])
+                            && (row["model_size_in_billions"].is_null()
+                                || spec["model_size_in_billions"] == row["model_size_in_billions"])
+                            && (row["quantization"].is_null()
+                                || spec["quantizations"]
+                                    .as_array()
+                                    .is_some_and(|q| q.contains(&row["quantization"])))
+                    });
+                    matches.then_some(engine)
+                })
+                .collect();
+            if !engines.is_empty() {
+                engines.sort_unstable();
+                row["model_engine"] = json!(engines);
+            }
+        }
+    }
 }
 
 pub async fn cache_model(
@@ -131,13 +226,19 @@ pub async fn cache_model(
         )
             .into_response();
     };
-    let model_type = obj.get("model_type").and_then(|v| v.as_str()).unwrap_or("LLM");
+    let model_type = obj
+        .get("model_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("LLM");
     let norm_type = if model_type.eq_ignore_ascii_case("llm") {
         "LLM".to_string()
     } else {
         model_type.to_ascii_lowercase()
     };
-    let model_engine = obj.get("model_engine").and_then(|v| v.as_str()).map(String::from);
+    let model_engine = obj
+        .get("model_engine")
+        .and_then(|v| v.as_str())
+        .map(String::from);
     if norm_type == "LLM" && model_engine.as_deref().unwrap_or("").is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -157,7 +258,7 @@ pub async fn cache_model(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(String::from)
-        .unwrap_or_else(|| model_name.replace('.', "_"));
+        .unwrap_or_else(|| default_cache_directory(model_name, &norm_type, &body));
 
     let mut sanitized = serde_json::Map::new();
     for key in ALLOWED_CACHE_KEYS {
@@ -183,29 +284,52 @@ pub async fn cache_model(
         .or_insert(Value::Null);
     sanitized
         .entry("model_engine".to_string())
-        .or_insert_with(|| model_engine.clone().map(Value::String).unwrap_or(Value::Null));
+        .or_insert_with(|| {
+            model_engine
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null)
+        });
     sanitized
         .entry("download_hub".to_string())
         .or_insert(Value::Null);
 
-    match state.downloads.start_download(
-        cache_uid,
-        model_name.to_string(),
-        norm_type,
-        model_engine,
-        model_version.clone(),
-        Value::Object(sanitized),
-    ) {
-        Ok(rec) => Json(json!({
-            "cache_uid": rec.cache_uid,
-            "model_name": rec.model_name,
-            "model_engine": rec.model_engine,
-            "worker_address": state.bind_addr,
-            "version_info": { "model_version": model_version, "status": rec.status },
-        }))
-        .into_response(),
+    match state
+        .downloads
+        .cache_model(
+            cache_uid,
+            model_name.to_string(),
+            norm_type,
+            model_engine,
+            model_version,
+            Value::Object(sanitized),
+        )
+        .await
+    {
+        Ok(result) => Json(result).into_response(),
         Err(e) => download_err_to_response(e),
     }
+}
+
+fn default_cache_directory(model_name: &str, model_type: &str, body: &Value) -> String {
+    if let (Some(format), Some(quantization)) =
+        (body["model_format"].as_str(), body["quantization"].as_str())
+    {
+        if model_type == "LLM" {
+            let size = &body["model_size_in_billions"];
+            if size.is_number() || size.is_string() {
+                let size = size.as_str().map_or_else(|| size.to_string(), String::from);
+                return format!(
+                    "{}-{format}-{size}b-{quantization}",
+                    model_name.replace('.', "_")
+                );
+            }
+        }
+        if matches!(model_type, "embedding" | "rerank") {
+            return format!("{model_name}-{format}-{quantization}");
+        }
+    }
+    model_name.replace('.', "_")
 }
 
 #[derive(Debug, Deserialize)]

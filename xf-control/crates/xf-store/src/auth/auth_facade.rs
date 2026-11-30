@@ -10,6 +10,7 @@ use crate::auth::api_key_crypto::{
 use crate::auth::auth_sqlite::{
     ApiKeyRecord, ApiKeyUpdatePatch, AuthDbError, AuthSqlite, ModelPermission, UserRecord,
 };
+use crate::auth::authentication_audit::AuthenticationAudit;
 use crate::auth::ip_key_rate_limit::IpKeyRateLimiter;
 use crate::auth::jwt_token::JwtSigner;
 use crate::auth::persisted_secret::load_or_create_persisted_secret;
@@ -24,6 +25,7 @@ use benchmark_credentials::BenchmarkCredentials;
 
 pub const ERROR_CODE_IP_BANNED: &str = "ip_banned";
 pub const ERROR_CODE_KEY_BANNED: &str = "key_banned";
+const AUDIT_KEY_PREFIX_LEN: usize = 7;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LoginResponse {
@@ -651,6 +653,35 @@ impl AuthFacade {
         &self,
         ctx: &AuthRequestContext<'_>,
     ) -> Result<AuthenticatedPrincipal, AuthError> {
+        self.authenticate_inner(ctx, &mut AuthenticationAudit::default())
+    }
+
+    pub fn authenticate_with_audit(
+        &self,
+        ctx: &AuthRequestContext<'_>,
+        audit: &mut AuthenticationAudit,
+    ) -> Result<AuthenticatedPrincipal, AuthError> {
+        let result = self.authenticate_inner(ctx, audit);
+        match &result {
+            Ok(principal) => {
+                audit.user.clone_from(&principal.user().username);
+                audit.status = "";
+            }
+            Err(AuthError::Internal(_)) => audit.status = "",
+            Err(_) => {
+                if let Some(user) = audit.key_owner_id.and_then(|id| self.db.get_user_by_id(id).ok().flatten()) {
+                    audit.user = user.username;
+                }
+            }
+        }
+        result
+    }
+
+    fn authenticate_inner(
+        &self,
+        ctx: &AuthRequestContext<'_>,
+        audit: &mut AuthenticationAudit,
+    ) -> Result<AuthenticatedPrincipal, AuthError> {
         let token = ctx.bearer_token.map(str::trim).filter(|s| !s.is_empty());
 
         // 1. IP ban check (with v4.2.0 admin recovery bypass for `/v1/admin/security/*` and `GET /v1/auth/me`).
@@ -658,11 +689,13 @@ impl AuthFacade {
             && self.rate_limiter.is_ip_banned(ctx.client_ip)
             && !self.can_recover_ip_ban(ctx.method, ctx.path, token)
         {
+            audit.status = ERROR_CODE_IP_BANNED;
             let retry_after = self.rate_limiter.get_ip_ban_remaining(ctx.client_ip).max(1);
             return Err(AuthError::IpBanned { retry_after });
         }
 
         let Some(token) = token else {
+            audit.status = "no_credentials";
             return Err(AuthError::Unauthorized(
                 "Could not validate credentials".into(),
             ));
@@ -671,9 +704,15 @@ impl AuthFacade {
         // Job credentials and API keys are looked up by SHA-256 hash.
         let key_hash = sha256_hex(token);
         if let Some(result) = self.authenticate_benchmark_credential(ctx, &key_hash) {
+            audit.auth_type = "benchmark";
+            audit.status = "invalid_benchmark_credential";
             return result;
         }
         if let Some(api_key) = self.db.get_api_key_by_hash(&key_hash)? {
+            audit.auth_type = "api_key";
+            audit.api_key_name.clone_from(&api_key.name);
+            audit.api_key_prefix.clone_from(&api_key.key_prefix);
+            audit.key_owner_id = Some(api_key.user_id);
             let is_expired = api_key
                 .expires_at
                 .as_deref()
@@ -702,14 +741,17 @@ impl AuthFacade {
                         .record_key_failure(ctx.client_ip, api_key.id, per_key_cfg);
                 }
                 if is_expired {
+                    audit.status = "key_expired";
                     return Err(AuthError::Unauthorized("API key has expired".into()));
                 }
+                audit.status = "key_disabled";
                 return Err(AuthError::Unauthorized("API key is disabled".into()));
             }
 
             if !ctx.client_ip.is_empty()
                 && self.rate_limiter.is_key_banned(ctx.client_ip, api_key.id)
             {
+                audit.status = ERROR_CODE_KEY_BANNED;
                 let retry_after = self
                     .rate_limiter
                     .get_key_ban_remaining(ctx.client_ip, api_key.id)
@@ -720,22 +762,26 @@ impl AuthFacade {
             // API keys are strictly limited to `models:read` and `models:list` (`auth_service.py:703`).
             for &req in ctx.required_scopes {
                 if !API_KEY_ALLOWED_SCOPES.contains(&req) {
+                    audit.status = "insufficient_scope";
                     return Err(AuthError::Forbidden(
                         "API keys can only access model query and inference endpoints".into(),
                     ));
                 }
             }
 
+            audit.status = "invalid_key";
             let user = self
                 .db
                 .get_user_by_id(api_key.user_id)?
                 .filter(|u| u.enabled)
                 .ok_or_else(|| AuthError::Unauthorized("Could not validate credentials".into()))?;
             if user.must_change_password {
+                audit.status = "must_change_password";
                 return Err(AuthError::Forbidden(
                     "Password change required before using this account.".into(),
                 ));
             }
+            audit.status = "insufficient_scope";
             check_user_scopes(&user.permissions, ctx.required_scopes)?;
             if !ctx.client_ip.is_empty() {
                 self.rate_limiter.reset_key(ctx.client_ip, api_key.id);
@@ -745,6 +791,11 @@ impl AuthFacade {
 
         // Unknown API-key-shaped token triggers IP failure tracking (`auth_service.py:759`).
         if token.starts_with("sk-") || token.starts_with("xf-") {
+            audit.auth_type = "api_key";
+            audit.status = "invalid_key";
+            if token.chars().nth(AUDIT_KEY_PREFIX_LEN).is_some() {
+                audit.api_key_prefix = token.chars().take(AUDIT_KEY_PREFIX_LEN).collect();
+            }
             if !ctx.client_ip.is_empty() {
                 self.rate_limiter.record_invalid_key(ctx.client_ip);
             }
@@ -754,6 +805,8 @@ impl AuthFacade {
         }
 
         // 3. HS256 JWT verification + token_version check + live DB permissions.
+        audit.auth_type = "jwt";
+        audit.status = "invalid_token";
         let Some(claims) = self.verify_access_token_live(token) else {
             if !ctx.client_ip.is_empty() && !self.jwt.is_naturally_expired(token) {
                 self.rate_limiter.record_invalid_key(ctx.client_ip);
@@ -763,18 +816,25 @@ impl AuthFacade {
             ));
         };
 
+        audit.user.clone_from(&claims.sub);
         let user = self
             .db
             .get_user_by_id(claims.user_id)?
-            .filter(|u| u.enabled && u.token_version == claims.token_version)
+            .filter(|u| u.token_version == claims.token_version)
             .ok_or_else(|| AuthError::Unauthorized("Could not validate credentials".into()))?;
+        if !user.enabled {
+            audit.status = "user_disabled";
+            return Err(AuthError::Unauthorized("Could not validate credentials".into()));
+        }
 
         if user.must_change_password && !is_own_password_change(ctx.method, ctx.path, user.id) {
+            audit.status = "must_change_password";
             return Err(AuthError::Forbidden(
                 "Password change required before using this account.".into(),
             ));
         }
 
+        audit.status = "insufficient_scope";
         check_user_scopes(&user.permissions, ctx.required_scopes)?;
         Ok(AuthenticatedPrincipal::JwtUser { user })
     }

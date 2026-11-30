@@ -34,11 +34,15 @@ tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+unicase = "2.10"
 xf-config = { path = "../xf-config" }
 xf-process = { path = "../xf-process" }
 xf-registry = { path = "../xf-registry" }
 xf-runtime = { path = "../xf-runtime" }
 xf-store = { path = "../xf-store" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 http-body-util.workspace = true

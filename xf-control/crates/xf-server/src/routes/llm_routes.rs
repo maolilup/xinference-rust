@@ -7,31 +7,18 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::stream;
-use rand::RngCore;
 use serde_json::{json, Value};
 use xf_runtime::{MultiplexedStream, StreamEvent};
 
 use crate::app_state::SharedState;
+use crate::audit_middleware::{correlation_id, note_requested_model};
 use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
 use crate::metrics_registry::RequestMetricGuard;
 use crate::routes::model_lifecycle_routes::supervisor_error_to_response;
+use crate::sse_framing::v420_sse;
 
 const ANTHROPIC_SUPPORTED_VERSION: &str = "2023-06-01";
 const INFERENCE_TIMEOUT: Duration = Duration::from_secs(300);
-
-fn gen_request_id(headers: &HeaderMap) -> String {
-    if let Some(v) = headers
-        .get("request-id")
-        .or_else(|| headers.get("x-request-id"))
-        .and_then(|h| h.to_str().ok())
-        .filter(|s| !s.trim().is_empty())
-    {
-        return v.trim().to_string();
-    }
-    let mut b = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut b);
-    format!("req_{}", hex::encode(b))
-}
 
 fn anthropic_error(status: StatusCode, err_type: &str, message: impl Into<String>, req_id: &str) -> Response {
     let mut resp = (
@@ -132,9 +119,9 @@ fn sse_from_multiplexed_stream(
         },
     );
 
-    let mut resp = Sse::new(s)
+    let mut resp = v420_sse(Sse::new(s)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response();
+        .into_response());
     if let Some(req_id) = extra_request_id {
         if let Ok(hv) = HeaderValue::from_str(&req_id) {
             resp.headers_mut().insert("request-id", hv);
@@ -149,6 +136,7 @@ pub async fn create_chat_completion(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    note_requested_model(body.get("model").and_then(Value::as_str));
     let principal = match require_auth(&state, "POST", "/v1/chat/completions", &headers, peer.0, &["models:read"]) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -223,6 +211,7 @@ pub async fn create_completion(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    note_requested_model(body.get("model").and_then(Value::as_str));
     let principal = match require_auth(&state, "POST", "/v1/completions", &headers, peer.0, &["models:read"]) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -304,6 +293,7 @@ pub async fn create_response(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    note_requested_model(body.get("model").and_then(Value::as_str));
     let principal = match require_auth(&state, "POST", "/v1/responses", &headers, peer.0, &["models:read"]) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -398,7 +388,8 @@ async fn handle_anthropic_message(
     require_version_header: bool,
     body: Value,
 ) -> Response {
-    let req_id = gen_request_id(&headers);
+    let req_id = correlation_id(&headers);
+    note_requested_model(body.get("model").and_then(Value::as_str));
     let principal = match require_auth(&state, "POST", route_path, &headers, peer.0, &["models:read"]) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -507,7 +498,8 @@ async fn handle_anthropic_count_tokens(
     require_version_header: bool,
     body: Value,
 ) -> Response {
-    let req_id = gen_request_id(&headers);
+    let req_id = correlation_id(&headers);
+    note_requested_model(body.get("model").and_then(Value::as_str));
     let principal = match require_auth(&state, "POST", route_path, &headers, peer.0, &["models:read"]) {
         Ok(p) => p,
         Err(resp) => return resp,

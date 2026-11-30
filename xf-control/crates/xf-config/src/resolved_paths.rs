@@ -2,6 +2,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::AuditLogConfig;
+
 /// All environment variables that can override writable state or download settings paths.
 /// Isolated tests and rollback drills MUST strip or explicitly override every variable here
 /// so they never silently inherit production shell settings.
@@ -59,6 +61,9 @@ pub struct ResolvedStatePaths {
     pub download_tasks_db: PathBuf,
     pub monitor_config_db: PathBuf,
     pub system_settings_file: PathBuf,
+    /// Runtime and audit log directory, respecting `XINFERENCE_LOG_DIR`.
+    pub log_dir: PathBuf,
+    pub audit_log_config: AuditLogConfig,
     /// `XINFERENCE_MODEL_DIR`: custom registrations live in `v2/<type>` with legacy `<type>`.
     pub custom_model_dir: PathBuf,
     pub custom_model_v2_dir: PathBuf,
@@ -163,6 +168,7 @@ impl ResolvedStatePaths {
             .unwrap_or_else(|| xinference_home.join("monitor_config.db"));
         let system_settings_file = lookup("XINFERENCE_SYSTEM_SETTINGS_PATH")
             .unwrap_or_else(|| xinference_home.join("system-settings.json"));
+        let log_dir = lookup("XINFERENCE_LOG_DIR").unwrap_or_else(|| xinference_home.join("logs"));
         let custom_model_dir = lookup("XINFERENCE_MODEL_DIR")
             .unwrap_or_else(|| xinference_home.join("model"));
         let custom_model_v2_dir = custom_model_dir.join("v2");
@@ -183,6 +189,7 @@ impl ResolvedStatePaths {
             };
         let writable_virtualenv_dir = lookup("XINFERENCE_WRITABLE_VIRTUALENV_DIR")
             .unwrap_or_else(|| Self::legacy_virtualenv_dir(&model_write_home));
+        let audit_log_config = AuditLogConfig::from_lookup(&mut env_lookup);
 
         Self {
             xinference_home: xinference_home.to_path_buf(),
@@ -194,6 +201,8 @@ impl ResolvedStatePaths {
             download_tasks_db,
             monitor_config_db,
             system_settings_file,
+            log_dir,
+            audit_log_config,
             custom_model_dir,
             custom_model_v2_dir,
             model_runtime_home: model_write_home,

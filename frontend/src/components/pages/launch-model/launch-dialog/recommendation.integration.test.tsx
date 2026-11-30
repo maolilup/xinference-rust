@@ -216,6 +216,30 @@ it('converts only supported constraints and rejects malformed GPU indexes', () =
   assert.throws(() => recommendationRequest('demo', { n_gpu: 0 }));
 });
 
+it('replaces the restored llama.cpp n_ctx when the context control is edited', async () => {
+  const previousKwargs = [
+    { key: 'n_ctx', value: '65535' },
+    { key: 'n_parallel', value: '8' },
+  ];
+  await act(async () => {
+    form.setFieldsValue({ model_engine: 'llama.cpp', kwargs: previousKwargs });
+  });
+  assert.deepEqual(form.getFieldValue('kwargs'), previousKwargs);
+
+  const field = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="number"]'))
+    .find((input) => /context length/i.test(input.getAttribute('aria-label') || ''));
+  assert.ok(field);
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!.call(
+      field,
+      '2048'
+    );
+    field.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  });
+  assert.equal(form.getFieldValue('context_length'), 2048);
+  assert.deepEqual(form.getFieldValue('kwargs'), [previousKwargs[1]]);
+});
+
 it('applies atomically in the actual dialog, retaining linked selections and unrelated values', async () => {
   await act(async () => {
     form.setFieldsValue({

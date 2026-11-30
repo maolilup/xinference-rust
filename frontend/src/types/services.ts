@@ -75,6 +75,7 @@ export interface ModelCachedItem {
   path: string;
   real_path?: string;
   size_bytes?: number;
+  read_only?: boolean;
   actor_ip_address: string;
 }
 
@@ -84,6 +85,7 @@ export interface ModelEnvItem {
   path: string;
   real_path: string;
   size_bytes?: number;
+  read_only?: boolean;
   python_version: string;
   actor_ip_address: string;
 }

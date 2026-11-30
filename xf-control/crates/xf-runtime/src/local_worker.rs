@@ -81,6 +81,10 @@ impl LocalWorker {
         Ok(slot.active.as_ref().unwrap().identity.clone())
     }
 
+    pub async fn software_version(&self) -> String {
+        self.slot.lock().await.artifact.version.clone()
+    }
+
     async fn ensure_worker(&self, slot: &mut WorkerSlot) -> Result<(), RuntimeError> {
         if let Some(active) = &slot.active {
             if active.child.try_exit_code()?.is_none() {

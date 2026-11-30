@@ -15,6 +15,7 @@ use xf_store::{validate_model_uid, LaunchHistoryStore};
 
 use crate::dual_channel_session::{ReplicaStartOptions, RuntimeError};
 use crate::gpu_allocator::{detect_host_gpu_indices, plan_replica_gpus, ReplicaGpuPlan};
+use crate::launch_progress::LaunchReplicaProgress;
 use crate::model_reload::{
     build_reload_config_response, extract_replica_engine_config, update_reload_progress_fields,
     validate_reload_payload,
@@ -571,10 +572,7 @@ impl ReplicaSupervisor {
                 exclusive_gpu,
             })
             .map_err(SupervisorError::Conflict)?;
-        self.coordinator.plan_replica_progress(
-            &model_uid,
-            gpu_plans.iter().map(|p| (p.replica_id, p.replica_model_uid.clone())),
-        );
+        self.record_planned_replicas(&model_uid, &gpu_plans);
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let (finished_tx, finished_rx) = watch::channel(None);
@@ -1594,6 +1592,26 @@ impl ReplicaSupervisor {
             .collect())
     }
 
+    pub fn get_pending_replica_statuses(&self, model_uid: &str, worker_address: &str) -> Vec<Value> {
+        if !self.pending_launches.read().unwrap().contains_key(model_uid) {
+            return Vec::new();
+        }
+        self.coordinator.planned_replica_statuses(model_uid, worker_address)
+    }
+
+    fn record_planned_replicas(&self, model_uid: &str, plans: &[ReplicaGpuPlan]) {
+        let created_ts = now_ts() as i64;
+        self.coordinator.plan_replica_progress(model_uid, plans.iter().map(|plan| {
+            LaunchReplicaProgress::starting(
+                plan.replica_id,
+                &plan.replica_model_uid,
+                &plan.replica_uid,
+                &plan.gpu_indices,
+                created_ts,
+            )
+        }));
+    }
+
     /// Add `req.replica` online replicas to an active model (rollback-safe on multi-replica failure).
     pub async fn add_replicas(
         &self,
@@ -1695,10 +1713,7 @@ impl ReplicaSupervisor {
         self.coordinator
             .reserve_gpus_for_existing(model_uid, &new_gpus, exclusive_gpu)
             .map_err(SupervisorError::Conflict)?;
-        self.coordinator.plan_replica_progress(
-            model_uid,
-            plans.iter().map(|p| (p.replica_id, p.replica_model_uid.clone())),
-        );
+        self.record_planned_replicas(model_uid, &plans);
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let mut added: Vec<ActiveReplica> = Vec::with_capacity(plans.len());
