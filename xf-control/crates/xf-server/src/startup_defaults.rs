@@ -231,7 +231,7 @@ pub fn resolve_frontend_dist(
         .map(|p| fs::canonicalize(&p).unwrap_or(p))
 }
 
-fn is_valid_venv(venv_root: &Path) -> bool {
+pub(crate) fn is_valid_venv(venv_root: &Path) -> bool {
     if !venv_root.join("pyvenv.cfg").is_file() {
         return false;
     }
@@ -245,7 +245,7 @@ fn venv_has_xinference(venv_root: &Path) -> bool {
         .is_file()
 }
 
-fn venv_site_packages(venv_root: &Path) -> PathBuf {
+pub(crate) fn venv_site_packages(venv_root: &Path) -> PathBuf {
     venv_root.join("Lib").join("site-packages")
 }
 

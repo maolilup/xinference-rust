@@ -97,17 +97,22 @@ xf-control/
 
 ### 安装
 
-在仓库根目录打开 PowerShell。安装需要 Rust 1.91，脚本会从源码编译 `xf-server` 并准备 Python 3.12 和 Xinference v4.2.0 运行环境。
+准备 Rust 1.91 或更新版本，以及支持 `--torch-backend` 的 [uv](https://docs.astral.sh/uv/getting-started/installation/)。在仓库根目录运行以下命令。
 
-```powershell
-.\xf-control\scripts\install.ps1
+```text
+uv tool install --python 3.12 --torch-backend auto "xinference==4.2.0"
+cargo install --path xf-control/crates/xf-server --locked
 ```
+
+`uv` 安装上游 Python 运行环境、模型目录和 Web UI。Cargo 安装 `xf-server` 和内置适配器。更新已安装的 `xf-server` 时，在 Cargo 命令末尾加 `--force`。
+
+如果要保留现有的其他 Xinference 版本，请在运行 `uv tool install` 前将 `UV_TOOL_DIR` 和 `UV_TOOL_BIN_DIR` 分别设为新的绝对路径，并在启动 `xf-server` 的终端保留同一个 `UV_TOOL_DIR`。
 
 ### 启动
 
 安装完成后，打开新的终端，在任意目录启动。
 
-```powershell
+```text
 xf-server
 ```
 

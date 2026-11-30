@@ -32,6 +32,7 @@ use xf_server::{
     build_router, AppState, BenchmarkService, MetricsRegistry, OidcService, OpsService,
 };
 
+mod embedded_adapter;
 mod installed_layout;
 mod startup_defaults;
 mod state_cli;
@@ -151,35 +152,41 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
 
     let xinference_home = startup_defaults::resolve_xinference_home(args.xinference_home)?;
     let install_root = installed_layout::discover(exe_dir.as_deref())?;
-    let installed_venv = install_root
+    let uv = install_root.as_deref().and_then(installed_layout::find_uv);
+    let explicit_venv = args.fallback_venv.filter(|p| !p.as_os_str().is_empty());
+    let legacy_install = install_root
         .as_deref()
-        .map(|root| installed_layout::runtime_venv(root, CONTRACT_VERSION))
-        .transpose()?;
-    let fallback_venv = args
-        .fallback_venv
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| installed_venv.clone())
-        .or_else(|| {
+        .is_some_and(installed_layout::is_legacy_install);
+    let fallback_venv = match (install_root.as_deref(), explicit_venv) {
+        (Some(_), Some(venv)) => {
+            installed_layout::validate_runtime_venv(&venv, CONTRACT_VERSION)?;
+            Some(venv)
+        }
+        (Some(root), None) => {
+            Some(installed_layout::runtime_venv(root, uv.as_deref(), CONTRACT_VERSION)?)
+        }
+        (None, explicit) => explicit.or_else(|| {
             startup_defaults::discover_fallback_venv(None, exe_dir.as_deref(), cwd.as_deref())
-        });
-    let resources_venv = installed_venv.as_deref().or(fallback_venv.as_deref());
+        }),
+    };
+    let cargo_install = install_root.is_some() && !legacy_install;
+    let resource_exe_dir = if cargo_install { None } else { exe_dir.as_deref() };
+    let resource_cwd = if install_root.is_some() { None } else { cwd.as_deref() };
     let model_dir = startup_defaults::resolve_model_dir(
         args.model_dir,
-        resources_venv,
-        exe_dir.as_deref(),
-        cwd.as_deref(),
+        fallback_venv.as_deref(),
+        resource_exe_dir,
+        resource_cwd,
     )?;
     let frontend_dist = startup_defaults::resolve_frontend_dist(
         args.frontend_dist,
-        resources_venv,
-        exe_dir.as_deref(),
-        cwd.as_deref(),
+        fallback_venv.as_deref(),
+        resource_exe_dir,
+        resource_cwd,
     );
-    let adapter_parent = startup_defaults::resolve_adapter_dir(
-        args.adapter_dir,
-        exe_dir.as_deref(),
-        cwd.as_deref(),
-    )?;
+    let adapter_parent =
+        startup_defaults::resolve_adapter_dir(args.adapter_dir, resource_exe_dir, resource_cwd)
+            .ok();
 
     let addr = tokio::net::lookup_host((args.host.as_str(), args.port))
         .await?
@@ -206,7 +213,7 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
         // An upgrade may run an executable from a different directory.
         let child_resource_env = [
             (MODEL_CATALOG_ENV, Some(model_dir)),
-            (ADAPTER_PARENT_ENV, Some(adapter_parent)),
+            (ADAPTER_PARENT_ENV, adapter_parent),
             (FRONTEND_DIST_ENV, paths.frontend_dist),
             (FALLBACK_VENV_ENV, fallback_venv),
             (installed_layout::INSTALL_ROOT_ENV, install_root),
@@ -226,15 +233,20 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
     }
 
     let started_at = Instant::now();
+    let embedded;
+    let adapter_parent = match adapter_parent {
+        Some(path) => path,
+        None => {
+            embedded = embedded_adapter::extract()?;
+            embedded.path().to_path_buf()
+        }
+    };
     let mut abi_config = AbiBaseConfig::from_env(adapter_parent);
     startup_defaults::enrich_abi_config_from_venv(&mut abi_config, fallback_venv.as_deref());
-    if let Some(root) = install_root {
-        let tools = root.join("bin").join("tools");
-        anyhow::ensure!(
-            tools.join("uv.exe").is_file(),
-            "Installed uv is missing; rerun the installation script"
-        );
-        abi_config.extra_path_entries.insert(0, tools);
+    if install_root.is_some() {
+        if let Some(tools) = uv.as_deref().and_then(Path::parent) {
+            abi_config.extra_path_entries.insert(0, tools.to_path_buf());
+        }
         abi_config.virtualenv_root = Some(installed_layout::shared_virtualenv_dir(&xinference_home));
         abi_config.model_runtime_paths =
             Some((paths.model_runtime_home.clone(), paths.custom_model_dir.clone()));
