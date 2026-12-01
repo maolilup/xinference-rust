@@ -48,10 +48,16 @@ pub async fn list_virtual_envs(
     ) {
         return resp;
     }
-    let list = state
-        .maintenance
-        .list_virtual_envs(q.model_name.as_deref(), q.model_engine.as_deref());
-    Json(json!({ "list": list })).into_response()
+    match tokio::task::spawn_blocking(move || {
+        state
+            .maintenance
+            .list_virtual_envs(q.model_name.as_deref(), q.model_engine.as_deref())
+    })
+    .await
+    {
+        Ok(list) => Json(json!({ "list": list })).into_response(),
+        Err(err) => maintenance_err_to_response(MaintenanceError::Io(std::io::Error::other(err))),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,19 +84,25 @@ pub async fn list_virtual_env_packages(
     ) {
         return resp;
     }
-    match state
-        .maintenance
-        .list_virtual_env_packages(&q.model_name, &q.model_engine, &q.python_version)
-    {
-        Ok(packages) => Json(json!({
+    let result = tokio::task::spawn_blocking(move || {
+        let packages = state.maintenance.list_virtual_env_packages(
+            &q.model_name,
+            &q.model_engine,
+            &q.python_version,
+        )?;
+        Ok::<_, MaintenanceError>(json!({
             "model_name": q.model_name,
             "model_engine": q.model_engine,
             "python_version": q.python_version,
             "worker_ip": q.worker_ip,
             "packages": packages,
         }))
-        .into_response(),
-        Err(e) => maintenance_err_to_response(e),
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(err)) => maintenance_err_to_response(err),
+        Err(err) => maintenance_err_to_response(MaintenanceError::Io(std::io::Error::other(err))),
     }
 }
 

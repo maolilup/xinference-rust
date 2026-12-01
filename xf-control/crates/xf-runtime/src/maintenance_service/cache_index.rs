@@ -292,7 +292,16 @@ fn visit_files(path: &Path, mut visit: impl FnMut(&Path, Option<fs::Metadata>)) 
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                match fs::metadata(&path) {
+                // On Windows the directory enumeration already holds this metadata.
+                // Resolve links separately so their target size and cycle handling stay intact.
+                let metadata = entry.metadata().and_then(|metadata| {
+                    if metadata.is_symlink() {
+                        fs::metadata(&path)
+                    } else {
+                        Ok(metadata)
+                    }
+                });
+                match metadata {
                     Ok(meta) if meta.is_dir() => dirs.push(path),
                     Ok(meta) if meta.is_file() => visit(&path, Some(meta)),
                     Err(_) => visit(&path, None),

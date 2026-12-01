@@ -925,10 +925,18 @@ impl ReplicaSupervisor {
             }
             let load_params =
                 self.build_load_model_params(model_uid, req, eff_engine.as_deref(), &merged_kwargs);
+            let mut download_log = crate::ProgressLogThrottle::default();
             let loaded_with_progress = session.invoke_unary_reporting(
                 "load_model", load_params, Duration::from_secs(300), |chunk| {
                     if launch_progress.is_some() {
                         self.coordinator.report_replica_download(model_uid, plan.replica_id, chunk);
+                    }
+                    if let Some(files) = chunk["download_files"].as_array().filter(|files| !files.is_empty()) {
+                        if download_log.ready() {
+                            crate::worker_progress::log_download_progress(
+                                model_uid, Some(plan.replica_id), chunk["progress"].as_f64().unwrap_or(0.0), files,
+                            );
+                        }
                     }
                 },
             );

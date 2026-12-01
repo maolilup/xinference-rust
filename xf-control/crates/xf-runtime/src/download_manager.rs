@@ -15,6 +15,8 @@ use xf_store::{
     ACTIVE_DOWNLOAD_STATUSES, RESUMABLE_DOWNLOAD_STATUSES,
 };
 
+use crate::worker_progress::{log_download_progress, ProgressLogThrottle, WORKER_PROGRESS_LOG_TARGET};
+
 #[derive(Debug, Error)]
 pub enum DownloadManagerError {
     #[error("store error: {0}")]
@@ -806,6 +808,10 @@ impl DownloadManager {
                     *slot = Some(child);
                 })
             };
+            let mut progress_log = ProgressLogThrottle::default();
+            if spawn_result.is_ok() {
+                tracing::info!(target: WORKER_PROGRESS_LOG_TARGET, download_id = ?cache_uid, "Model weight download started");
+            }
             let run_result: Result<(), String> = match spawn_result {
                 Ok(()) => loop {
                     if cancel_requested.load(Ordering::SeqCst)
@@ -838,6 +844,15 @@ impl DownloadManager {
                                 "Server download worker exited with non-zero code {code}"
                             ))
                         };
+                    }
+                    if progress_log.ready() {
+                        if let Ok(Some(row)) = store.get(&cache_uid) {
+                            if row.status == "downloading" {
+                                if let Some(files) = row.download_files.as_array().filter(|files| !files.is_empty()) {
+                                    log_download_progress(&cache_uid, None, row.progress, files);
+                                }
+                            }
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(40));
                 },
@@ -1086,7 +1101,10 @@ fn finish_terminal_if_owned(
                 })
             }
         });
+    let status = if outcome.is_ok() { "completed" } else { "failed" };
     notify_completion(completion_waiters, cache_uid, outcome);
+    drop(_tg);
+    tracing::info!(target: WORKER_PROGRESS_LOG_TARGET, download_id = ?cache_uid, status, "Model weight download ended");
 }
 
 fn notify_completion(waiters: &CompletionWaiters, cache_uid: &str, result: Completion) {

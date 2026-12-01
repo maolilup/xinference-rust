@@ -8,6 +8,7 @@ use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
+use xf_runtime::WORKER_PROGRESS_LOG_TARGET;
 
 mod file_identity;
 mod tail;
@@ -62,7 +63,8 @@ where
         .event_format(RuntimeLogFormat)
         .with_writer(writer)
         .with_filter(filter_fn(|meta| {
-            meta.is_event() && meta.target() == RUNTIME_LOG_TARGET
+            meta.is_event()
+                && matches!(meta.target(), RUNTIME_LOG_TARGET | WORKER_PROGRESS_LOG_TARGET)
         }))
 }
 
@@ -105,9 +107,11 @@ mod tests {
             let _entered = span.enter();
             tracing::warn!("setup_token=fixture-console-token");
             tracing::info!(target: RUNTIME_LOG_TARGET, "Model terminated");
+            tracing::info!(target: WORKER_PROGRESS_LOG_TARGET, progress_percent = 12.5, "Inference progress");
         });
         let log = std::fs::read_to_string(log_path(directory.path())).unwrap();
         assert!(log.contains("INFO Model terminated"));
+        assert!(log.contains("Inference progress progress_percent=12.5"));
         assert!(!log.contains("fixture"));
         let page = serde_json::to_value(read_runtime_log(directory.path(), "").unwrap()).unwrap();
         assert_eq!(page["text"], log);

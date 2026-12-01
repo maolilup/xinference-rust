@@ -10,11 +10,13 @@ import json
 import os
 import sqlite3
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List
 
 from .bootstrap_env import initialize_venv_and_abi
+from .launch_download_progress import report_model_downloads
 
 
 def _update_db(
@@ -272,7 +274,23 @@ def _run_v420_real_download(
     cm, family = resolve_v420_cache_manager(task)
     cache_uid = str(task["cache_uid"])
     _update_db(db_path, cache_uid, model_version=Path(cm.get_cache_dir()).name)
-    model_path = cm.cache()
+
+    def report(snapshot: dict[str, Any]) -> None:
+        if snapshot["stage"] != "downloading":
+            return
+        try:
+            _update_db(
+                db_path,
+                cache_uid,
+                progress=snapshot["progress"],
+                download_files=snapshot["download_files"],
+            )
+        except sqlite3.OperationalError:
+            # A busy store can skip a sample. The next snapshot covers the latest byte counts.
+            pass
+
+    with report_model_downloads(threading.Event(), report):
+        model_path = cm.cache()
     info = family.to_version_info()
     # The cache may have been satisfied by the server's read-only cache tier.
     for entry in info if isinstance(info, list) else [info]:

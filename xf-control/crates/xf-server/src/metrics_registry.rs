@@ -397,6 +397,10 @@ pub struct RequestMetricGuard {
 }
 
 impl RequestMetricGuard {
+    pub(crate) fn model_uid(&self) -> &str {
+        &self.labels.model_uid
+    }
+
     pub fn mark_error(&mut self) {
         self.errored = true;
     }
