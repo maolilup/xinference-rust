@@ -1,2 +1,23 @@
 .git_archival.txt export-subst
 xinference/router/tokenizer_assets/** -text
+
+# Upstream Xinference inference ecosystem and Python tooling
+/xinference/** linguist-vendored=true
+/benchmark/**/*.py linguist-vendored=true
+/doc/**/*.py linguist-vendored=true
+/scripts/*.py linguist-vendored=true
+/.github/scripts/**/*.py linguist-vendored=true
+/build_backend.py linguist-vendored=true
+/build_web.py linguist-vendored=true
+
+# Upstream Web UI, with fork-specific compatibility changes kept in the stats
+/frontend/** linguist-vendored=true
+/frontend/src/components/pages/cache-management/index.tsx linguist-vendored=false
+/frontend/src/components/pages/launch-model/launch-dialog/context-length-field.tsx linguist-vendored=false
+/frontend/src/components/pages/launch-model/launch-dialog/launch-dialog.tsx linguist-vendored=false
+/frontend/src/components/pages/launch-model/launch-dialog/recommendation.integration.test.tsx linguist-vendored=false
+/frontend/src/components/pages/running-model-detail/components/try-api-drawer.tsx linguist-vendored=false
+/frontend/src/types/services.ts linguist-vendored=false
+
+# Rust control plane. The Python adapter and project scripts use default detection.
+/xf-control/**/*.rs linguist-detectable=true
