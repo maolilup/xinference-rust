@@ -1,0 +1,36 @@
+import sys
+import unittest
+from unittest.mock import patch
+
+from xf_adapter import venv_provisioner
+
+
+class VenvProvisionerTests(unittest.TestCase):
+    def setUp(self):
+        versions = {"torch": "2.14.1+cu130", "numpy": "2.5.5"}
+        self.enterContext(patch.object(venv_provisioner, "_abi_pkg_version", versions.get))
+        self.enterContext(patch.object(venv_provisioner, "_resolve_model_family", return_value=None))
+        self.enterContext(patch.dict(venv_provisioner.os.environ))
+        for name in tuple(venv_provisioner.os.environ):
+            if name.startswith("UV_"):
+                del venv_provisioner.os.environ[name]
+        self.payload = {"model_type": "embedding", "model_engine": "sentence_transformers"}
+
+    def test_cuda_backend_keeps_numpy_on_normal_index(self):
+        _, excludes, constraints, options = venv_provisioner._resolve_packages_from_v420(self.payload)
+        self.assertEqual(excludes, ["torch", "torchvision"])
+        self.assertIn("numpy==2.5.5", constraints)
+        self.assertEqual(options, ["--index-strategy", "first-index", "--torch-backend", "cu130"])
+
+    def test_explicit_package_source_remains_authoritative(self):
+        self.payload["index_url"] = "https://packages.example.invalid/simple"
+        _, _, _, options = venv_provisioner._resolve_packages_from_v420(self.payload)
+        self.assertEqual(options, [
+            "--default-index", self.payload["index_url"], "--index-strategy", "first-index",
+        ])
+
+    def test_uv_error_keeps_utf8_diagnostic(self):
+        message = "\u256d\u2500\u25b6 Cannot resolve NumPy"
+        script = f"import sys; sys.stderr.buffer.write(bytes.fromhex('{message.encode().hex()}')); sys.exit(1)"
+        with self.assertRaisesRegex(RuntimeError, message):
+            venv_provisioner._run_uv([sys.executable, "-B", "-c", script], "uv pip install")

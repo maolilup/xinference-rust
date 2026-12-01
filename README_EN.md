@@ -104,7 +104,7 @@ uv tool install --python 3.12 --torch-backend auto "xinference==4.2.0"
 cargo install --path xf-control/crates/xf-server --locked
 ```
 
-`uv` installs the upstream Python runtime, model catalog, and Web UI. Cargo installs `xf-server` with its embedded adapter. To update an existing `xf-server` installation, append `--force` to the Cargo command.
+`uv` installs the upstream Python runtime and model catalog. Cargo installs `xf-server` with its embedded Python adapter and Web UI. To update an existing `xf-server` installation, append `--force` to the Cargo command.
 
 To keep another installed version of Xinference, set `UV_TOOL_DIR` and `UV_TOOL_BIN_DIR` to separate new absolute paths before running `uv tool install`. Use the same `UV_TOOL_DIR` in the terminal where you start `xf-server`.
 
@@ -119,7 +119,7 @@ xf-server
 The default address is `127.0.0.1:9997` and the default state root is `~/.xinference`.
 
 Optional overrides:
-- The `-H`, `-p`, and `--log-level` flags match `xinference-local`. On first startup with authentication enabled, read the admin setup token from the server terminal's standard error stream.
+- The `-H`, `-p`, and `--log-level` flags match `xinference-local`. The startup terminal shows the authentication state once the server is ready. When admin setup is pending, it shows `setup_token=` and the address of the setup page.
 - To build for another machine, run `.\xf-control\scripts\build-portable.ps1` from the repository root to remap source and dependency paths. On the target machine, set `--model-dir`, `--adapter-dir`, and the Python environment, or let the server discover them from the source checkout and the active environment.
 - `--xinference-home` / `XINFERENCE_HOME`: custom state root (defaults to `~/.xinference`).
 - `--fallback-venv <VENV_DIR>` overrides the installed Python environment with a compatible Xinference `v4.2.0` environment.

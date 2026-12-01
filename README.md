@@ -104,7 +104,7 @@ uv tool install --python 3.12 --torch-backend auto "xinference==4.2.0"
 cargo install --path xf-control/crates/xf-server --locked
 ```
 
-`uv` 安装上游 Python 运行环境、模型目录和 Web UI。Cargo 安装 `xf-server` 和内置适配器。更新已安装的 `xf-server` 时，在 Cargo 命令末尾加 `--force`。
+`uv` 安装上游 Python 运行环境和模型目录。Cargo 安装 `xf-server`，其中包含 Python 适配器和 Web UI。更新已安装的 `xf-server` 时，在 Cargo 命令末尾加 `--force`。
 
 如果要保留现有的其他 Xinference 版本，请在运行 `uv tool install` 前将 `UV_TOOL_DIR` 和 `UV_TOOL_BIN_DIR` 分别设为新的绝对路径，并在启动 `xf-server` 的终端保留同一个 `UV_TOOL_DIR`。
 
@@ -119,7 +119,7 @@ xf-server
 默认监听 `127.0.0.1:9997`，数据目录为 `~/.xinference`。
 
 常用可选参数与环境变量：
-- `-H`、`-p`、`--log-level` 与上游 `xinference-local` 对应。第一次启用鉴权时，从启动终端的标准错误输出读取管理员初始化令牌。
+- `-H`、`-p`、`--log-level` 与上游 `xinference-local` 对应。服务就绪后，启动终端会显示鉴权状态。待初始化时会同时显示 `setup_token=` 和管理员设置页面的地址。
 - 如需在另一台机器上使用自己的构建，可在仓库根目录用 `.\xf-control\scripts\build-portable.ps1` 编译，重映射构建机的源码和依赖路径。迁移时显式配置目标机器的 `--model-dir`、`--adapter-dir` 和 Python 环境，或让程序从源码检出及已激活的环境发现这些资源。
 - `--xinference-home` / `XINFERENCE_HOME`：指定数据根目录（默认 `~/.xinference`）。
 - `--fallback-venv <VENV_DIR>`：显式覆盖安装时准备的 Python 底座，需要是兼容的 Xinference `v4.2.0` 环境。

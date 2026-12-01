@@ -33,7 +33,9 @@ use xf_server::{
 };
 
 mod embedded_adapter;
+mod embedded_frontend;
 mod installed_layout;
+mod startup_console;
 mod startup_defaults;
 mod state_cli;
 mod stop_write_guard;
@@ -166,12 +168,16 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
         resource_exe_dir,
         resource_cwd,
     )?;
-    let frontend_dist = startup_defaults::resolve_frontend_dist(
-        args.frontend_dist,
-        fallback_venv.as_deref(),
-        resource_exe_dir,
-        resource_cwd,
-    );
+    let frontend_dist = if install_root.is_some() {
+        args.frontend_dist.filter(|path| !path.as_os_str().is_empty())
+    } else {
+        startup_defaults::resolve_frontend_dist(
+            args.frontend_dist,
+            fallback_venv.as_deref(),
+            resource_exe_dir,
+            resource_cwd,
+        )
+    };
     let adapter_parent =
         startup_defaults::resolve_adapter_dir(args.adapter_dir, resource_exe_dir, resource_cwd)
             .ok();
@@ -184,7 +190,7 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
         !args.no_auth && startup_defaults::parse_env_bool("XINFERENCE_AUTH_ADVANCED", true)?;
     let auth_cfg = AuthRuntimeConfig::from_env(auth_enabled);
     let oidc = OidcService::from_config(OidcConfig::from_env(), auth_cfg.auth_enabled)?;
-    let paths = installed_layout::resolve_state_paths(
+    let mut paths = installed_layout::resolve_state_paths(
         &xinference_home,
         &model_dir,
         args.cache_dir,
@@ -245,13 +251,16 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
     let bind_addr = addr.to_string();
+    let _bundled_frontend = if paths.frontend_dist.is_none() {
+        let dist = embedded_frontend::extract()?;
+        paths.frontend_dist = Some(dist.path().to_path_buf());
+        Some(dist)
+    } else {
+        None
+    };
     init_tracing(&args.log_level, Some(&paths.log_dir))?;
     let auth = AuthFacade::open(&paths, auth_cfg)?;
-    if auth.config().auth_enabled {
-        if let Some(setup_token) = auth.setup_token()? {
-            eprintln!("Initial setup required. Use setup_token={setup_token} at POST /v1/admin/setup");
-        }
-    }
+    let setup_token = if auth_enabled { auth.setup_token()? } else { None };
 
     let favorites = FavoritesStore::open(&paths.auth_db)?;
     let history = Arc::new(LaunchHistoryStore::open(&paths.launch_history_db)?);
@@ -362,6 +371,8 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
         addr,
         started_at.elapsed().as_millis()
     );
+    startup_console::announce_auth(addr, auth_enabled, setup_token.as_deref());
+    drop(setup_token);
 
     if let Some(ctrl) = HostControlEndpoint::from_env() {
         spawn_hosted_child_bridge(

@@ -21,6 +21,10 @@ from .bootstrap_env import initialize_venv_and_abi
 from .model_engine import _ensure_builtin_registered, _install_lazy_model_pkg_shim
 
 _PROTECTED_ABI_PKGS = frozenset({"torch", "torchvision"})
+_UV_SOURCE_ENV = (
+    "UV_INDEX", "UV_DEFAULT_INDEX", "UV_INDEX_URL", "UV_EXTRA_INDEX_URL",
+    "UV_NO_INDEX", "UV_FIND_LINKS", "UV_CONFIG_FILE", "UV_TORCH_BACKEND",
+)
 
 
 def _resolve_model_family(payload: Dict[str, Any]) -> Any:
@@ -142,13 +146,6 @@ def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], Lis
     install_specs: List[str] = []
     seen_specs: set[str] = set()
 
-    extra_index_urls: List[str] = list(get_engine_virtualenv_extra_index_urls(model_engine) or [])
-    torch_ver = _abi_pkg_version("torch")
-    if torch_ver and "+" in torch_ver:
-        suffix = torch_ver.split("+", 1)[1]
-        if suffix in PYTORCH_CUDA_WHEEL_URLS and PYTORCH_CUDA_WHEEL_URLS[suffix] not in extra_index_urls:
-            extra_index_urls.append(PYTORCH_CUDA_WHEEL_URLS[suffix])
-
     for pkg in active:
         head = pkg.split(";", 1)[0].strip()
         if head.startswith("#system_") and head.endswith("#"):
@@ -182,13 +179,29 @@ def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], Lis
         "index_url": payload.get("index_url") or (getattr(family_venv, "index_url", None) if family_venv else None),
         "extra_index_url": payload.get("extra_index_urls")
         or (getattr(family_venv, "extra_index_url", None) if family_venv else None)
-        or (extra_index_urls or None),
+        or get_engine_virtualenv_extra_index_urls(model_engine),
         "find_links": payload.get("find_links")
         or (getattr(family_venv, "find_links", None) if family_venv else None),
         "index_strategy": get_engine_virtualenv_index_strategy(model_engine) or "first-index",
     }
     source_options = build_uv_source_options(conf, allow_public_install=True)
+    torch_backend = (_abi_pkg_version("torch") or "").partition("+")[2]
+    if (
+        torch_backend in PYTORCH_CUDA_WHEEL_URLS
+        and not any(conf[key] for key in ("index_url", "extra_index_url", "find_links"))
+        and not any(os.environ.get(key) for key in _UV_SOURCE_ENV)
+    ):
+        # Keep NumPy and other PyPI packages on their normal indexes. uv applies
+        # this backend only to PyTorch ecosystem packages such as torchaudio.
+        source_options.extend(["--torch-backend", torch_backend])
     return install_specs, excludes, constraints, source_options
+
+
+def _run_uv(command: List[str], operation: str) -> None:
+    result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace")
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        raise RuntimeError(f"{operation} failed (rc={result.returncode}): {detail}")
 
 
 def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -204,11 +217,9 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     created = False
     try:
-        subprocess.run(
+        _run_uv(
             [uv_bin, "venv", "--python", base_python, target_dir],
-            check=True,
-            capture_output=True,
-            text=True,
+            "uv venv",
         )
         created = True
         venv_python = os.path.join(target_dir, "Scripts", "python.exe")
@@ -235,11 +246,7 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
                     cmd.extend(["--constraints", c_file])
                 cmd.extend(source_options)
                 cmd.extend(install_specs)
-                proc = subprocess.run(cmd, capture_output=True, text=True)
-                if proc.returncode != 0:
-                    raise RuntimeError(
-                        f"uv pip install failed (rc={proc.returncode}): {proc.stderr or proc.stdout}"
-                    )
+                _run_uv(cmd, "uv pip install")
 
         sp = os.path.join(target_dir, "Lib", "site-packages")
         if os.path.isdir(sp):
@@ -281,7 +288,7 @@ def main() -> int:
         print(json.dumps(res, ensure_ascii=False), flush=True)
         return 0
     except Exception as exc:
-        print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
+        print(json.dumps({"status": "error", "error": str(exc)}), file=sys.stderr, flush=True)
         return 1
 
 

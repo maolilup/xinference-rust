@@ -89,9 +89,8 @@ pub(crate) fn validate_runtime_venv(venv: &Path, contract_version: &str) -> anyh
         crate::startup_defaults::is_valid_venv(venv)
             && std::fs::read_to_string(metadata.join("METADATA"))
                 .is_ok_and(|data| data.lines().take_while(|line| !line.is_empty()).any(|line| line == version_header))
-            && package.join("model/llm/models").is_dir()
-            && package.join("ui/web/dist/index.html").is_file(),
-        "Expected a complete Xinference {contract_version} Python environment with model catalog and Web UI at {}",
+            && package.join("model/llm/models").is_dir(),
+        "Expected a Xinference {contract_version} Python environment with the model catalog at {}",
         venv.display()
     );
     Ok(())

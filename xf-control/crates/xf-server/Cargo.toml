@@ -40,6 +40,7 @@ xf-process = { path = "../xf-process" }
 xf-registry = { path = "../xf-registry" }
 xf-runtime = { path = "../xf-runtime" }
 xf-store = { path = "../xf-store" }
+zip = { version = "8.4.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
