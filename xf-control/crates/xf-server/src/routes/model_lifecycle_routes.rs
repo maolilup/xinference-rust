@@ -38,7 +38,9 @@ pub fn supervisor_error_to_response(err: SupervisorError) -> Response {
         StatusCode::INTERNAL_SERVER_ERROR | StatusCode::SERVICE_UNAVAILABLE => {
             tracing::warn!(error = %err, "Model operation failed");
             tracing::warn!(target: RUNTIME_LOG_TARGET, %status, "Model operation failed");
-            "Model operation failed; see server logs for details".into()
+            err.hub_launch_diagnostic()
+                .unwrap_or("Model operation failed; see server logs for details")
+                .into()
         }
         _ => err.to_string(),
     };
@@ -54,8 +56,12 @@ pub async fn list_running_models(
         return resp;
     }
     let models = state.supervisor.list_models();
+    let gpu_memory = crate::model_gpu_memory::readings(&state);
     let mut data = Vec::with_capacity(models.len());
     for (uid, mut info) in models {
+        if let Some(bytes) = gpu_memory.get(&uid) {
+            crate::model_gpu_memory::attach(&mut info, &state.bind_addr, bytes);
+        }
         let mut obj = serde_json::Map::new();
         obj.insert("id".into(), Value::String(uid));
         obj.insert("object".into(), Value::String("model".into()));
@@ -314,7 +320,12 @@ pub async fn describe_model(
         return resp;
     }
     match state.supervisor.describe_model(&model_uid) {
-        Ok(desc) => Json(desc).into_response(),
+        Ok(mut desc) => {
+            if let Some(bytes) = crate::model_gpu_memory::readings(&state).get(&model_uid) {
+                crate::model_gpu_memory::attach(&mut desc, &state.bind_addr, bytes);
+            }
+            Json(desc).into_response()
+        }
         Err(SupervisorError::ModelNotFound(msg)) => {
             (StatusCode::BAD_REQUEST, Json(json!({ "detail": msg }))).into_response()
         }

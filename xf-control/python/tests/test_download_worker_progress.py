@@ -68,7 +68,7 @@ class DownloadWorkerProgressTests(unittest.TestCase):
             ):
                 result = download_worker._run_v420_real_download({"cache_uid": "test"}, root, str(db_path))
 
-            self.assertEqual(snapshot()[:2], ("downloading", 1.0))
+            self.assertEqual(snapshot()[:2], ("downloading", 0.25))
             self.assertTrue(result["cache_status"])
 
 

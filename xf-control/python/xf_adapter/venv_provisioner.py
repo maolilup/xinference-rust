@@ -103,6 +103,19 @@ def _detect_cuda_version() -> Optional[str]:
     return None
 
 
+def _resolve_image_engine(payload: Dict[str, Any]) -> str:
+    from xinference.model.image.core import resolve_image_model_engine  # type: ignore
+
+    requested = payload.get("model_engine") or None
+    return resolve_image_model_engine(
+        payload["model_name"],
+        requested,
+        payload.get("model_format"),
+        payload.get("gguf_quantization"),
+        payload.get("gguf_model_path"),
+    ) or requested or "diffusers"
+
+
 def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], List[str], List[str], List[str]]:
     """Return `(install_specs, exclude_pkgs, constraint_specs, source_options)`."""
     from xinference.core.utils import filter_virtualenv_packages_by_markers  # type: ignore
@@ -119,6 +132,8 @@ def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], Lis
     model_engine = payload.get("model_engine")
     model_format = payload.get("model_format")
     family = _resolve_model_family(payload)
+    if str(payload.get("model_type", "")).lower() == "image":
+        model_engine = _resolve_image_engine(payload)
 
     raw_packages: List[str] = list(
         get_engine_model_format_virtualenv_packages(model_engine, model_format)
@@ -278,13 +293,18 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Provision isolated v4 model virtualenv")
     parser.add_argument("--payload-json", required=True)
+    parser.add_argument("--resolve-image-engine", action="store_true")
     args = parser.parse_args()
 
     initialize_venv_and_abi()
     _install_lazy_model_pkg_shim()
     payload = json.loads(args.payload_json)
     try:
-        res = _provision(payload)
+        if args.resolve_image_engine:
+            _ensure_builtin_registered("image", model_name=payload["model_name"])
+            res = {"model_engine": _resolve_image_engine(payload)}
+        else:
+            res = _provision(payload)
         print(json.dumps(res, ensure_ascii=False), flush=True)
         return 0
     except Exception as exc:

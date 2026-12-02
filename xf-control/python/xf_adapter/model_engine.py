@@ -256,6 +256,9 @@ def _create_single_modality_instance(params: Dict[str, Any]) -> Any:
     if model_type == "image":
         from xinference.model.image.core import create_image_model_instance  # type: ignore
 
+        for key, value in (("model_engine", model_engine), ("model_format", model_format), ("quantization", quantization)):
+            if value is not None:
+                extra_kwargs[key] = value
         return create_image_model_instance(
             model_uid,
             model_name,

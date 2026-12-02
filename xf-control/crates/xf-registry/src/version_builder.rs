@@ -62,13 +62,18 @@ pub(crate) fn build_model_versions(
     versions
 }
 
-pub(crate) fn extract_quantizations(spec: &Value) -> Vec<String> {
+pub fn extract_quantizations(spec: &Value) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(arr) = spec.get("quantizations").and_then(Value::as_array) {
         for q in arr {
             if let Some(s) = q.as_str() {
                 out.push(s.to_string());
             }
+        }
+    }
+    if out.is_empty() {
+        if let Some(quantization) = spec.get("quantization").and_then(Value::as_str) {
+            out.push(quantization.to_owned());
         }
     }
     if out.is_empty() {

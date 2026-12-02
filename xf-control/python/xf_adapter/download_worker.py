@@ -18,6 +18,8 @@ from typing import Any, Dict, List
 from .bootstrap_env import initialize_venv_and_abi
 from .launch_download_progress import report_model_downloads
 
+_MAX_ACTIVE_PROGRESS = 0.99
+
 
 def _update_db(
     db_path: str,
@@ -152,7 +154,7 @@ def _run_local_mirror_transfer(
                 _update_db(
                     db_path,
                     cache_uid,
-                    progress=min(0.99, frac) if completed_bytes < total_bytes else 1.0,
+                    progress=min(_MAX_ACTIVE_PROGRESS, frac),
                     download_files=file_entries,
                 )
                 if chunk_delay_ms > 0:
@@ -162,12 +164,6 @@ def _run_local_mirror_transfer(
             raise OSError(f"Mirror file `{rel}` changed during download")
         os.replace(part, dst)
 
-    _update_db(
-        db_path,
-        cache_uid,
-        progress=1.0,
-        download_files=file_entries,
-    )
     info = {
         "model_version": model_version,
         "model_file_location": str(target_dir),
@@ -296,7 +292,6 @@ def _run_v420_real_download(
     for entry in info if isinstance(info, list) else [info]:
         entry["model_file_location"] = model_path
         entry["cache_status"] = True
-    _update_db(db_path, cache_uid, progress=1.0)
     return info
 
 

@@ -17,9 +17,6 @@ use crate::metrics_registry::RequestMetricGuard;
 use crate::routes::model_lifecycle_routes::supervisor_error_to_response;
 use crate::sse_framing::v420_sse;
 
-mod stream_progress;
-use stream_progress::StreamProgress;
-
 const ANTHROPIC_SUPPORTED_VERSION: &str = "2023-06-01";
 const INFERENCE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -60,16 +57,14 @@ fn sse_from_multiplexed_stream(
     extra_request_id: Option<String>,
     metric_guard: RequestMetricGuard,
 ) -> Response {
-    let progress = StreamProgress::new(metric_guard.model_uid());
     let s = stream::unfold(
-        (ipc_stream, false, emit_done, metric_guard, progress),
-        |(mut st, done_sent, send_done, mut guard, mut progress)| async move {
+        (ipc_stream, false, emit_done, metric_guard),
+        |(mut st, done_sent, send_done, mut guard)| async move {
             if done_sent {
                 return None;
             }
             match st.next_event().await {
                 Some(StreamEvent::ChunkJson(v)) => {
-                    progress.chunk();
                     guard.record_ttft();
                     if let Some(sse_d) = v.get("sse_data") {
                         guard.record_usage_json(sse_d);
@@ -94,38 +89,32 @@ fn sse_from_multiplexed_stream(
                         let payload = v.get("sse_data").unwrap_or(&v);
                         Event::default().data(serde_json::to_string(payload).unwrap_or_default())
                     };
-                    Some((Ok::<Event, Infallible>(ev), (st, false, send_done, guard, progress)))
+                    Some((Ok::<Event, Infallible>(ev), (st, false, send_done, guard)))
                 }
                 Some(StreamEvent::End(v)) => {
-                    progress.finish("completed");
                     guard.record_ttft();
                     guard.record_usage_json(&v);
                     if send_done {
-                        Some((Ok(Event::default().data("[DONE]")), (st, true, false, guard, progress)))
+                        Some((Ok(Event::default().data("[DONE]")), (st, true, false, guard)))
                     } else {
                         None
                     }
                 }
                 Some(StreamEvent::Error { message, .. }) => {
-                    progress.finish("failed");
                     guard.mark_error();
                     let ev = Event::default().data(json!({ "error": message }).to_string());
-                    Some((Ok(ev), (st, true, false, guard, progress)))
+                    Some((Ok(ev), (st, true, false, guard)))
                 }
                 Some(StreamEvent::GenerationInvalidated(reason)) => {
-                    progress.finish("failed");
                     guard.mark_error();
                     let ev = Event::default().data(json!({ "error": reason }).to_string());
-                    Some((Ok(ev), (st, true, false, guard, progress)))
+                    Some((Ok(ev), (st, true, false, guard)))
                 }
                 Some(StreamEvent::ChunkBinary(_)) => Some((
                     Ok(Event::default().comment("bin")),
-                    (st, false, send_done, guard, progress),
+                    (st, false, send_done, guard),
                 )),
-                None => {
-                    progress.finish("closed");
-                    None
-                }
+                None => None,
             }
         },
     );
@@ -194,7 +183,7 @@ pub async fn create_chat_completion(
         .metrics
         .begin_request(model_uid, &meta, stream);
     if stream {
-        match session.invoke_stream("llm_chat", params).await {
+        match session.invoke_inference_stream(model_uid, "llm_chat", params).await {
             Ok(st) => sse_from_multiplexed_stream(st, true, None, guard),
             Err(e) => {
                 guard.mark_error();
@@ -202,7 +191,7 @@ pub async fn create_chat_completion(
             }
         }
     } else {
-        match session.invoke_unary("llm_chat", params, INFERENCE_TIMEOUT).await {
+        match session.invoke_inference_unary(model_uid, "llm_chat", params, INFERENCE_TIMEOUT).await {
             Ok(res) => {
                 guard.record_ttft();
                 guard.record_usage_json(&res);
@@ -265,7 +254,7 @@ pub async fn create_completion(
         .metrics
         .begin_request(model_uid, &meta, stream);
     if stream {
-        match session.invoke_stream("llm_completions", params).await {
+        match session.invoke_inference_stream(model_uid, "llm_completions", params).await {
             Ok(st) => sse_from_multiplexed_stream(st, false, None, guard),
             Err(e) => {
                 guard.mark_error();
@@ -273,7 +262,7 @@ pub async fn create_completion(
             }
         }
     } else {
-        match session.invoke_unary("llm_completions", params, INFERENCE_TIMEOUT).await {
+        match session.invoke_inference_unary(model_uid, "llm_completions", params, INFERENCE_TIMEOUT).await {
             Ok(res) => {
                 guard.record_ttft();
                 guard.record_usage_json(&res);
@@ -347,7 +336,7 @@ pub async fn create_response(
         .metrics
         .begin_request(model_uid, &meta, stream);
     if stream {
-        match session.invoke_stream("llm_responses", params).await {
+        match session.invoke_inference_stream(model_uid, "llm_responses", params).await {
             Ok(st) => sse_from_multiplexed_stream(st, false, None, guard),
             Err(e) => {
                 guard.mark_error();
@@ -355,7 +344,7 @@ pub async fn create_response(
             }
         }
     } else {
-        match session.invoke_unary("llm_responses", params, INFERENCE_TIMEOUT).await {
+        match session.invoke_inference_unary(model_uid, "llm_responses", params, INFERENCE_TIMEOUT).await {
             Ok(res) => {
                 guard.record_ttft();
                 guard.record_usage_json(&res);
@@ -453,7 +442,7 @@ async fn handle_anthropic_message(
         .metrics
         .begin_request(model_uid, &meta, stream);
     if stream {
-        match session.invoke_stream("anthropic_messages", params).await {
+        match session.invoke_inference_stream(model_uid, "anthropic_messages", params).await {
             Ok(st) => sse_from_multiplexed_stream(st, false, Some(req_id), guard),
             Err(e) => {
                 guard.mark_error();
@@ -461,7 +450,7 @@ async fn handle_anthropic_message(
             }
         }
     } else {
-        match session.invoke_unary("anthropic_messages", params, INFERENCE_TIMEOUT).await {
+        match session.invoke_inference_unary(model_uid, "anthropic_messages", params, INFERENCE_TIMEOUT).await {
             Ok(res) => {
                 guard.record_ttft();
                 guard.record_usage_json(&res);

@@ -3,7 +3,7 @@ mod support;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
+use tracing::instrument::WithSubscriber;
 use xf_config::{AbiBaseConfig, AuthRuntimeConfig, IpcRuntimeConfig, ResolvedStatePaths};
 use xf_registry::RegistryFacade;
 use xf_runtime::{AutostartScheduler, DownloadManager, DownloadWorkerConfig, MaintenanceService, ReplicaSupervisor};
@@ -45,7 +46,15 @@ fn build_test_state(home: &Path) -> (Arc<AppState>, Router) {
 }
 
 fn build_test_state_with_downloads(home: &Path, mirror: Option<PathBuf>) -> (Arc<AppState>, Router) {
-    let paths = ResolvedStatePaths::resolve(home, support::catalog_dir(), None, None);
+    build_test_state_with_cache(home, mirror, None)
+}
+
+fn build_test_state_with_cache(
+    home: &Path,
+    mirror: Option<PathBuf>,
+    shared_cache: Option<PathBuf>,
+) -> (Arc<AppState>, Router) {
+    let paths = ResolvedStatePaths::resolve(home, support::catalog_dir(), shared_cache, None);
     let auth = AuthFacade::open(&paths, AuthRuntimeConfig::from_env(false)).unwrap();
     let favorites = FavoritesStore::open(&paths.auth_db).unwrap();
     let history = Arc::new(LaunchHistoryStore::open(&paths.launch_history_db).unwrap());
@@ -87,7 +96,7 @@ fn build_test_state_with_downloads(home: &Path, mirror: Option<PathBuf>) -> (Arc
         paths.writable_virtualenv_dir.clone(),
         None,
         paths.writable_cache_dir.clone(),
-        None,
+        paths.cache_dir.clone(),
         paths.xinference_home.clone(),
         "127.0.0.1:19997".to_string(),
     ));
@@ -207,12 +216,17 @@ async fn cache_post_waits_for_mirror_completion_and_cancel() {
         if cancel {
             assert_eq!(status.as_u16(), 499);
             assert_eq!(body["detail"], "Download cancelled");
-            assert_eq!(state.downloads.store().get(cache_uid).unwrap().unwrap().status, "cancelled");
+            let task = state.downloads.store().get(cache_uid).unwrap().unwrap();
+            assert_eq!(task.status, "cancelled");
+            assert!(!task.download_files.as_array().unwrap().is_empty());
         } else {
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["version_info"]["cache_status"], true);
             assert_eq!(body["version_info"]["model_version"], version);
-            assert_eq!(state.downloads.store().get(cache_uid).unwrap().unwrap().status, "completed");
+            let task = state.downloads.store().get(cache_uid).unwrap().unwrap();
+            assert_eq!(task.status, "completed");
+            assert_eq!(task.progress, 1.0);
+            assert_eq!(task.download_files, json!([]));
             assert_eq!(fs::read(state.paths.writable_cache_dir.join(version).join("weights.bin")).unwrap(), weights);
         }
     }
@@ -226,6 +240,73 @@ async fn cache_post_waits_for_mirror_completion_and_cancel() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(failure["detail"].as_str().unwrap().contains("not found in server local mirror"));
     assert_eq!(state.downloads.store().get("missing").unwrap().unwrap().status, "failed");
+}
+
+#[tokio::test]
+async fn inference_lifecycle_logs_audio_bytes_and_unary_results_without_payloads() {
+    let tmp = tempdir().unwrap();
+    let (state, app) = build_test_state(&tmp.path().join("home"));
+    for (uid, model, model_type) in [
+        ("progress-audio", "CosyVoice2-0.5B", "audio"),
+        ("progress-embedding", "bge-small-en-v1.5", "embedding"),
+    ] {
+        let (status, body) = post_json(&app, "/v1/models", json!({
+            "model_uid": uid, "model_name": model, "model_type": model_type,
+            "n_gpu": null, "adapter_mode": "mock", "require_xinference_v420": false,
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let log_path = tmp.path().join("progress.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_env_filter(xf_runtime::WORKER_PROGRESS_LOG_TARGET)
+        .with_writer(Mutex::new(fs::File::create(&log_path).unwrap()))
+        .finish();
+    let payload = "fixture-private-inference-input";
+    let speech_bytes = async {
+        let mut speech_bytes = Vec::new();
+        for stream in [false, true] {
+            let response = app.clone().oneshot(Request::builder()
+                .method(Method::POST)
+                .uri("/v1/audio/speech")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({
+                    "model": "progress-audio", "input": payload, "stream": stream,
+                    "response_format": if stream { "pcm" } else { "wav" },
+                }).to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(!body.is_empty());
+            speech_bytes.push(body.len());
+        }
+        let (status, _) = post_json(&app, "/v1/embeddings", json!({
+            "model": "progress-embedding", "input": payload,
+        })).await;
+        assert_eq!(status, StatusCode::OK);
+        speech_bytes
+    }.with_subscriber(subscriber).await;
+    state.supervisor.shutdown_all().await;
+
+    let log = fs::read_to_string(log_path).unwrap();
+    assert_eq!(log.matches("Inference started").count(), 3, "{log}");
+    let audio: Vec<_> = log.lines().filter(|line| {
+        line.contains("Inference ended") && line.contains("method=\"audio_speech\"")
+    }).collect();
+    assert_eq!(audio.len(), 2, "{log}");
+    for (line, bytes) in audio.into_iter().zip(speech_bytes) {
+        assert!(line.contains("model_uid=\"progress-audio\""), "{line}");
+        assert!(line.contains("replica_model_uid=\"progress-audio-rep0\""), "{line}");
+        assert!(line.contains(&format!("binary_bytes={bytes}")), "{line}");
+        assert!(line.contains("first_byte_ms="), "{line}");
+        assert!(line.contains("status=\"completed\""), "{line}");
+    }
+    assert!(log.lines().any(|line| {
+        line.contains("Inference ended") && line.contains("method=\"embeddings\"")
+            && line.contains("status=\"completed\"")
+    }), "{log}");
+    assert!(!log.contains(payload), "{log}");
+    assert!(!log.contains("progress_percent"), "{log}");
 }
 
 #[tokio::test]
@@ -246,6 +327,92 @@ async fn cache_list_uses_registered_gguf_filename_and_version() {
     assert_eq!(row["model_engine"], json!(["llama.cpp"]));
     let (_, files) = get_json(&app, "/v1/cache/models/files?model_version=Hy-MT2-1.8B--2B--ggufv2--Q4_K_M").await;
     assert_eq!(files["paths"], json!([model_dir.to_string_lossy()]));
+}
+
+#[tokio::test]
+async fn launch_catalog_badges_match_ready_cache_versions() {
+    let home = tempdir().unwrap();
+    let shared = tempdir().unwrap();
+    let (state, app) = build_test_state_with_cache(home.path(), None, Some(shared.path().into()));
+    for (root, directory, files) in [
+        (
+            shared.path(),
+            "gemma-4-ggufv2-4b-Q4_K_M",
+            &["gemma-4-E4B-it-Q4_K_M.gguf"][..],
+        ),
+        (
+            state.paths.writable_cache_dir.as_path(),
+            "gemma-4-pytorch-4b-none",
+            &["model.safetensors"][..],
+        ),
+        (
+            state.paths.writable_cache_dir.as_path(),
+            "gemma-4-ggufv2-4b-Q4_K_M",
+            &["unrelated.gguf"][..],
+        ),
+        (
+            state.paths.writable_cache_dir.as_path(),
+            "gemma-4-ggufv2-4b-Q4_K_S",
+            &["gemma-4-E4B-it-Q4_K_S.gguf", "weights.part"][..],
+        ),
+        (
+            shared.path(),
+            "gemma-4-ggufv2-4b-Q5_K_M",
+            &["unrelated.gguf"][..],
+        ),
+    ] {
+        let directory = root.join(directory);
+        fs::create_dir_all(&directory).unwrap();
+        for file in files {
+            fs::write(directory.join(file), b"fixture").unwrap();
+        }
+    }
+
+    let (status, list) = get_json(&app, "/v1/model_registrations/LLM?detailed=true").await;
+    assert_eq!(status, StatusCode::OK);
+    let gemma = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["model_name"] == "gemma-4")
+        .unwrap();
+    let (status, detail) = get_json(&app, "/v1/model_registrations/LLM/gemma-4").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(gemma["model_specs"], detail["model_specs"]);
+    let specs = detail["model_specs"].as_array().unwrap();
+    let find = |format: &str, size: u64| {
+        specs
+            .iter()
+            .find(|spec| spec["model_format"] == format && spec["model_size_in_billions"] == size)
+            .unwrap()
+    };
+    assert_eq!(find("pytorch", 4)["cache_status"], true);
+    assert_eq!(find("pytorch", 2)["cache_status"], false);
+    let gguf = find("ggufv2", 4);
+    let quants = gguf["quantizations"].as_array().unwrap();
+    let statuses = gguf["cache_status"].as_array().unwrap();
+    assert_eq!(quants.len(), statuses.len());
+    for (quant, status) in quants.iter().zip(statuses) {
+        assert_eq!(*status, json!(quant == "Q4_K_M"), "{quant}");
+    }
+
+    let (status, versions) = get_json(&app, "/v1/models/LLM/gemma-4/versions").await;
+    assert_eq!(status, StatusCode::OK);
+    for version in versions.as_array().unwrap() {
+        let expected = version["model_size_in_billions"] == 4
+            && (version["model_format"] == "pytorch"
+                || (version["model_format"] == "ggufv2" && version["quantization"] == "Q4_K_M"));
+        assert_eq!(version["cache_status"], expected, "{version}");
+    }
+
+    let (_, names) = get_json(&app, "/v1/model_registrations/LLM").await;
+    let gemma = names
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["model_name"] == "gemma-4")
+        .unwrap();
+    assert_eq!(gemma, &json!({"model_name": "gemma-4", "is_builtin": true}));
 }
 
 #[tokio::test]

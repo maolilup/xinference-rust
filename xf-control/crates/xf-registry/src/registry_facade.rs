@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 use thiserror::Error;
 use xf_config::ResolvedStatePaths;
 
+use crate::asset_specs::{build_asset_specs, has_asset_specs};
 use crate::auto_register_llm::{
     build_llm_registration_from_local_config, collect_allowed_register_roots,
 };
@@ -233,6 +234,15 @@ impl RegistryFacade {
         let custom = self.custom_entries.read().unwrap();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
+        let mut asset_specs: HashMap<&str, Vec<Value>> = HashMap::new();
+        if detailed && has_asset_specs(mt) {
+            for entry in builtins.iter().chain(custom.iter()).filter(|e| e.model_type == mt) {
+                asset_specs
+                    .entry(&entry.model_name)
+                    .or_default()
+                    .extend(build_asset_specs(entry));
+            }
+        }
 
         for entry in builtins
             .iter()
@@ -248,6 +258,9 @@ impl RegistryFacade {
                     _ => Map::new(),
                 };
                 obj.insert("is_builtin".to_string(), Value::Bool(entry.is_builtin));
+                if let Some(specs) = asset_specs.remove(entry.model_name.as_str()) {
+                    obj.insert("model_specs".to_string(), Value::Array(specs));
+                }
                 let cache_name = entry
                     .raw
                     .get("cache_name")
@@ -296,6 +309,15 @@ impl RegistryFacade {
             _ => Map::new(),
         };
         obj.insert("is_builtin".to_string(), Value::Bool(found.is_builtin));
+        if has_asset_specs(mt) {
+            let specs = builtins
+                .iter()
+                .chain(custom.iter())
+                .filter(|e| e.model_type == mt && e.model_name == model_name)
+                .flat_map(build_asset_specs)
+                .collect();
+            obj.insert("model_specs".to_string(), Value::Array(specs));
+        }
         Ok(Value::Object(obj))
     }
 

@@ -79,26 +79,8 @@ pub(super) fn cache_row(
     worker_address: &str,
     task: Option<&DownloadTaskRecord>,
 ) -> Option<Value> {
-    if task.is_some_and(|task| task.status != "completed") {
-        return None;
-    }
     let llm = llm_version_from_directory(name);
-    let inventory = CacheInventory::read(path);
-    if inventory.incomplete || !source_record_is_ready(path, name) {
-        return None;
-    }
-    let downloaded_files = task.and_then(|task| task.download_files.as_array());
-    if let Some(files) = downloaded_files.filter(|files| !files.is_empty()) {
-        if !files.iter().all(|file| task_file_is_ready(path, file)) {
-            return None;
-        }
-    } else if !inventory.weight_files.iter().any(|file| {
-        llm.as_ref().is_none_or(|llm| {
-            llm.format != "ggufv2" || file.ends_with(".gguf") || file == "model.bin"
-        })
-    }) {
-        return None;
-    }
+    let bytes = inspect_ready_cache(path, name, task, true)?;
 
     let real_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let model_name = task
@@ -142,9 +124,32 @@ pub(super) fn cache_row(
         "path": path.to_string_lossy(),
         "real_path": real_path.to_string_lossy(),
         "actor_ip_address": worker_address,
-        "size_bytes": inventory.bytes,
+        "size_bytes": bytes,
         "read_only": read_only,
     }))
+}
+
+pub(super) fn inspect_ready_cache(
+    path: &Path,
+    name: &str,
+    task: Option<&DownloadTaskRecord>,
+    measure_size: bool,
+) -> Option<u64> {
+    if task.is_some_and(|task| task.status != "completed") || !source_record_is_ready(path, name) {
+        return None;
+    }
+    let format = llm_version_from_directory(name).map(|version| version.format);
+    let inventory = CacheInventory::read(path, format, measure_size);
+    if inventory.incomplete {
+        return None;
+    }
+    let files = task
+        .and_then(|task| task.download_files.as_array())
+        .filter(|files| !files.is_empty());
+    let ready = files.map_or(inventory.has_weights, |files| {
+        files.iter().all(|file| task_file_is_ready(path, file))
+    });
+    ready.then_some(inventory.bytes)
 }
 
 fn relative_file(root: &Path, name: &str) -> Option<PathBuf> {
@@ -195,12 +200,12 @@ fn source_record_is_ready(path: &Path, directory: &str) -> bool {
 #[derive(Default)]
 struct CacheInventory {
     bytes: u64,
-    weight_files: Vec<String>,
+    has_weights: bool,
     incomplete: bool,
 }
 
 impl CacheInventory {
-    fn read(path: &Path) -> Self {
+    fn read(path: &Path, model_format: Option<&str>, measure_size: bool) -> Self {
         let mut inventory = Self::default();
         visit_files(path, |entry, metadata| {
             let Some(name) = entry
@@ -215,13 +220,17 @@ impl CacheInventory {
                 return;
             }
             if let Some(metadata) = metadata {
-                inventory.bytes = inventory.bytes.saturating_add(metadata.len());
+                if measure_size {
+                    inventory.bytes = inventory.bytes.saturating_add(metadata.len());
+                }
                 if name.ends_with(".safetensors.index.json") || name.ends_with(".bin.index.json") {
                     inventory.incomplete |= !shard_index_is_ready(entry);
                 }
-                if metadata.len() != 0 && is_weight(&name) {
-                    inventory.weight_files.push(name);
-                }
+                inventory.has_weights |= metadata.len() != 0
+                    && is_weight(&name)
+                    && (model_format != Some("ggufv2")
+                        || name.ends_with(".gguf")
+                        || name == "model.bin");
             } else if is_weight(&name) {
                 inventory.incomplete = true;
             }

@@ -2,6 +2,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+mod inference;
+
+pub(crate) use inference::InferenceProgress;
+
 pub const WORKER_PROGRESS_LOG_TARGET: &str = "xf_runtime::worker_progress";
 
 // Safety bound for diagnostic events sourced from arbitrary-size inference streams.

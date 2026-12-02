@@ -39,8 +39,9 @@ impl ResolvedVenv {
         abi_config: &AbiBaseConfig,
         require_abi_base: bool,
     ) -> Result<Self, VenvResolveError> {
+        let venv_root = std::path::absolute(venv_root)?;
         if !venv_root.is_dir() {
-            return Err(VenvResolveError::MissingVenvRoot(venv_root.to_path_buf()));
+            return Err(VenvResolveError::MissingVenvRoot(venv_root));
         }
         let python_executable = venv_root.join("Scripts").join("python.exe");
         if !python_executable.is_file() {
@@ -88,7 +89,7 @@ impl ResolvedVenv {
             .ok_or_else(|| VenvResolveError::UnknownAbi(cfg_path.clone()))?;
 
         let abi_base_paths = match abi_config.base_paths_for_abi(&python_abi) {
-            Some(paths) => paths.to_vec(),
+            Some(paths) => paths.iter().map(std::path::absolute).collect::<Result<_, _>>()?,
             None if require_abi_base => {
                 return Err(VenvResolveError::MissingAbiBase { abi: python_abi });
             }
@@ -96,7 +97,7 @@ impl ResolvedVenv {
         };
 
         Ok(Self {
-            venv_root: venv_root.to_path_buf(),
+            venv_root,
             python_executable,
             python_version,
             python_abi,

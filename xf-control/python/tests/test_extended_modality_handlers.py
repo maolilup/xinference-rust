@@ -3,8 +3,11 @@
 import asyncio
 import base64
 import importlib.util
+import sys
 import threading
 import unittest
+from types import ModuleType
+from unittest import mock
 
 from xf_adapter.cancel_hooks import RequestCancelledError
 from xf_adapter.inference_handlers import dispatch_mock_inference, dispatch_real_inference
@@ -24,6 +27,45 @@ def dispatch(model, method, params, *, cancel_event=None, emit_json=lambda _: No
     return dispatch_real_inference(
         model, method, params, cancel_event or threading.Event(), emit_json, lambda _: None
     )
+
+
+class AudioHandlerTests(unittest.TestCase):
+    def test_speech_resolves_the_random_seed_before_calling_the_model(self):
+        received = []
+
+        class Audio:
+            def speech(self, *, seed, stream, **kwargs):
+                if seed < 0:
+                    raise ValueError("Seed must be between 0 and 2**32 - 1")
+                received.append(seed)
+                return iter([b"audio"]) if stream else b"audio"
+
+        upstream_utils = ModuleType("xinference.model.utils")
+        upstream_utils.resolve_media_seed = lambda seed: 89123 if seed == -1 else seed
+        for stream in (False, True):
+            with (
+                self.subTest(stream=stream),
+                mock.patch.dict(sys.modules, {upstream_utils.__name__: upstream_utils}),
+            ):
+                result = dispatch(
+                    Audio(), "audio_speech", {"stream": stream, "kwargs": {"seed": -1}}
+                )
+                self.assertEqual(result["total_bytes"], 5)
+        self.assertEqual(received, [89123, 89123])
+
+    def test_speech_preserves_explicit_seeds_and_leaves_omitted_seeds_absent(self):
+        received = []
+
+        class Audio:
+            def speech(self, **kwargs):
+                received.append(kwargs)
+                return b"audio"
+
+        for kwargs in ({"seed": 0}, {"seed": 4294967295}, {}):
+            dispatch(Audio(), "audio_speech", {"kwargs": kwargs})
+
+        self.assertEqual([kw["seed"] for kw in received[:2]], [0, 4294967295])
+        self.assertNotIn("seed", received[2])
 
 
 class WorldHandlerTests(unittest.TestCase):

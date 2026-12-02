@@ -1053,6 +1053,7 @@ fn finish_terminal_if_owned(
             DownloadTaskPatch {
                 status: Some("completed".to_string()),
                 progress: Some(1.0),
+                download_files: Some(json!([])),
                 error: Some(None),
                 ..Default::default()
             },
@@ -1101,10 +1102,12 @@ fn finish_terminal_if_owned(
                 })
             }
         });
-    let status = if outcome.is_ok() { "completed" } else { "failed" };
+    let completed = outcome.is_ok();
+    let status = if completed { "completed" } else { "failed" };
     notify_completion(completion_waiters, cache_uid, outcome);
     drop(_tg);
-    tracing::info!(target: WORKER_PROGRESS_LOG_TARGET, download_id = ?cache_uid, status, "Model weight download ended");
+    tracing::info!(target: WORKER_PROGRESS_LOG_TARGET, download_id = ?cache_uid, status,
+        progress_percent = completed.then_some(100.0), "Model weight download ended");
 }
 
 fn notify_completion(waiters: &CompletionWaiters, cache_uid: &str, result: Completion) {

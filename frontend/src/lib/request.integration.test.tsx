@@ -20,16 +20,18 @@ Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.
 
 let responseHeaders: Record<string, string>;
 let detail: string;
+let responseStatus: number;
+let responseBody: Blob | undefined;
 axios.defaults.adapter = async (config) => {
   throw new AxiosError(
-    'Request failed with status code 429',
+    `Request failed with status code ${responseStatus}`,
     'ERR_BAD_RESPONSE',
     config,
     undefined,
     {
       config,
-      data: { detail },
-      status: 429,
+      data: responseBody ?? { detail },
+      status: responseStatus,
       statusText: 'Too Many Requests',
       headers: responseHeaders,
     }
@@ -53,6 +55,8 @@ let host: HTMLDivElement;
 beforeEach(() => {
   responseHeaders = { 'x-xinference-error-code': 'ip_banned', 'retry-after': '120' };
   detail = 'Too many failed attempts. IP temporarily banned.';
+  responseStatus = 429;
+  responseBody = undefined;
   notifications = [];
   navigations = [];
   localStorage.clear();
@@ -124,6 +128,38 @@ it('honors suppressed and request-specific error handling', async () => {
   assert.equal(notifications.length, 0);
   await assert.rejects(request.get('/v1/models', { errorMessages: { 429: 'Custom message' } }));
   assert.equal(notifications[0].message, 'Server error: 429 - Custom message');
+});
+
+it('displays the backend detail from a speech request with a JSON blob error', async () => {
+  await render();
+  responseStatus = 400;
+  responseHeaders = {};
+  responseBody = new Blob([JSON.stringify({ detail: 'Voice sample is required' })], {
+    type: 'application/json; charset=utf-8',
+  });
+
+  await assert.rejects(request.post('/v1/audio/speech', {}, { responseType: 'blob' }), AxiosError);
+  assert.equal(notifications[0].message, 'Server error: 400 - Voice sample is required');
+});
+
+it('keeps legacy ban notifications for JSON blob errors', async () => {
+  await render();
+  responseHeaders = {};
+  responseBody = new Blob([JSON.stringify({ detail })], { type: 'application/json' });
+
+  await assert.rejects(request.get('/v1/models', { responseType: 'blob' }), AxiosError);
+  assert.match(String(notifications[0].message), /临时封禁/);
+  assert.deepEqual(notifications[0].options, { id: 'auth-ban-ip' });
+});
+
+it('preserves the original HTTP error when the JSON blob is malformed', async () => {
+  await render();
+  responseStatus = 400;
+  responseHeaders = {};
+  responseBody = new Blob(['{broken'], { type: 'application/json' });
+
+  await assert.rejects(request.post('/v1/audio/speech', {}, { responseType: 'blob' }), AxiosError);
+  assert.equal(notifications[0].message, 'Server error: 400 - Request failed with status code 400');
 });
 
 for (const [locale, expected] of [

@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::Notify;
 
-use crate::{MultiplexedSession, ProgressLogThrottle, RuntimeError, StreamEvent, SupervisorError, WORKER_PROGRESS_LOG_TARGET};
+use crate::{MultiplexedSession, RuntimeError, StreamEvent, SupervisorError};
 
 const DEFAULT_PROGRESS_RETENTION: Duration = Duration::from_secs(300);
 const MAX_RETAINED_REQUESTS: usize = 4096;
@@ -126,7 +126,7 @@ impl SdapiRequests {
         wait: Duration,
     ) -> Result<Value, SupervisorError> {
         let Some(request_id) = request_id.filter(|id| !id.is_empty()) else {
-            return Ok(session.invoke_unary(method, params, wait).await?);
+            return Ok(session.invoke_inference_unary(model_uid, method, params, wait).await?);
         };
         let registration = self.register(model_uid, request_id)?;
         let permit = tokio::select! {
@@ -151,22 +151,17 @@ impl SdapiRequests {
             });
             stream
         };
+        session.track_inference(&mut stream, model_uid, method, true);
         let deadline = Instant::now() + wait;
-        let mut progress_log = ProgressLogThrottle::default();
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(RuntimeError::Timeout("data_frame").into());
+                return Err(stream.data_timeout().into());
             }
             match stream.next_event_timeout(remaining).await? {
                 Some(StreamEvent::ChunkJson(chunk)) => {
                     if let Some(progress) = chunk.get("progress").and_then(Value::as_f64) {
-                        let progress = progress.clamp(0.0, 0.99);
-                        registration.update(progress);
-                        if progress_log.ready() {
-                            tracing::info!(target: WORKER_PROGRESS_LOG_TARGET, ?request_id, ?method,
-                                progress_percent = progress * 100.0, "Inference progress");
-                        }
+                        registration.update(progress.clamp(0.0, 0.99));
                     }
                 }
                 Some(StreamEvent::ChunkBinary(_)) => {}

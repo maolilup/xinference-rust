@@ -396,16 +396,25 @@ class DualChannelHost:
             pass
         except Exception as exc:
             try:
-                if isinstance(exc, (RealtimeEndpointError, RequestRejectedError)):
+                if method == "load_model":
+                    from .launch_diagnostic import hub_launch_error
+
+                    hub_error = hub_launch_error(exc)
+                else:
+                    hub_error = None
+                if hub_error:
+                    err_code = hub_error
+                elif isinstance(exc, (RealtimeEndpointError, RequestRejectedError)):
                     err_code = exc.code
                 else:
                     err_code = "bad_request" if isinstance(exc, ValueError) else "execution_error"
+                message = "Model Hub download failed" if hub_error else (str(exc).strip() or type(exc).__name__)
                 with self._data_send_lock:
                     send_json_frame(
                         self._data_sock,
                         FRAME_ERROR,
                         seq,
-                        {"code": err_code, "message": str(exc).strip() or type(exc).__name__},
+                        {"code": err_code, "message": message},
                     )
             except OSError:
                 pass

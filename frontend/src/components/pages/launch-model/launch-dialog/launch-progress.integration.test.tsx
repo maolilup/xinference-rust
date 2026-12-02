@@ -6,7 +6,7 @@ import { ModelType } from '@/constants';
 // @ts-expect-error -- jsdom has no declarations in this dependency tree.
 import { JSDOM } from 'jsdom';
 import type { Root } from 'react-dom/client';
-import type { FormInstance } from '@/types/form';
+import type { FormInstance, FormValues } from '@/types/form';
 import type { DownloadProgressFile } from '@/types/services';
 import type { Locale } from '@/types/common';
 import type { CatalogModel } from '../types';
@@ -99,6 +99,7 @@ let failProgressOnce = false;
 let failReplicasOnce = false;
 let resolveLaunch!: (value: { model_uid: string }) => void;
 let rejectLaunch!: (reason: Error) => void;
+let launchPayload: FormValues | undefined;
 let resolveAutostart!: () => void;
 let resolveDownload!: () => void;
 let cancelRequest: Promise<unknown> | undefined;
@@ -175,6 +176,7 @@ beforeEach(async () => {
   failProgressOnce = false;
   failReplicasOnce = false;
   polling = false;
+  launchPayload = undefined;
   intervals = new Map();
   nextIntervalId = 0;
   now = 1_000_000;
@@ -217,8 +219,9 @@ beforeEach(async () => {
     if (url === '/v1/cluster/system_settings') return { download_source: 'auto' };
     return [];
   }) as typeof request.get;
-  request.post = ((url: string) => {
+  request.post = ((url: string, body: FormValues) => {
     if (url === '/v1/models') {
+      launchPayload = body;
       return new Promise<{ model_uid: string }>((resolve, reject) => {
         resolveLaunch = resolve;
         rejectLaunch = reject;
@@ -256,6 +259,33 @@ afterEach(async () => {
   globalThis.setInterval = originalSetInterval;
   globalThis.clearInterval = originalClearInterval;
   Date.now = originalDateNow;
+});
+
+it('submits an integer replica count with the requested per-replica placements', async () => {
+  await act(async () => {
+    form.setFieldsValue({
+      replica: '2',
+      replica_placement_mode: 'custom',
+      replica_config: [
+        { replica_uid: '01', worker_ip: 'worker-a:9978', gpu_idx: '0' },
+        { replica_uid: '02', worker_ip: 'worker-b:9978', gpu_idx: '1' },
+      ],
+    });
+  });
+  await deploy();
+  assert.equal(launchPayload?.replica, 2);
+  assert.deepEqual(launchPayload?.replica_config, [
+    {
+      replica_uid: '01',
+      role: 'hybrid',
+      devices: [{ worker_ip: 'worker-a:9978', n_gpu: 1, gpu_idx: [0] }],
+    },
+    {
+      replica_uid: '02',
+      role: 'hybrid',
+      devices: [{ worker_ip: 'worker-b:9978', n_gpu: 1, gpu_idx: [1] }],
+    },
+  ]);
 });
 
 it('shows replica progress without an overall launch bar', async () => {

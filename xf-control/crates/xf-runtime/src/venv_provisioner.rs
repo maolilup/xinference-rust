@@ -12,6 +12,7 @@ use xf_process::ResolvedVenv;
 use crate::replica_supervisor::{validate_path_segment, LaunchModelRequest, SupervisorError};
 
 const PROVISION_TIMEOUT: Duration = Duration::from_secs(600);
+const IMAGE_ENGINE_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) fn resolve_configured_venv(
     path: &Path,
@@ -170,6 +171,46 @@ impl VenvProvisioner {
             .join(python_version))
     }
 
+    pub(super) async fn resolve_image_engine(
+        &self,
+        request: &LaunchModelRequest,
+        xinference_home: &Path,
+    ) -> Result<Option<String>, SupervisorError> {
+        let Ok(base) = self.resolve_base_python() else {
+            return Ok(None);
+        };
+        let payload = json!({
+            "model_name": request.model_name,
+            "model_format": request.model_format,
+            "gguf_quantization": request.extra_kwargs.get("gguf_quantization"),
+            "gguf_model_path": request.extra_kwargs.get("gguf_model_path"),
+        }).to_string();
+        let mut cmd = tokio::process::Command::new(&base.python_exe);
+        cmd.args(["-S", "-B", "-m", "xf_adapter.venv_provisioner", "--resolve-image-engine", "--payload-json", &payload]);
+        cmd.env("PYTHONPATH", &self.abi_config.adapter_python_dir);
+        if let Ok(paths) = AbiBaseConfig::join_abi_paths(&base.abi_base_paths) {
+            cmd.env("XF_ABI_SITE_PACKAGES", paths);
+        }
+        cmd.env("XINFERENCE_HOME", xinference_home)
+            .envs(self.abi_config.model_environment())
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+        let unavailable = || SupervisorError::ServiceUnavailable("Could not resolve the default image engine".into());
+        let output = tokio::time::timeout(IMAGE_ENGINE_RESOLUTION_TIMEOUT, cmd.output())
+            .await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
+        if !output.status.success() {
+            return Err(unavailable());
+        }
+        let response: Value = serde_json::from_slice(&output.stdout).map_err(|_| unavailable())?;
+        let engine = response["model_engine"].as_str().ok_or_else(unavailable)?;
+        validate_path_segment("model_engine", engine)?;
+        Ok(Some(engine.to_owned()))
+    }
+
     pub async fn provision_model_venv(
         &self,
         req: &LaunchModelRequest,
@@ -233,6 +274,8 @@ impl VenvProvisioner {
             "model_format": req.model_format,
             "model_size_in_billions": req.model_size_in_billions,
             "quantization": req.quantization,
+            "gguf_quantization": req.extra_kwargs.get("gguf_quantization"),
+            "gguf_model_path": req.extra_kwargs.get("gguf_model_path"),
             "download_hub": req.download_hub,
             "model_path": req.model_path,
             "target_dir": target_dir.to_string_lossy(),

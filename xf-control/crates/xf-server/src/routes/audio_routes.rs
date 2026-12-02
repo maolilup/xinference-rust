@@ -270,7 +270,7 @@ pub async fn create_speech(
     let mut guard = state
         .metrics
         .begin_request(&model_uid, &meta, stream_mode);
-    let mut ipc_stream = match session.invoke_stream("audio_speech", params).await {
+    let mut ipc_stream = match session.invoke_inference_stream(&model_uid, "audio_speech", params).await {
         Ok(s) => s,
         Err(e) => {
             guard.mark_error();
