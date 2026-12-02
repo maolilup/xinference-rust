@@ -185,7 +185,18 @@ async fn cache_post_waits_for_mirror_completion_and_cancel() {
     fs::write(source.join("weights.bin"), &weights).unwrap();
     let (state, app) = build_test_state_with_downloads(&tmp.path().join("home"), Some(mirror));
 
-    for (cache_uid, version, cancel) in [("download", "test-complete", false), ("cancel", "test-cancel", true)] {
+    let log_path = tmp.path().join("download.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_env_filter(xf_runtime::WORKER_PROGRESS_LOG_TARGET)
+        .with_writer(Mutex::new(fs::File::create(&log_path).unwrap()))
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    for (cache_uid, version, stop_status) in [
+        ("download", "test-complete", None),
+        ("cancel", "test-cancel", Some("cancelled")),
+        ("pause-resume", "test-resume", Some("paused")),
+    ] {
         let request = tokio::spawn({
             let app = app.clone();
             async move {
@@ -208,17 +219,37 @@ async fn cache_post_waits_for_mirror_completion_and_cancel() {
         let (_, caches) = get_json(&app, "/v1/cache/models").await;
         assert!(!caches["list"].as_array().unwrap().iter().any(|row| row["model_version"] == version));
 
-        if cancel {
-            let (status, _) = post_json(&app, &format!("/v1/cache/models/{cache_uid}/cancel"), Value::Null).await;
+        if let Some(stopped) = stop_status {
+            let uri = if stopped == "paused" {
+                format!("/v1/downloads/{cache_uid}/pause")
+            } else {
+                format!("/v1/cache/models/{cache_uid}/cancel")
+            };
+            let (status, _) = post_json(&app, &uri, Value::Null).await;
             assert_eq!(status, StatusCode::OK);
         }
         let (status, body) = tokio::time::timeout(Duration::from_secs(8), request).await.unwrap().unwrap();
-        if cancel {
+        if let Some(stopped) = stop_status {
             assert_eq!(status.as_u16(), 499);
             assert_eq!(body["detail"], "Download cancelled");
             let task = state.downloads.store().get(cache_uid).unwrap().unwrap();
-            assert_eq!(task.status, "cancelled");
+            assert_eq!(task.status, stopped);
             assert!(!task.download_files.as_array().unwrap().is_empty());
+            if stopped == "paused" {
+                let (status, body) = post_json(
+                    &app, &format!("/v1/downloads/{cache_uid}/resume"), Value::Null
+                ).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    loop {
+                        let row = state.downloads.store().get(cache_uid).unwrap().unwrap();
+                        if row.status == "completed" { break; }
+                        assert_ne!(row.status, "failed", "{:?}", row.error);
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                }).await.unwrap();
+                assert_eq!(fs::read(state.paths.writable_cache_dir.join(version).join("weights.bin")).unwrap(), weights);
+            }
         } else {
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["version_info"]["cache_status"], true);
@@ -231,7 +262,7 @@ async fn cache_post_waits_for_mirror_completion_and_cancel() {
         }
     }
     let (_, caches) = get_json(&app, "/v1/cache/models").await;
-    assert_eq!(caches["list"].as_array().unwrap().len(), 1);
+    assert_eq!(caches["list"].as_array().unwrap().len(), 2);
     assert_eq!(caches["list"][0]["size_bytes"], weights.len());
 
     let (status, failure) = post_json(&app, "/v1/cache/models", json!({
@@ -240,6 +271,24 @@ async fn cache_post_waits_for_mirror_completion_and_cancel() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(failure["detail"].as_str().unwrap().contains("not found in server local mirror"));
     assert_eq!(state.downloads.store().get("missing").unwrap().unwrap().status, "failed");
+    let log = fs::read_to_string(log_path).unwrap();
+    for (id, statuses) in [
+        ("download", &["completed"][..]),
+        ("cancel", &["cancelled"][..]),
+        ("pause-resume", &["paused", "completed"][..]),
+        ("missing", &["failed"][..]),
+    ] {
+        let terminal: Vec<_> = log.lines().filter(|line| {
+            line.contains("Model weight download ended") && line.contains(&format!("download_id=\"{id}\""))
+        }).collect();
+        assert_eq!(terminal.len(), statuses.len(), "{log}");
+        for (line, status) in terminal.iter().zip(statuses) {
+            assert!(line.contains(&format!("status=\"{status}\"")), "{line}");
+            assert_eq!(line.contains("progress_percent=100.0"), *status == "completed", "{line}");
+        }
+    }
+    assert!(log.lines().any(|line| line.contains("Model weight download scheduled")
+        && line.contains("download_id=\"pause-resume\"") && line.contains("status=\"resuming\"")), "{log}");
 }
 
 #[tokio::test]
@@ -249,6 +298,7 @@ async fn inference_lifecycle_logs_audio_bytes_and_unary_results_without_payloads
     for (uid, model, model_type) in [
         ("progress-audio", "CosyVoice2-0.5B", "audio"),
         ("progress-embedding", "bge-small-en-v1.5", "embedding"),
+        ("progress-llm", "qwen2.5-instruct", "LLM"),
     ] {
         let (status, body) = post_json(&app, "/v1/models", json!({
             "model_uid": uid, "model_name": model, "model_type": model_type,
@@ -284,12 +334,33 @@ async fn inference_lifecycle_logs_audio_bytes_and_unary_results_without_payloads
             "model": "progress-embedding", "input": payload,
         })).await;
         assert_eq!(status, StatusCode::OK);
+        for (id, disconnect) in [("usage-fixture", false), ("disconnect-fixture", true)] {
+            let response = app.clone().oneshot(Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-request-id", id)
+                .body(Body::from(json!({
+                    "model": "progress-llm",
+                    "messages": [{"role": "user", "content": payload}],
+                    "stream": true,
+                    "stream_options": {"include_usage": true},
+                }).to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-request-id"], id);
+            if disconnect {
+                drop(response);
+            } else {
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                assert!(String::from_utf8_lossy(&body).contains("[DONE]"));
+            }
+        }
         speech_bytes
     }.with_subscriber(subscriber).await;
     state.supervisor.shutdown_all().await;
 
     let log = fs::read_to_string(log_path).unwrap();
-    assert_eq!(log.matches("Inference started").count(), 3, "{log}");
+    assert_eq!(log.matches("Inference started").count(), 5, "{log}");
     let audio: Vec<_> = log.lines().filter(|line| {
         line.contains("Inference ended") && line.contains("method=\"audio_speech\"")
     }).collect();
@@ -305,6 +376,17 @@ async fn inference_lifecycle_logs_audio_bytes_and_unary_results_without_payloads
         line.contains("Inference ended") && line.contains("method=\"embeddings\"")
             && line.contains("status=\"completed\"")
     }), "{log}");
+    for (id, status) in [("usage-fixture", "completed"), ("disconnect-fixture", "disconnected")] {
+        let mut terminal = log.lines().filter(|line| {
+            line.contains("Inference ended") && line.contains(id)
+        });
+        let event = terminal.next().expect("request has a correlated terminal event");
+        assert!(event.contains(&format!("status=\"{status}\"")), "{event}");
+        assert!(terminal.next().is_none(), "{log}");
+        if status == "completed" {
+            assert!(event.contains("output_tokens=3"), "{event}");
+        }
+    }
     assert!(!log.contains(payload), "{log}");
     assert!(!log.contains("progress_percent"), "{log}");
 }

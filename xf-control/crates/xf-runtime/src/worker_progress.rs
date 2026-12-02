@@ -1,10 +1,11 @@
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
-
+mod download;
 mod inference;
 
+pub(crate) use download::{log_download_status, DownloadProgressLog};
 pub(crate) use inference::InferenceProgress;
+pub use inference::{inference_usage_tokens, with_inference_request_id};
 
 pub const WORKER_PROGRESS_LOG_TARGET: &str = "xf_runtime::worker_progress";
 
@@ -23,20 +24,4 @@ impl ProgressLogThrottle {
         self.0 = Some(now);
         true
     }
-}
-
-pub(crate) fn log_download_progress(id: &str, replica_id: Option<usize>, progress: f64, files: &[Value]) {
-    let sum_bytes = |field| {
-        files.iter().filter_map(|file| file[field].as_u64()).fold(0u64, u64::saturating_add)
-    };
-    tracing::info!(
-        target: WORKER_PROGRESS_LOG_TARGET,
-        download_id = ?id,
-        ?replica_id,
-        progress_percent = progress.clamp(0.0, 1.0) * 100.0,
-        downloaded_bytes = sum_bytes("downloaded_bytes"),
-        known_total_bytes = sum_bytes("total_bytes"),
-        files = files.len(),
-        "Model weight download progress"
-    );
 }

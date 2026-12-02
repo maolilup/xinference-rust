@@ -36,8 +36,8 @@ pub fn supervisor_error_to_response(err: SupervisorError) -> Response {
     };
     let detail = match status {
         StatusCode::INTERNAL_SERVER_ERROR | StatusCode::SERVICE_UNAVAILABLE => {
-            tracing::warn!(error = %err, "Model operation failed");
-            tracing::warn!(target: RUNTIME_LOG_TARGET, %status, "Model operation failed");
+            tracing::warn!(target: RUNTIME_LOG_TARGET, %status,
+                error_kind = err.diagnostic_kind(), "Model operation failed");
             err.hub_launch_diagnostic()
                 .unwrap_or("Model operation failed; see server logs for details")
                 .into()

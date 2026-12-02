@@ -1,12 +1,13 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use chrono::{DateTime, Local, NaiveDate, TimeDelta};
 use serde::Serialize;
-use serde_json::Value;
 use xf_config::AuditLogConfig;
+
+mod archive_identity;
+mod reader;
 
 const LOG_FILE: &str = "audit.log";
 const LOCK_FILE: &str = "audit.log.rotate.lock";
@@ -16,12 +17,12 @@ const ARCHIVE_DATE_LEN: usize = 10;
 pub struct AuditLog {
     dir: PathBuf,
     config: AuditLogConfig,
+    archive_index: reader::ArchiveIndex,
 }
 
 struct Archive {
     path: PathBuf,
     day: NaiveDate,
-    modified: SystemTime,
 }
 
 impl AuditLog {
@@ -29,6 +30,7 @@ impl AuditLog {
         Self {
             dir: dir.to_owned(),
             config,
+            archive_index: reader::ArchiveIndex::default(),
         }
     }
 
@@ -66,34 +68,6 @@ impl AuditLog {
         file.write_all(&line)
     }
 
-    pub fn visit(&self, mut visit_entry: impl FnMut(Value)) {
-        // Open the files under the rotation lock, then scan outside that lock.
-        // The captured active length bounds a scan while requests continue appending.
-        let lock = File::open(self.dir.join(LOCK_FILE)).ok();
-        let _ = lock.as_ref().map(File::lock_shared);
-        let archives = self.archives();
-        let files = std::iter::once(self.dir.join(LOG_FILE))
-            .chain(archives.into_iter().map(|archive| archive.path))
-            .filter_map(|path| {
-                let file = File::open(path).ok()?;
-                let len = file.metadata().ok()?.len();
-                Some(file.take(len))
-            })
-            .collect::<Vec<_>>();
-        drop(lock);
-
-        for file in files {
-            let mut reader = BufReader::new(file);
-            let mut line = Vec::new();
-            while let Ok(1..) = reader.read_until(b'\n', &mut line) {
-                if let Ok(entry @ Value::Object(_)) = serde_json::from_slice(&line) {
-                    visit_entry(entry);
-                }
-                line.clear();
-            }
-        }
-    }
-
     fn rotate(&self, current: &Path, day: NaiveDate, midnight: bool) -> io::Result<()> {
         let base = format!("{LOG_FILE}.{}", day.format(ARCHIVE_DATE_FORMAT));
         let base_path = self.dir.join(&base);
@@ -114,28 +88,40 @@ impl AuditLog {
             .then(|| today.checked_sub_signed(TimeDelta::days(self.config.retention_days.into())))
             .flatten();
         let mut kept = Vec::new();
-        for archive in self.archives() {
+        let Ok(archives) = self.archives() else {
+            return;
+        };
+        for archive in archives {
+            let Ok(modified) = fs::metadata(&archive.path).and_then(|info| info.modified()) else {
+                continue;
+            };
             if oldest.is_some_and(|min| archive.day < min) {
                 let _ = fs::remove_file(&archive.path);
             } else {
-                kept.push(archive);
+                kept.push((modified, archive.path));
             }
         }
         if self.config.backup_count > 0 && kept.len() > self.config.backup_count {
-            kept.sort_by_key(|archive| (archive.modified, archive.path.clone()));
+            kept.sort_unstable();
             let excess = kept.len() - self.config.backup_count;
-            for archive in kept.into_iter().take(excess) {
-                let _ = fs::remove_file(&archive.path);
+            for (_, path) in kept.into_iter().take(excess) {
+                let _ = fs::remove_file(path);
             }
         }
     }
 
-    fn archives(&self) -> Vec<Archive> {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return Vec::new();
+    fn archives(&self) -> io::Result<Vec<Archive>> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
         };
-        entries
-            .filter_map(Result::ok)
+        Ok(entries
+            .filter_map(|entry| {
+                entry
+                    .inspect_err(|error| tracing::warn!(error_kind = ?error.kind(), "Failed to list audit archive"))
+                    .ok()
+            })
             .filter_map(|entry| {
                 let name = entry.file_name();
                 let suffix = name.to_str()?.strip_prefix(LOG_FILE)?.strip_prefix('.')?;
@@ -148,17 +134,20 @@ impl AuditLog {
                     return None;
                 }
                 let day = NaiveDate::parse_from_str(date, ARCHIVE_DATE_FORMAT).ok()?;
-                if !entry.file_type().ok()?.is_file() {
+                if !entry
+                    .file_type()
+                    .inspect_err(|error| tracing::warn!(error_kind = ?error.kind(), "Failed to inspect audit archive"))
+                    .ok()?
+                    .is_file()
+                {
                     return None;
                 }
-                let modified = entry.metadata().ok()?.modified().ok()?;
                 Some(Archive {
                     path: entry.path(),
                     day,
-                    modified,
                 })
             })
-            .collect()
+            .collect())
     }
 }
 

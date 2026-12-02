@@ -20,6 +20,7 @@ use xf_protocol::{
 
 use crate::hello_validator::{validate_hello, HelloExpectation, HelloValidationError};
 use crate::local_worker::LocalWorker;
+use crate::worker_diagnostics::WorkerDiagnostics;
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -41,6 +42,20 @@ pub enum RuntimeError {
     RemoteError { code: String, message: String },
     #[error("generation invalidated: {0}")]
     GenerationInvalidated(String),
+}
+
+impl RuntimeError {
+    pub(crate) fn diagnostic_kind(&self) -> &'static str {
+        match self {
+            Self::Process(_) => "process",
+            Self::Protocol(_) | Self::UnexpectedFrame(_) | Self::UnexpectedFrameSeq { .. } => "protocol",
+            Self::HelloValidation(_) => "hello_validation",
+            Self::Timeout(_) => "timeout",
+            Self::Io(_) => "io",
+            Self::RemoteError { .. } => "adapter_error",
+            Self::GenerationInvalidated(_) => "generation_invalidated",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -112,10 +127,19 @@ impl DualChannelSession {
         if let Some(ss) = system_settings {
             ss.apply_to_env_map(&mut spawn_spec.env);
         }
+        let diagnostics =
+            WorkerDiagnostics::new("model_adapter", &opts.runtime_id, Some(opts.generation));
         let child = match local_worker {
-            Some(worker) => worker.spawn_adapter(spawn_spec).await?,
-            None => JobBoundChild::spawn(&spawn_spec)?,
+            Some(worker) => {
+                let (child, output) = worker.spawn_adapter(spawn_spec).await.inspect_err(|error| {
+                    diagnostics.event("spawn", "failed", error.diagnostic_kind(), None);
+                })?;
+                diagnostics.attach(&child, output);
+                child
+            }
+            None => diagnostics.spawn(&spawn_spec)?,
         };
+        diagnostics.event("hello", "started", "none", None);
 
         let hello_deadline = Duration::from_millis(opts.ipc.hello_timeout_ms);
         let allowed_roots: Vec<String> = opts
@@ -151,8 +175,12 @@ impl DualChannelSession {
             accept_and_verify_hello(&data_listener, &data_exp, hello_deadline),
         );
 
-        let (control, hello) = ctrl_res?;
-        let (data, _data_hello) = data_res?;
+        let ((control, hello), (data, _data_hello)) = ctrl_res
+            .and_then(|control| data_res.map(|data| (control, data)))
+            .inspect_err(|error| {
+                diagnostics.event("hello", "failed", error.diagnostic_kind(), None);
+            })?;
+        diagnostics.event("hello", "succeeded", "none", None);
 
         Ok(Self {
             runtime_id: opts.runtime_id,

@@ -1,3 +1,5 @@
+import contextlib
+import io
 import sys
 import unittest
 from types import SimpleNamespace
@@ -30,11 +32,16 @@ class VenvProvisionerTests(unittest.TestCase):
             "--default-index", self.payload["index_url"], "--index-strategy", "first-index",
         ])
 
-    def test_uv_error_keeps_utf8_diagnostic(self):
-        message = "\u256d\u2500\u25b6 Cannot resolve NumPy"
-        script = f"import sys; sys.stderr.buffer.write(bytes.fromhex('{message.encode().hex()}')); sys.exit(1)"
-        with self.assertRaisesRegex(RuntimeError, message):
-            venv_provisioner._run_uv([sys.executable, "-B", "-c", script], "uv pip install")
+    def test_uv_failure_reports_only_stage_class_and_exit_code(self):
+        diagnostic = io.StringIO()
+        with contextlib.redirect_stderr(diagnostic), self.assertRaisesRegex(RuntimeError, r"uv_install.*17"):
+            venv_provisioner._run_uv(
+                [sys.executable, "-B", "-c", "import sys; sys.exit(17)"], "uv_install",
+            )
+        self.assertEqual(diagnostic.getvalue().splitlines(), [
+            "XF_DIAGNOSTIC_V1 uv_install started none -",
+            "XF_DIAGNOSTIC_V1 uv_install failed uv_exit 17",
+        ])
 
     def test_flux_default_engine_keeps_the_diffusers_requirement(self):
         from xinference.model.image.engine_family import IMAGE_ENGINES

@@ -33,8 +33,7 @@ pub fn build_router(state: SharedState) -> Router {
         .route("/status", get(cluster_routes::get_status))
         .route("/v1/address", get(ops_routes::get_address))
         .route("/metrics", get(metrics_routes::get_metrics))
-        .route(audit_routes::SEARCH_PATH, get(audit_routes::search))
-        .route(audit_routes::FILTER_OPTIONS_PATH, get(audit_routes::filter_options))
+        .merge(audit_routes::router(&state))
         // Auth, setup, keys & users
         .route("/token", post(auth_routes::login_token))
         .route("/v1/cluster/auth", get(auth_routes::get_cluster_auth))

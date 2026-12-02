@@ -37,6 +37,7 @@ from .request_ledger import (
     RequestLedger,
     RequestRejectedError,
 )
+from .worker_diagnostics import classify_failure, report
 
 
 def _parse_addr(addr: str) -> Tuple[str, int]:
@@ -300,6 +301,7 @@ class DualChannelHost:
                         {"result": {"child_pid": child.pid, "marker": marker}},
                     )
             elif method == "load_model":
+                report("model_load", "started")
                 self._record_exec(seq)
                 def emit_progress(progress: Dict[str, Any]) -> None:
                     with self._data_send_lock:
@@ -308,6 +310,7 @@ class DualChannelHost:
                 res = self._engine.load_model(
                     params, cancel_event=entry.cancel_event, emit_progress=emit_progress,
                 )
+                report("model_load", "succeeded")
                 with self._data_send_lock:
                     send_json_frame(self._data_sock, FRAME_END, seq, {"result": res})
             elif method == "unload_model":
@@ -392,8 +395,9 @@ class DualChannelHost:
                     )
             except OSError:
                 pass
-        except OSError:
-            pass
+        except OSError as exc:
+            if method == "load_model":
+                report("model_load", "failed", classify_failure(exc))
         except Exception as exc:
             try:
                 if method == "load_model":
@@ -402,6 +406,10 @@ class DualChannelHost:
                     hub_error = hub_launch_error(exc)
                 else:
                     hub_error = None
+                report(
+                    "model_load" if method == "load_model" else "inference",
+                    "failed", hub_error or classify_failure(exc),
+                )
                 if hub_error:
                     err_code = hub_error
                 elif isinstance(exc, (RealtimeEndpointError, RequestRejectedError)):

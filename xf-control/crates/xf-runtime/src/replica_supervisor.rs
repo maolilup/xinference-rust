@@ -47,6 +47,17 @@ pub enum SupervisorError {
 }
 
 impl SupervisorError {
+    pub fn diagnostic_kind(&self) -> &'static str {
+        match self {
+            Self::ModelNotFound(_) => "model_not_found",
+            Self::BadRequest(_) => "invalid_request",
+            Self::Conflict(_) => "conflict",
+            Self::ServiceUnavailable(_) => "unavailable",
+            Self::Cancelled(_) => "cancelled",
+            Self::Runtime(error) => error.diagnostic_kind(),
+        }
+    }
+
     pub fn hub_launch_diagnostic(&self) -> Option<&'static str> {
         let Self::Runtime(RuntimeError::RemoteError { code, .. }) = self else {
             return None;
@@ -759,8 +770,8 @@ impl ReplicaSupervisor {
                     tracing::info!(target: crate::WORKER_PROGRESS_LOG_TARGET, ?model_uid, "Model launch cancelled");
                     self.coordinator.record_event(&model_uid, "INFO", detail);
                 } else {
-                    tracing::warn!(%model_uid, error = %err, "Model launch failed");
-                    tracing::warn!(target: crate::WORKER_PROGRESS_LOG_TARGET, ?model_uid, reason = detail, "Model launch failed");
+                    tracing::warn!(target: crate::WORKER_PROGRESS_LOG_TARGET, ?model_uid,
+                        error_kind = err.diagnostic_kind(), reason = detail, "Model launch failed");
                     self.coordinator.record_event(&model_uid, "ERROR", detail);
                 }
                 Err(err)
@@ -954,7 +965,7 @@ impl ReplicaSupervisor {
             }
             let load_params =
                 self.build_load_model_params(model_uid, req, eff_engine.as_deref(), &merged_kwargs);
-            let mut download_log = crate::ProgressLogThrottle::default();
+            let mut download_log = crate::worker_progress::DownloadProgressLog::default();
             let loaded_with_progress = session.invoke_unary_reporting(
                 "load_model", load_params, Duration::from_secs(300), |chunk| {
                     if launch_progress.is_some() {
@@ -962,7 +973,7 @@ impl ReplicaSupervisor {
                     }
                     if let Some(files) = chunk["download_files"].as_array().filter(|files| !files.is_empty()) {
                         if download_log.ready() {
-                            crate::worker_progress::log_download_progress(
+                            download_log.record(
                                 model_uid, Some(plan.replica_id), chunk["progress"].as_f64().unwrap_or(0.0), files,
                             );
                         }
@@ -2179,7 +2190,8 @@ impl ReplicaSupervisor {
                             replica_restored = snap.session.is_healthy();
                         }
                         Err(e) => {
-                            tracing::warn!(model_uid = %uid, error = %e, "In-place reload failed");
+                            tracing::warn!(target: crate::WORKER_PROGRESS_LOG_TARGET,
+                                model_uid = ?uid, error_kind = e.diagnostic_kind(), "In-place reload failed");
                             replica_err = "In-place reload failed; see server logs for details".into();
                             replica_restored = snap.session.is_healthy();
                         }
@@ -2284,7 +2296,8 @@ impl ReplicaSupervisor {
                                             match old.shutdown().await {
                                                 Ok(_) => replica_ok = true,
                                                 Err(e) => {
-                                                    tracing::warn!(model_uid = %uid, error = %e, "Could not retire old replica");
+                                                    tracing::warn!(target: crate::WORKER_PROGRESS_LOG_TARGET,
+                                                        model_uid = ?uid, error_kind = e.diagnostic_kind(), "Could not retire old replica");
                                                     replica_err = "Could not retire the old replica; see server logs for details".into();
                                                 }
                                             }
@@ -2302,7 +2315,8 @@ impl ReplicaSupervisor {
                                     }
                                 }
                                 Err(e) => {
-                                    tracing::warn!(model_uid = %uid, error = %e, "Replacement replica failed");
+                                    tracing::warn!(target: crate::WORKER_PROGRESS_LOG_TARGET,
+                                        model_uid = ?uid, error_kind = e.diagnostic_kind(), "Replacement replica failed");
                                     replica_err = "Replacement replica failed; see server logs for details".into();
                                     // Existing replica stays alive and serving!
                                     replica_restored = snap.session.is_healthy();
@@ -2310,7 +2324,8 @@ impl ReplicaSupervisor {
                             }
                         }
                         Err(e) => {
-                            tracing::warn!(model_uid = %uid, error = %e, "Could not prepare replacement replica");
+                            tracing::warn!(target: crate::WORKER_PROGRESS_LOG_TARGET,
+                                model_uid = ?uid, error_kind = e.diagnostic_kind(), "Could not prepare replacement replica");
                             replica_err = "Could not prepare the replacement replica; see server logs for details".into();
                             replica_restored = snap.session.is_healthy();
                         }

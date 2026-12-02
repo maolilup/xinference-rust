@@ -2,27 +2,22 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use tracing_subscriber::fmt::MakeWriter;
-
 use super::{log_path, LOG_FILENAME, LOG_FILES};
 
 const DEFAULT_ROTATION_BYTES: u64 = 100 * 1024 * 1024;
 const DEFAULT_BACKUP_COUNT: u32 = 300;
 const MAX_BACKUP_COUNT: u32 = 1024;
 
-pub(super) struct RuntimeLogWriter {
+pub(super) struct RuntimeLogFile {
     path: PathBuf,
     rotation_bytes: u64,
     backup_count: u32,
 }
 
-impl RuntimeLogWriter {
-    pub(super) fn open(directory: &Path) -> io::Result<Self> {
-        fs::create_dir_all(directory)?;
-        let path = log_path(directory);
-        open_append(&path)?;
-        Ok(Self {
-            path,
+impl RuntimeLogFile {
+    pub(super) fn new(directory: &Path) -> Self {
+        Self {
+            path: log_path(directory),
             rotation_bytes: std::env::var("XINFERENCE_LOG_MAX_BYTES")
                 .ok()
                 .and_then(|value| value.parse().ok())
@@ -32,10 +27,22 @@ impl RuntimeLogWriter {
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(DEFAULT_BACKUP_COUNT)
                 .min(MAX_BACKUP_COUNT),
-        })
+        }
     }
 
-    fn append(&self, record: &[u8]) -> io::Result<()> {
+    pub(super) fn prepare(&self) -> io::Result<()> {
+        let _files = LOG_FILES.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(directory) = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            fs::create_dir_all(directory)?;
+        }
+        open_append(&self.path).map(drop)
+    }
+
+    pub(super) fn append(&self, record: &[u8]) -> io::Result<()> {
         let _files = LOG_FILES.lock().unwrap_or_else(|error| error.into_inner());
         let mut file = open_append(&self.path)?;
         if self.rotation_bytes > 0 && self.backup_count > 0 {
@@ -69,36 +76,59 @@ fn open_append(path: &Path) -> io::Result<File> {
     OpenOptions::new().create(true).append(true).open(path)
 }
 
-impl<'a> MakeWriter<'a> for RuntimeLogWriter {
-    type Writer = RuntimeLogRecord<'a>;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        RuntimeLogRecord(self)
-    }
-}
-
-pub(super) struct RuntimeLogRecord<'a>(&'a RuntimeLogWriter);
-
-impl Write for RuntimeLogRecord<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.append(buf)?;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    use tracing_subscriber::layer::SubscriberExt;
+
     use super::*;
-    use crate::runtime_log::read_runtime_log;
+    use crate::runtime_log::{file_layer, queue, read_runtime_log, RUNTIME_LOG_TARGET};
+
+    #[test]
+    fn runtime_log_collector_recovers_from_blocked_rotation_on_next_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = log_path(directory.path());
+        let archive = path.with_file_name("runtime.log.1");
+        fs::write(&path, "history\n").unwrap();
+        fs::create_dir(&archive).unwrap();
+        let (writer, guard) = queue::start(RuntimeLogFile {
+            path: path.clone(),
+            rotation_bytes: 16,
+            backup_count: 1,
+        });
+        let health = guard.health();
+        assert!(health.is_available());
+        let subscriber = tracing_subscriber::registry().with(file_layer(writer.unwrap()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: RUNTIME_LOG_TARGET, "Rotation blocked");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while health.is_available() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!health.is_available());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "history\n");
+
+            fs::remove_dir(&archive).unwrap();
+            tracing::info!(target: RUNTIME_LOG_TARGET, "Rotation restored");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !health.is_available() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(health.is_available());
+        });
+        drop(guard);
+        assert!(fs::read_to_string(path)
+            .unwrap()
+            .contains("Rotation restored"));
+        assert_eq!(fs::read_to_string(archive).unwrap(), "history\n");
+        assert_eq!(health.dropped_records(), (1, 1));
+    }
 
     #[test]
     fn rotation_replaces_oldest_file_and_resets_evicted_cursors() {
         let directory = tempfile::tempdir().unwrap();
-        let writer = RuntimeLogWriter {
+        let writer = RuntimeLogFile {
             path: log_path(directory.path()),
             rotation_bytes: 12,
             backup_count: 2,

@@ -348,3 +348,94 @@ async fn audit_local_history_filters_and_pagination() {
         json!({"user":["ALICE","Bob"],"api_key_name":[],"model_id":[],"model_name":[],"client_ip":[]})
     );
 }
+
+#[tokio::test]
+async fn audit_search_keeps_stable_ties_and_python_slice_indices() {
+    let temp = tempdir().unwrap();
+    let log_dir = temp.path().join("logs");
+    fs::create_dir(&log_dir).unwrap();
+    fs::write(
+        log_dir.join("audit.log"),
+        concat!(
+            "{\"@timestamp\":\"2026-01-01\",\"user\":\"older\"}\n",
+            "{\"@timestamp\":\"2026-04-01\",\"user\":\"first tie\"}\n",
+            "{\"@timestamp\":\"2026-05-01\",\"user\":\"newest\"}\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        log_dir.join("audit.log.2025-01-01.1"),
+        concat!(
+            "{\"@timestamp\":\"2026-04-01\",\"user\":\"second tie\"}\n",
+            "{\"user\":\"undated\"}\n",
+        ),
+    )
+    .unwrap();
+    let (_, app) = app(&temp.path().join("home"), &log_dir, false);
+
+    for (page_from, size, expected) in [
+        (1, 2, vec!["first tie", "second tie"]),
+        (-3, 2, vec!["second tie", "older"]),
+        (0, -1, vec!["newest", "first tie", "second tie", "older"]),
+        (0, 0, vec![]),
+        (i64::MAX, i64::MAX, vec![]),
+    ] {
+        let (status, _, page) = call(
+            &app,
+            Method::GET,
+            &format!(
+                "/v1/audit/search?time_from=invalid&time_to=invalid&page_from={page_from}&size={size}"
+            ),
+            None,
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["total"], 5);
+        let users: Vec<_> = page["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["user"].as_str().unwrap())
+            .collect();
+        assert_eq!(users, expected, "{page_from}, {size}");
+    }
+}
+
+#[tokio::test]
+async fn audit_routes_keep_empty_fallback_for_an_unreadable_active_log() {
+    let temp = tempdir().unwrap();
+    let log_dir = temp.path().join("logs");
+    let active = log_dir.join("audit.log");
+    fs::create_dir_all(&active).unwrap();
+    fs::write(
+        log_dir.join("audit.log.2026-05-01.1"),
+        "{\"@timestamp\":\"2026-05-01\",\"user\":\"archive\"}\n",
+    )
+    .unwrap();
+    let (_, app) = app(&temp.path().join("home"), &log_dir, false);
+
+    let (status, _, search) = call(
+        &app,
+        Method::GET,
+        "/v1/audit/search?time_from=2026-05-01",
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(search, json!({"hits": [], "total": 0}));
+    let (status, _, filters) = call(
+        &app,
+        Method::GET,
+        "/v1/audit/filter-options?time_from=2026-05-01",
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        filters,
+        json!({"user":[],"api_key_name":[],"model_id":[],"model_name":[],"client_ip":[]})
+    );
+}
