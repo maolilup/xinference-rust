@@ -72,7 +72,8 @@ require.cache[require.resolve('next/navigation')]!.exports = {
   ...navigation,
   useRouter: () => ({ push: (path: string) => navigated.push(path) }),
 };
-// Keep the page/list integration real; engine launch and cache dialogs are unrelated.
+// Keep the page/list integration real and expose the model passed to the launch dialog.
+let launchInputs: { name: string; type: RequestModelType }[];
 for (const path of [
   './launch-dialog/launch-dialog',
   './cache-management.dialog',
@@ -84,10 +85,19 @@ for (const path of [
     id: filename,
     filename,
     loaded: true,
-    exports: { __esModule: true, default: () => null },
+    exports: {
+      __esModule: true,
+      default: ({ model, modelType }: { model?: { model_name: string }; modelType: RequestModelType }) => {
+        if (!model || path !== './launch-dialog/launch-dialog') return null;
+        launchInputs.push({ name: model.model_name, type: modelType });
+        return <div data-test-launch-type={modelType}>{model.model_name}</div>;
+      },
+    },
   } as NodeModule;
 }
 const LaunchModel = require('./index').default as typeof import('./index').default;
+const { setPendingLaunchModelTarget, peekPendingLaunchModelTarget, clearPendingLaunchModelTarget } =
+  require('./navigation-utils.mjs');
 let root: Root;
 let host: HTMLDivElement;
 let posts: { url: string; body: unknown }[];
@@ -106,6 +116,7 @@ beforeEach(() => {
   ready = true;
   posts = [];
   gets = [];
+  launchInputs = [];
   refreshed = [];
   navigated = [];
   successes = 0;
@@ -513,6 +524,61 @@ it('keeps featured badges off custom registrations', async () => {
   );
   assert.equal(host.querySelector('h3')?.textContent, 'custom');
   assert.ok(!host.textContent!.includes('launchModel.featuredModel'));
+});
+
+it('closes the audio launch form when navigating to the LLM catalog', async () => {
+  const audioModel = { model_name: 'CosyVoice2-0.5B', is_builtin: true };
+  catalog = [audioModel];
+  await act(async () =>
+    root.render(<LaunchModel routeType={ModelType.Audio} initialCustomType={ModelType.LLM} />)
+  );
+  const launch = [...host.querySelectorAll('button')].find(
+    (button) => button.textContent === 'launchModel.launch'
+  )!;
+  await act(async () => launch.click());
+  assert.deepEqual(launchInputs.at(-1), { name: audioModel.model_name, type: ModelType.Audio });
+
+  catalog = [{ model_name: 'gemma-4', is_builtin: true }];
+  await act(async () =>
+    root.render(<LaunchModel routeType={ModelType.LLM} initialCustomType={ModelType.LLM} />)
+  );
+  assert.deepEqual(
+    launchInputs.filter(({ type }) => type === ModelType.LLM),
+    [],
+    'an audio model must never reach the LLM launch form'
+  );
+  assert.equal(host.querySelector('[data-test-launch-type]'), null);
+  assert.match(host.textContent || '', /gemma-4/);
+
+  catalog = [audioModel];
+  await act(async () =>
+    root.render(<LaunchModel routeType={ModelType.Audio} initialCustomType={ModelType.LLM} />)
+  );
+  assert.equal(host.querySelector('[data-test-launch-type]'), null);
+});
+
+it('keeps a cached audio launch target pending until its own catalog opens', async () => {
+  const modelName = 'same-name';
+  catalog = [{ model_name: modelName, is_builtin: true }];
+  setPendingLaunchModelTarget(ModelType.Audio, modelName);
+  const target = peekPendingLaunchModelTarget();
+  try {
+    await act(async () =>
+      root.render(<LaunchModel key="llm" routeType={ModelType.LLM} initialCustomType={ModelType.LLM} />)
+    );
+    assert.deepEqual(launchInputs, []);
+    assert.equal(peekPendingLaunchModelTarget(), target);
+
+    await act(async () =>
+      root.render(
+        <LaunchModel key="audio" routeType={ModelType.Audio} initialCustomType={ModelType.LLM} />
+      )
+    );
+    assert.deepEqual(launchInputs.at(-1), { name: modelName, type: ModelType.Audio });
+    assert.equal(peekPendingLaunchModelTarget(), null);
+  } finally {
+    clearPendingLaunchModelTarget(target);
+  }
 });
 
 it('connects the catalog star to the current account favorites API', async () => {

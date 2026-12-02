@@ -44,6 +44,8 @@ interface LaunchModelProps {
   initialCustomType: RequestModelType;
 }
 
+const EMPTY_MODELS: CatalogModel[] = [];
+
 const LaunchModel = ({ routeType, initialCustomType }: LaunchModelProps) => {
   const { t } = useI18n();
   const { hasVirtualEnvList } = useMenuAuth();
@@ -51,13 +53,12 @@ const LaunchModel = ({ routeType, initialCustomType }: LaunchModelProps) => {
   const isCustomRoute = routeType === ModelType.Custom;
   const launchTargetRef = useRef(peekPendingLaunchModelTarget());
   const launchTarget = launchTargetRef.current;
-  const targetModelName = launchTarget?.modelName;
   const targetCustomType = launchTarget?.modelType
     ? getInitialCustomType(launchTarget.modelType)
     : initialCustomType;
   const [gpuAvailable, setGPUAvailable] = useState(-1);
   const [customType, setCustomType] = useState<RequestModelType>(targetCustomType);
-  const [models, setModels] = useState<CatalogModel[]>([]);
+  const [catalog, setCatalog] = useState<{ scope: string; models: CatalogModel[] }>();
   const modelRequestIdRef = useRef(0);
   const [virtualenvs, setVirtualenvs] = useState<VirtualEnv[]>([]);
   const [loading, setLoading] = useState(false);
@@ -75,10 +76,15 @@ const LaunchModel = ({ routeType, initialCustomType }: LaunchModelProps) => {
     toggle,
     importBrowserFavorites,
   } = useModelFavorites();
-  const [selectedModel, setSelectedModel] = useState<CatalogModel>();
+  const [selectedLaunch, setSelectedLaunch] = useState<{ scope: string; model: CatalogModel }>();
   const [deleteModel, setDeleteModel] = useState<CatalogModel>();
   const handledLaunchTargetRef = useRef('');
   const requestType = isCustomRoute ? customType : (routeType as RequestModelType);
+  const catalogScope = `${routeType}:${requestType}`;
+  const currentCatalogScope = useRef(catalogScope);
+  const models = catalog?.scope === catalogScope ? catalog.models : EMPTY_MODELS;
+  const selectedModel = selectedLaunch?.scope === catalogScope ? selectedLaunch.model : undefined;
+  const targetModelName = launchTarget?.modelType === requestType ? launchTarget.modelName : undefined;
   const showAbilityFilter = routeType !== ModelType.Custom;
   const showStatusFilter = !isCustomRoute;
 
@@ -111,10 +117,12 @@ const LaunchModel = ({ routeType, initialCustomType }: LaunchModelProps) => {
 
   const fetchModels = useCallback(
     async (nextType = requestType) => {
+      const scope = `${routeType}:${nextType}`;
+      if (scope !== currentCatalogScope.current) return;
       const requestId = ++modelRequestIdRef.current;
 
       setLoading(true);
-      setModels([]);
+      setCatalog(undefined);
 
       try {
         const endpointType = getLaunchModelEndpointType(nextType);
@@ -159,11 +167,11 @@ const LaunchModel = ({ routeType, initialCustomType }: LaunchModelProps) => {
             )
           : filteredList;
         if (requestId === modelRequestIdRef.current) {
-          setModels(normalizeModels(modelsWithDetails));
+          setCatalog({ scope, models: normalizeModels(modelsWithDetails) });
         }
       } catch {
         if (requestId === modelRequestIdRef.current) {
-          setModels([]);
+          setCatalog(undefined);
         }
       } finally {
         if (requestId === modelRequestIdRef.current) {
@@ -171,8 +179,13 @@ const LaunchModel = ({ routeType, initialCustomType }: LaunchModelProps) => {
         }
       }
     },
-    [isCustomRoute, requestType]
+    [isCustomRoute, requestType, routeType]
   );
+
+  useEffect(() => {
+    currentCatalogScope.current = catalogScope;
+    setSelectedLaunch(undefined);
+  }, [catalogScope]);
 
   useEffect(() => {
     setAbility('');
@@ -189,10 +202,10 @@ const LaunchModel = ({ routeType, initialCustomType }: LaunchModelProps) => {
   }, [isCustomRoute, routeType, targetCustomType]);
 
   useEffect(() => {
-    if (launchTarget) {
+    if (launchTarget && targetModelName) {
       clearPendingLaunchModelTarget(launchTarget);
     }
-  }, [launchTarget]);
+  }, [launchTarget, targetModelName]);
 
   useEffect(() => {
     fetDevices();
@@ -220,8 +233,8 @@ const LaunchModel = ({ routeType, initialCustomType }: LaunchModelProps) => {
     if (!targetModel) return;
 
     handledLaunchTargetRef.current = targetKey;
-    setSelectedModel(targetModel);
-  }, [loading, models, requestType, targetModelName]);
+    setSelectedLaunch({ scope: catalogScope, model: targetModel });
+  }, [catalogScope, loading, models, requestType, targetModelName]);
 
   const abilityOptions = useMemo(() => {
     const seen = new Set<string>();
@@ -407,7 +420,7 @@ const LaunchModel = ({ routeType, initialCustomType }: LaunchModelProps) => {
             size="sm"
             onClick={(event) => {
               event.stopPropagation();
-              setSelectedModel(model);
+              setSelectedLaunch({ scope: catalogScope, model });
             }}
           >
             <Rocket />
@@ -545,12 +558,17 @@ const LaunchModel = ({ routeType, initialCustomType }: LaunchModelProps) => {
         onConfirm={handleDeleteModel}
       />
       <LaunchDialog
+        key={catalogScope}
         model={selectedModel}
         modelType={requestType}
         gpuAvailable={gpuAvailable}
         allowDownloadOnly={!isCustomRoute}
         onCacheCompleted={() => fetchModels(requestType)}
-        onOpenChange={(open) => !open && setSelectedModel(undefined)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setSelectedLaunch((current) => (current === selectedLaunch ? undefined : current));
+          }
+        }}
       />
     </PageContainer>
   );
