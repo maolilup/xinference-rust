@@ -1,12 +1,15 @@
 use std::collections::{BTreeSet, HashMap};
+use std::io;
+use std::sync::Arc;
 
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeDelta, Utc};
-use serde_json::{json, Value};
+use axum::routing::get;
+use axum::{Extension, Json, Router};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::json;
 use unicase::UniCase;
 use xf_store::AuditLog;
 
@@ -14,8 +17,12 @@ use crate::app_state::SharedState;
 use crate::audit_middleware::is_valid_request_id;
 use crate::auth_guard::{require_auth, MaybePeerAddr};
 
-pub(crate) const SEARCH_PATH: &str = "/v1/audit/search";
-pub(crate) const FILTER_OPTIONS_PATH: &str = "/v1/audit/filter-options";
+mod page;
+
+use page::AuditPage;
+
+const SEARCH_PATH: &str = "/v1/audit/search";
+const FILTER_OPTIONS_PATH: &str = "/v1/audit/filter-options";
 const TEXT_FIELDS: [&str; 5] = [
     "user",
     "api_key_name",
@@ -32,8 +39,20 @@ const LEGACY_REQUEST_ID_PREFIX: &str = "xinf-";
 
 type RawQuery = Result<Query<HashMap<String, String>>, QueryRejection>;
 
-pub(crate) async fn search(
+pub(crate) fn router(state: &SharedState) -> Router<SharedState> {
+    let log = Arc::new(AuditLog::new(
+        &state.paths.log_dir,
+        state.paths.audit_log_config,
+    ));
+    Router::new()
+        .route(SEARCH_PATH, get(search))
+        .route(FILTER_OPTIONS_PATH, get(filter_options))
+        .layer(Extension(log))
+}
+
+async fn search(
     State(state): State<SharedState>,
+    Extension(log): Extension<Arc<AuditLog>>,
     peer: MaybePeerAddr,
     headers: HeaderMap,
     query: RawQuery,
@@ -81,8 +100,7 @@ pub(crate) async fn search(
             .into_response();
     };
 
-    let log = AuditLog::new(&state.paths.log_dir, state.paths.audit_log_config);
-    tokio::task::spawn_blocking(move || {
+    let (hits, total) = read_audit(move || {
         let time = TimeRange::from_query(&query);
         let text = TEXT_FIELDS.map(|field| {
             query
@@ -100,41 +118,36 @@ pub(crate) async fn search(
                 .map(str::to_lowercase)
                 .collect::<Vec<_>>()
         });
-        let mut results = Vec::new();
-        log.visit(|entry| {
-            if time.matches(&entry)
-                && TEXT_FIELDS.iter().zip(&text).all(|(&field, needle)| {
-                    needle.is_empty()
-                        || entry[field]
-                            .as_str()
-                            .is_some_and(|stored| stored.to_lowercase().contains(needle))
-                })
-                && ENUM_FIELDS.iter().zip(&enums).all(|(&field, choices)| {
-                    choices.is_empty()
-                        || entry[field]
-                            .as_str()
-                            .is_some_and(|stored| choices.contains(&stored.to_lowercase()))
-                })
-                && (request_id.is_empty()
-                    || entry["request_id"].as_str().is_some_and(|stored| {
-                        request_id.iter().any(|candidate| candidate == stored)
-                    }))
+        let mut page = AuditPage::new(page_from, size);
+        log.visit_in_time_range(time.from, time.to, |entry| {
+            if TEXT_FIELDS.iter().zip(&text).all(|(&field, needle)| {
+                needle.is_empty()
+                    || entry[field]
+                        .as_str()
+                        .is_some_and(|stored| stored.to_lowercase().contains(needle))
+            }) && ENUM_FIELDS.iter().zip(&enums).all(|(&field, choices)| {
+                choices.is_empty()
+                    || entry[field]
+                        .as_str()
+                        .is_some_and(|stored| choices.contains(&stored.to_lowercase()))
+            }) && (request_id.is_empty()
+                || entry["request_id"]
+                    .as_str()
+                    .is_some_and(|stored| request_id.iter().any(|candidate| candidate == stored)))
             {
-                results.push(entry);
+                page.push(entry);
             }
-        });
-        results.sort_by(|a, b| b["@timestamp"].as_str().cmp(&a["@timestamp"].as_str()));
-        let total = results.len();
-        let from = slice_index(page_from, total);
-        let end = slice_index(page_from.saturating_add(size), total).max(from);
-        Json(json!({"hits": &results[from..end], "total": total})).into_response()
+        })?;
+        Ok(page.finish())
     })
     .await
-    .unwrap_or_else(|_| Json(json!({"hits": [], "total": 0})).into_response())
+    .unwrap_or_default();
+    Json(json!({"hits": hits, "total": total})).into_response()
 }
 
-pub(crate) async fn filter_options(
+async fn filter_options(
     State(state): State<SharedState>,
+    Extension(log): Extension<Arc<AuditLog>>,
     peer: MaybePeerAddr,
     headers: HeaderMap,
     query: RawQuery,
@@ -153,14 +166,10 @@ pub(crate) async fn filter_options(
         Ok(Query(query)) => query,
         Err(error) => return error.into_response(),
     };
-    let log = AuditLog::new(&state.paths.log_dir, state.paths.audit_log_config);
-    let options = tokio::task::spawn_blocking(move || {
+    let options = read_audit(move || {
         let time = TimeRange::from_query(&query);
         let mut options = TEXT_FIELDS.map(|_| BTreeSet::new());
-        log.visit(|entry| {
-            if !time.matches(&entry) {
-                return;
-            }
+        log.visit_in_time_range(time.from, time.to, |entry| {
             for (field, options) in TEXT_FIELDS.iter().zip(&mut options) {
                 let value = &entry[field];
                 if value.is_null() {
@@ -177,16 +186,16 @@ pub(crate) async fn filter_options(
                     }
                 }
             }
-        });
-        options.map(|values| {
+        })?;
+        Ok(options.map(|values| {
             values
                 .into_iter()
                 .map(|(_, original)| original)
                 .collect::<Vec<_>>()
-        })
+        }))
     })
     .await
-    .unwrap_or_else(|_| TEXT_FIELDS.map(|_| Vec::new()));
+    .unwrap_or_default();
     Json(
         TEXT_FIELDS
             .into_iter()
@@ -194,6 +203,25 @@ pub(crate) async fn filter_options(
             .collect::<HashMap<_, _>>(),
     )
     .into_response()
+}
+
+async fn read_audit<T: Send + 'static>(
+    read: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Option<T> {
+    match tokio::task::spawn_blocking(read).await {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(error)) => {
+            tracing::warn!(error_kind = ?error.kind(), "Failed to read local audit log");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(
+                panicked = error.is_panic(),
+                "Audit reader task did not finish"
+            );
+            None
+        }
+    }
 }
 
 struct TimeRange {
@@ -216,16 +244,6 @@ impl TimeRange {
                 now,
             ),
         }
-    }
-
-    fn matches(&self, entry: &Value) -> bool {
-        (self.from.is_none() && self.to.is_none())
-            || entry["@timestamp"]
-                .as_str()
-                .and_then(iso_time)
-                .is_some_and(|time| {
-                    self.from.is_none_or(|from| time >= from) && self.to.is_none_or(|to| time <= to)
-                })
     }
 }
 
@@ -251,25 +269,7 @@ fn parse_time(expr: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     if !expr.is_empty() && expr.bytes().all(|byte| byte.is_ascii_digit()) {
         return DateTime::from_timestamp_millis(expr.parse().ok()?);
     }
-    iso_time(expr)
-}
-
-fn iso_time(expr: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(expr)
-        .ok()
-        .map(|time| time.to_utc())
-        .or_else(|| {
-            NaiveDateTime::parse_from_str(expr, "%Y-%m-%dT%H:%M:%S%.f")
-                .or_else(|_| NaiveDateTime::parse_from_str(expr, "%Y-%m-%d %H:%M:%S%.f"))
-                .ok()
-                .map(|time| time.and_utc())
-        })
-        .or_else(|| {
-            NaiveDate::parse_from_str(expr, "%Y-%m-%d")
-                .ok()?
-                .and_hms_opt(0, 0, 0)
-                .map(|time| time.and_utc())
-        })
+    AuditLog::parse_timestamp(expr)
 }
 
 fn request_ids(value: &str) -> Option<Vec<String>> {
@@ -302,12 +302,4 @@ fn request_ids(value: &str) -> Option<Vec<String>> {
         }
     }
     Some(ids)
-}
-
-fn slice_index(index: i64, len: usize) -> usize {
-    if index < 0 {
-        len.saturating_sub(usize::try_from(index.unsigned_abs()).unwrap_or(usize::MAX))
-    } else {
-        len.min(usize::try_from(index).unwrap_or(usize::MAX))
-    }
 }

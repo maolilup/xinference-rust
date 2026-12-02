@@ -367,24 +367,8 @@ fn write_histogram(
 }
 
 pub fn extract_usage_tokens(val: &Value) -> (u64, u64) {
-    let usage = val
-        .get("usage")
-        .or_else(|| val.get("message").and_then(|m| m.get("usage")))
-        .or_else(|| val.get("response").and_then(|r| r.get("usage")));
-    let Some(u) = usage.and_then(Value::as_object) else {
-        return (0, 0);
-    };
-    let input = u
-        .get("prompt_tokens")
-        .or_else(|| u.get("input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output = u
-        .get("completion_tokens")
-        .or_else(|| u.get("output_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    (input, output)
+    let (input, output) = xf_runtime::inference_usage_tokens(val);
+    (input.unwrap_or(0), output.unwrap_or(0))
 }
 
 pub struct RequestMetricGuard {

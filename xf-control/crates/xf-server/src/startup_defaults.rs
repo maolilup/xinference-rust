@@ -86,7 +86,7 @@ pub fn enrich_abi_config_from_venv(abi_config: &mut AbiBaseConfig, fallback_venv
     let Ok(resolved) = ResolvedVenv::resolve(venv, abi_config, false) else {
         return;
     };
-    let site_packages = venv_site_packages(venv);
+    let site_packages = venv_site_packages(&resolved.venv_root);
     if site_packages.is_dir() {
         abi_config
             .abi_site_packages
@@ -270,6 +270,24 @@ mod tests {
             fs::create_dir_all(&dist).unwrap();
             fs::write(dist.join("index.html"), b"<html></html>").unwrap();
         }
+    }
+
+    #[test]
+    fn resolves_relative_fallback_and_configured_abi_paths_before_child_chdir() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let venv = PathBuf::from(directory.path().file_name().unwrap()).join("venv");
+        make_mock_venv(&venv, "3.12", true);
+        let site_packages = venv_site_packages(&venv);
+        let mut config = AbiBaseConfig::from_env(PathBuf::new());
+        config.abi_site_packages.clear();
+        enrich_abi_config_from_venv(&mut config, Some(&venv));
+        let expected = std::path::absolute(&site_packages).unwrap();
+        assert_eq!(config.base_paths_for_abi("3.12"), Some([expected.clone()].as_slice()));
+
+        let config = config.with_abi_base("3.12", vec![site_packages]);
+        let resolved = ResolvedVenv::resolve(&venv, &config, true).unwrap();
+        assert!(resolved.python_executable.is_absolute());
+        assert_eq!(resolved.abi_base_paths, [expected]);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use xf_protocol::{
 };
 
 use crate::dual_channel_session::{DualChannelSession, ReplicaStartOptions, RuntimeError};
+use crate::worker_progress::InferenceProgress;
 
 /// Stream event demultiplexed from the data channel for a specific `request_seq`.
 #[derive(Debug, Clone)]
@@ -117,6 +118,7 @@ pub struct MultiplexedStream {
     cancel_lane: Arc<ControlCancelLane>,
     demux: Arc<Mutex<DemuxState>>,
     finished: bool,
+    inference_progress: Option<InferenceProgress>,
 }
 
 impl MultiplexedStream {
@@ -125,8 +127,7 @@ impl MultiplexedStream {
     }
 
     pub async fn next_event(&mut self) -> Option<StreamEvent> {
-        let ev = self.rx.recv().await;
-        match ev {
+        let event = match self.rx.recv().await {
             Some(event) => {
                 if matches!(
                     event,
@@ -142,27 +143,36 @@ impl MultiplexedStream {
                 self.finished = true;
                 if self.overflowed.load(Ordering::SeqCst) && !self.overflow_reported {
                     self.overflow_reported = true;
-                    return Some(StreamEvent::Error {
+                    Some(StreamEvent::Error {
                         code: "slow_consumer_overflow".to_string(),
                         message: format!(
                             "Stream request_seq={} exceeded bounded receive queue and was evicted to protect sibling requests",
                             self.request_seq
                         ),
-                    });
+                    })
+                } else {
+                    None
                 }
-                None
             }
+        };
+        if let Some(progress) = &mut self.inference_progress {
+            progress.observe(event.as_ref());
         }
+        event
     }
 
     pub async fn next_event_timeout(
         &mut self,
         wait: Duration,
     ) -> Result<Option<StreamEvent>, RuntimeError> {
-        let ev = timeout(wait, self.next_event())
-            .await
-            .map_err(|_| RuntimeError::Timeout("data_frame"))?;
-        Ok(ev)
+        timeout(wait, self.next_event()).await.map_err(|_| self.data_timeout())
+    }
+
+    pub(crate) fn data_timeout(&mut self) -> RuntimeError {
+        if let Some(progress) = &mut self.inference_progress {
+            progress.finish("timed_out");
+        }
+        RuntimeError::Timeout("data_frame")
     }
 
     /// Explicitly mark finished without sending a drop-cancel (e.g., caller already sent CANCEL).
@@ -523,6 +533,34 @@ impl MultiplexedSession {
         self.commit_invoke_with_permit(permit, None, method, params)
     }
 
+    pub async fn invoke_inference_stream(
+        &self,
+        model_uid: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<MultiplexedStream, RuntimeError> {
+        let mut stream = self.invoke_stream(method, params).await?;
+        self.track_inference(&mut stream, model_uid, method, false);
+        Ok(stream)
+    }
+
+    pub(crate) fn track_inference(
+        &self,
+        stream: &mut MultiplexedStream,
+        model_uid: &str,
+        method: &str,
+        reports_steps: bool,
+    ) {
+        stream.inference_progress = Some(InferenceProgress::start(
+            model_uid,
+            self.runtime_id(),
+            method,
+            self.generation(),
+            stream.request_seq(),
+            reports_steps,
+        ));
+    }
+
     pub async fn invoke_stream_with_seq(
         &self,
         request_seq: u64,
@@ -586,6 +624,7 @@ impl MultiplexedSession {
             cancel_lane: self.cancel_lane.clone(),
             demux: self.demux.clone(),
             finished: false,
+            inference_progress: None,
         })
     }
 
@@ -606,6 +645,17 @@ impl MultiplexedSession {
         wait: Duration,
     ) -> Result<Value, RuntimeError> {
         self.invoke_unary_reporting(method, params, wait, |_| {}).await
+    }
+
+    pub async fn invoke_inference_unary(
+        &self,
+        model_uid: &str,
+        method: &str,
+        params: Value,
+        wait: Duration,
+    ) -> Result<Value, RuntimeError> {
+        let stream = self.invoke_inference_stream(model_uid, method, params).await?;
+        self.drain_unary_stream(stream, wait, |_| {}).await
     }
 
     pub(crate) async fn invoke_unary_reporting(
@@ -642,7 +692,7 @@ impl MultiplexedSession {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(RuntimeError::Timeout("data_frame"));
+                return Err(stream.data_timeout());
             }
             match stream.next_event_timeout(remaining).await? {
                 Some(StreamEvent::ChunkJson(chunk)) => report(&chunk),
@@ -820,6 +870,7 @@ mod tests {
                 cancel_lane: lane.clone(),
                 demux: demux.clone(),
                 finished: false,
+                inference_progress: None,
             };
             drop(stream);
         }

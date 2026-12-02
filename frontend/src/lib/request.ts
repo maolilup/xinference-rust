@@ -136,11 +136,24 @@ requestInstance.interceptors.response.use(
       }
     }
 
+    let errorData = response.data;
+    if (
+      typeof Blob !== 'undefined' &&
+      errorData instanceof Blob &&
+      /(?:\/|\+)json(?:\s*;|$)/i.test(errorData.type)
+    ) {
+      try {
+        errorData = JSON.parse(await errorData.text());
+      } catch {
+        // Keep the original HTTP error when the server sends malformed JSON.
+      }
+    }
+
     const errorMessage =
       originalRequest?.errorMessages?.[status] ||
-      response.data?.detail ||
-      response.data?.message ||
-      response.data?.msg ||
+      errorData?.detail ||
+      errorData?.message ||
+      errorData?.msg ||
       error.message ||
       'Unknown error';
 
@@ -148,9 +161,9 @@ requestInstance.interceptors.response.use(
       // Keep compatibility with servers that predate the machine-readable header.
       const banCode =
         response.headers?.['x-xinference-error-code'] ||
-        (response.data?.detail === 'Too many failed attempts. IP temporarily banned.'
+        (errorData?.detail === 'Too many failed attempts. IP temporarily banned.'
           ? 'ip_banned'
-          : response.data?.detail === 'Too many failed attempts for this key.'
+          : errorData?.detail === 'Too many failed attempts for this key.'
             ? 'key_banned'
             : undefined);
       if (banCode === 'ip_banned' || banCode === 'key_banned') {

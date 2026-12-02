@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -8,7 +8,9 @@ use thiserror::Error;
 use xf_store::DownloadTaskRecord;
 
 mod cache_index;
-use cache_index::{cache_row, cache_version_directory, dir_size_bytes, DownloadIndex};
+use cache_index::{
+    cache_row, cache_version_directory, dir_size_bytes, inspect_ready_cache, DownloadIndex,
+};
 
 const MAX_RUNTIME_LOG_BYTES: usize = 256 * 1024;
 
@@ -200,6 +202,41 @@ impl MaintenanceService {
                 .cmp(&b.get("model_name").and_then(|v| v.as_str()))
         });
         items
+    }
+
+    /// Finds complete copies of the requested cache directories in either root.
+    /// Catalog callers only need readiness and can skip calculating inventory sizes.
+    pub fn ready_cache_paths(
+        &self,
+        directories: &HashSet<String>,
+        downloads: Option<&[DownloadTaskRecord]>,
+    ) -> HashMap<String, Vec<PathBuf>> {
+        let mut ready: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        if directories.is_empty() {
+            return ready;
+        }
+        let downloads = downloads.map(DownloadIndex::new);
+        let roots = downloads
+            .iter()
+            .map(|index| (&self.writable_cache_root, Some(index)))
+            .chain(self.readonly_cache_root.iter().map(|root| (root, None)));
+        for (root, tasks) in roots {
+            let Ok(entries) = fs::read_dir(root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str().filter(|name| directories.contains(*name)) else {
+                    continue;
+                };
+                let path = entry.path();
+                let task = tasks.and_then(|index| index.get(name));
+                if path.is_dir() && inspect_ready_cache(&path, name, task, false).is_some() {
+                    ready.entry(name.to_owned()).or_default().push(path);
+                }
+            }
+        }
+        ready
     }
 
     pub fn list_model_files(&self, model_version: &str) -> Result<Vec<String>, MaintenanceError> {

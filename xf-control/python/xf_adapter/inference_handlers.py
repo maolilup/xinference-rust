@@ -282,6 +282,12 @@ def dispatch_real_inference(
         speed = float(params.get("speed", 1.0))
         stream = bool(params.get("stream", False))
         kwargs = dict(params.get("kwargs") or {})
+        seed = kwargs.get("seed")
+        if isinstance(seed, int) and seed == -1:
+            from xinference.model.utils import resolve_media_seed
+
+            # Some v4.2.0 speech engines pass the seed directly to NumPy.
+            kwargs["seed"] = resolve_media_seed(seed)
         if params.get("prompt_speech_base64"):
             kwargs["prompt_speech"] = base64.b64decode(params["prompt_speech_base64"])
         if params.get("prompt_latent_base64"):

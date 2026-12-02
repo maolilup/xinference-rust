@@ -9,12 +9,17 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List
 
 from .bootstrap_env import initialize_venv_and_abi
+from .launch_download_progress import report_model_downloads
+from .launch_diagnostic import hub_launch_error
+from .worker_diagnostics import classify_failure, report
+
+_MAX_ACTIVE_PROGRESS = 0.99
 
 
 def _update_db(
@@ -150,7 +155,7 @@ def _run_local_mirror_transfer(
                 _update_db(
                     db_path,
                     cache_uid,
-                    progress=min(0.99, frac) if completed_bytes < total_bytes else 1.0,
+                    progress=min(_MAX_ACTIVE_PROGRESS, frac),
                     download_files=file_entries,
                 )
                 if chunk_delay_ms > 0:
@@ -160,12 +165,6 @@ def _run_local_mirror_transfer(
             raise OSError(f"Mirror file `{rel}` changed during download")
         os.replace(part, dst)
 
-    _update_db(
-        db_path,
-        cache_uid,
-        progress=1.0,
-        download_files=file_entries,
-    )
     info = {
         "model_version": model_version,
         "model_file_location": str(target_dir),
@@ -272,17 +271,32 @@ def _run_v420_real_download(
     cm, family = resolve_v420_cache_manager(task)
     cache_uid = str(task["cache_uid"])
     _update_db(db_path, cache_uid, model_version=Path(cm.get_cache_dir()).name)
-    model_path = cm.cache()
+
+    def report(snapshot: dict[str, Any]) -> None:
+        if snapshot["stage"] != "downloading":
+            return
+        try:
+            _update_db(
+                db_path,
+                cache_uid,
+                progress=snapshot["progress"],
+                download_files=snapshot["download_files"],
+            )
+        except sqlite3.OperationalError:
+            # A busy store can skip a sample. The next snapshot covers the latest byte counts.
+            pass
+
+    with report_model_downloads(threading.Event(), report):
+        model_path = cm.cache()
     info = family.to_version_info()
     # The cache may have been satisfied by the server's read-only cache tier.
     for entry in info if isinstance(info, list) else [info]:
         entry["model_file_location"] = model_path
         entry["cache_status"] = True
-    _update_db(db_path, cache_uid, progress=1.0)
     return info
 
 
-def main() -> int:
+def _download() -> int:
     initialize_venv_and_abi()
     task_path = os.environ.get("XF_DOWNLOAD_TASK_JSON", "").strip()
     db_path = os.environ.get("XF_DOWNLOAD_DB_PATH", "").strip()
@@ -292,7 +306,7 @@ def main() -> int:
     resuming_hold_ms = max(0, int(os.environ.get("XF_DOWNLOAD_RESUMING_HOLD_MS", "0")))
 
     if not task_path or not cache_root_str:
-        sys.stderr.write("Missing XF_DOWNLOAD_TASK_JSON or XF_DOWNLOAD_CACHE_ROOT\n")
+        report("download", "failed", "configuration")
         return 2
 
     with open(task_path, "r", encoding="utf-8") as f:
@@ -318,8 +332,20 @@ def main() -> int:
         _update_db(db_path, cache_uid, error=err_msg)
         status = 400 if isinstance(exc, ValueError) else 503 if isinstance(exc, RuntimeError) else 500
         result_path.write_text(json.dumps({"status": status, "detail": str(exc)}), encoding="utf-8")
-        sys.stderr.write(f"download_worker failed: {err_msg}\n")
+        report("download", "failed", hub_launch_error(exc) or classify_failure(exc))
         return 1
+
+
+def main() -> int:
+    report("download", "started")
+    try:
+        status = _download()
+    except Exception as exc:
+        report("download", "failed", classify_failure(exc))
+        return 1
+    if status == 0:
+        report("download", "succeeded")
+    return status
 
 
 if __name__ == "__main__":

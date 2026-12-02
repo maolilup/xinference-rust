@@ -13,12 +13,12 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 from .bootstrap_env import initialize_venv_and_abi
 from .model_engine import _ensure_builtin_registered, _install_lazy_model_pkg_shim
+from .worker_diagnostics import classify_failure, report
 
 _PROTECTED_ABI_PKGS = frozenset({"torch", "torchvision"})
 _UV_SOURCE_ENV = (
@@ -103,6 +103,19 @@ def _detect_cuda_version() -> Optional[str]:
     return None
 
 
+def _resolve_image_engine(payload: Dict[str, Any]) -> str:
+    from xinference.model.image.core import resolve_image_model_engine  # type: ignore
+
+    requested = payload.get("model_engine") or None
+    return resolve_image_model_engine(
+        payload["model_name"],
+        requested,
+        payload.get("model_format"),
+        payload.get("gguf_quantization"),
+        payload.get("gguf_model_path"),
+    ) or requested or "diffusers"
+
+
 def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], List[str], List[str], List[str]]:
     """Return `(install_specs, exclude_pkgs, constraint_specs, source_options)`."""
     from xinference.core.utils import filter_virtualenv_packages_by_markers  # type: ignore
@@ -119,6 +132,8 @@ def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], Lis
     model_engine = payload.get("model_engine")
     model_format = payload.get("model_format")
     family = _resolve_model_family(payload)
+    if str(payload.get("model_type", "")).lower() == "image":
+        model_engine = _resolve_image_engine(payload)
 
     raw_packages: List[str] = list(
         get_engine_model_format_virtualenv_packages(model_engine, model_format)
@@ -198,10 +213,18 @@ def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], Lis
 
 
 def _run_uv(command: List[str], operation: str) -> None:
-    result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace")
+    report(operation, "started")
+    try:
+        # Rust owns both pipes and drains them as uv runs. Keep its output out of
+        # Python exceptions, and never accumulate a complete uv transcript in memory.
+        result = subprocess.run(command)
+    except OSError:
+        report(operation, "failed", "uv_start")
+        raise RuntimeError(f"{operation} could not start") from None
     if result.returncode:
-        detail = (result.stderr or result.stdout).strip()
-        raise RuntimeError(f"{operation} failed (rc={result.returncode}): {detail}")
+        report(operation, "failed", "uv_exit", result.returncode)
+        raise RuntimeError(f"{operation} failed (rc={result.returncode})")
+    report(operation, "succeeded", exit_code=0)
 
 
 def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -219,7 +242,7 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
     try:
         _run_uv(
             [uv_bin, "venv", "--python", base_python, target_dir],
-            "uv venv",
+            "uv_venv",
         )
         created = True
         venv_python = os.path.join(target_dir, "Scripts", "python.exe")
@@ -246,7 +269,7 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
                     cmd.extend(["--constraints", c_file])
                 cmd.extend(source_options)
                 cmd.extend(install_specs)
-                _run_uv(cmd, "uv pip install")
+                _run_uv(cmd, "uv_install")
 
         sp = os.path.join(target_dir, "Lib", "site-packages")
         if os.path.isdir(sp):
@@ -278,17 +301,25 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Provision isolated v4 model virtualenv")
     parser.add_argument("--payload-json", required=True)
+    parser.add_argument("--resolve-image-engine", action="store_true")
     args = parser.parse_args()
 
-    initialize_venv_and_abi()
-    _install_lazy_model_pkg_shim()
-    payload = json.loads(args.payload_json)
+    stage = "image_engine" if args.resolve_image_engine else "venv_provision"
+    report(stage, "started")
     try:
-        res = _provision(payload)
+        initialize_venv_and_abi()
+        _install_lazy_model_pkg_shim()
+        payload = json.loads(args.payload_json)
+        if args.resolve_image_engine:
+            _ensure_builtin_registered("image", model_name=payload["model_name"])
+            res = {"model_engine": _resolve_image_engine(payload)}
+        else:
+            res = _provision(payload)
         print(json.dumps(res, ensure_ascii=False), flush=True)
+        report(stage, "succeeded")
         return 0
     except Exception as exc:
-        print(json.dumps({"status": "error", "error": str(exc)}), file=sys.stderr, flush=True)
+        report(stage, "failed", classify_failure(exc))
         return 1
 
 

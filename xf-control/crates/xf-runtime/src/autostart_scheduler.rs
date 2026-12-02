@@ -223,7 +223,7 @@ impl AutostartScheduler {
                     st.message = None;
                 }
                 Err(err) => {
-                    tracing::warn!("Autostart launch failed for `{uid}`: {err}");
+                    tracing::warn!(model_uid = ?uid, error_kind = err.diagnostic_kind(), "Autostart launch failed");
                     let err_str = err.to_string();
                     let reached_limit = {
                         let mut guard = self.states.lock().unwrap();

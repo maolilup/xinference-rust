@@ -472,6 +472,13 @@ export function transformFormToFetch(values: FormValues) {
     delete nextValues.context_length;
   }
 
+  if (typeof nextValues.replica === 'string' && /^[1-9]\d*$/.test(nextValues.replica)) {
+    const replica = Number(nextValues.replica);
+    if (Number.isSafeInteger(replica)) {
+      nextValues.replica = replica;
+    }
+  }
+
   if (!['vllm', 'sglang'].includes(toOptionValue(values.model_engine).toLowerCase())) {
     delete nextValues.enable_weight_cache;
   }

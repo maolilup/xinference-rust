@@ -175,7 +175,8 @@ pub(crate) async fn record_audit(
     if !state.auth.config().auth_enabled
         || SKIPPED_PATHS.iter().any(|path| endpoint.starts_with(path))
     {
-        let mut response = next.run(request).await;
+        let mut response =
+            xf_runtime::with_inference_request_id(&request_id, next.run(request)).await;
         add_request_id(&mut response, &request_id);
         return response;
     }
@@ -185,7 +186,8 @@ pub(crate) async fn record_audit(
     let started = Instant::now();
     let (mut response, audit) = AUDIT_CONTEXT
         .scope(RefCell::new(RequestAudit::default()), async {
-            let response = next.run(request).await;
+            let response =
+                xf_runtime::with_inference_request_id(&request_id, next.run(request)).await;
             (response, AUDIT_CONTEXT.with(RefCell::take))
         })
         .await;

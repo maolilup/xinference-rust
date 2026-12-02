@@ -7,11 +7,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use xf_config::AbiBaseConfig;
-use xf_process::ResolvedVenv;
+use xf_process::{RawProcessSpawn, ResolvedVenv};
 
 use crate::replica_supervisor::{validate_path_segment, LaunchModelRequest, SupervisorError};
+use crate::worker_diagnostics::WorkerDiagnostics;
 
 const PROVISION_TIMEOUT: Duration = Duration::from_secs(600);
+const PROVISION_JOB_REAP_TIMEOUT_MS: u64 = 5_000;
+const IMAGE_ENGINE_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) fn resolve_configured_venv(
     path: &Path,
@@ -170,6 +173,46 @@ impl VenvProvisioner {
             .join(python_version))
     }
 
+    pub(super) async fn resolve_image_engine(
+        &self,
+        request: &LaunchModelRequest,
+        xinference_home: &Path,
+    ) -> Result<Option<String>, SupervisorError> {
+        let Ok(base) = self.resolve_base_python() else {
+            return Ok(None);
+        };
+        let payload = json!({
+            "model_name": request.model_name,
+            "model_format": request.model_format,
+            "gguf_quantization": request.extra_kwargs.get("gguf_quantization"),
+            "gguf_model_path": request.extra_kwargs.get("gguf_model_path"),
+        }).to_string();
+        let mut cmd = tokio::process::Command::new(&base.python_exe);
+        cmd.args(["-S", "-B", "-m", "xf_adapter.venv_provisioner", "--resolve-image-engine", "--payload-json", &payload]);
+        cmd.env("PYTHONPATH", &self.abi_config.adapter_python_dir);
+        if let Ok(paths) = AbiBaseConfig::join_abi_paths(&base.abi_base_paths) {
+            cmd.env("XF_ABI_SITE_PACKAGES", paths);
+        }
+        cmd.env("XINFERENCE_HOME", xinference_home)
+            .envs(self.abi_config.model_environment())
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+        let unavailable = || SupervisorError::ServiceUnavailable("Could not resolve the default image engine".into());
+        let output = tokio::time::timeout(IMAGE_ENGINE_RESOLUTION_TIMEOUT, cmd.output())
+            .await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
+        if !output.status.success() {
+            return Err(unavailable());
+        }
+        let response: Value = serde_json::from_slice(&output.stdout).map_err(|_| unavailable())?;
+        let engine = response["model_engine"].as_str().ok_or_else(unavailable)?;
+        validate_path_segment("model_engine", engine)?;
+        Ok(Some(engine.to_owned()))
+    }
+
     pub async fn provision_model_venv(
         &self,
         req: &LaunchModelRequest,
@@ -233,6 +276,8 @@ impl VenvProvisioner {
             "model_format": req.model_format,
             "model_size_in_billions": req.model_size_in_billions,
             "quantization": req.quantization,
+            "gguf_quantization": req.extra_kwargs.get("gguf_quantization"),
+            "gguf_model_path": req.extra_kwargs.get("gguf_model_path"),
             "download_hub": req.download_hub,
             "model_path": req.model_path,
             "target_dir": target_dir.to_string_lossy(),
@@ -244,64 +289,57 @@ impl VenvProvisioner {
             "find_links": req.extra_kwargs.get("virtual_env_find_links").cloned().unwrap_or(Value::Null),
         });
 
-        let mut cmd = Command::new(&base.python_exe);
-        cmd.args([
-            "-S",
-            "-B",
-            "-m",
-            "xf_adapter.venv_provisioner",
-            "--payload-json",
-            &payload.to_string(),
-        ]);
-        cmd.env("PYTHONPATH", &self.abi_config.adapter_python_dir);
+        let mut env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+        env.insert("PYTHONPATH".into(), self.abi_config.adapter_python_dir.to_string_lossy().into_owned());
         if let Ok(abi_joined) = AbiBaseConfig::join_abi_paths(&base.abi_base_paths) {
-            cmd.env("XF_ABI_SITE_PACKAGES", abi_joined);
+            env.insert("XF_ABI_SITE_PACKAGES".into(), abi_joined);
         }
-        cmd.env("XINFERENCE_HOME", xinference_home);
-        cmd.envs(self.abi_config.model_environment());
-        cmd.env("XINFERENCE_CACHE_DIR", cache_parent);
-        cmd.env("PYTHONUNBUFFERED", "1");
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::null());
-        cmd.stderr(Stdio::inherit());
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = cmd.spawn().map_err(|e| {
-            tracing::warn!(python = %base.python_exe.display(), error = %e, "Could not start virtualenv provisioner");
+        env.insert("XINFERENCE_HOME".into(), xinference_home.to_string_lossy().into_owned());
+        env.extend(self.abi_config.model_environment().map(|(key, path)| {
+            (key.to_owned(), path.to_string_lossy().into_owned())
+        }));
+        env.insert("XINFERENCE_CACHE_DIR".into(), cache_parent.to_string_lossy().into_owned());
+        env.insert("PYTHONUNBUFFERED".into(), "1".into());
+        let spec = RawProcessSpawn {
+            executable: base.python_exe,
+            args: vec![
+                "-S".into(), "-B".into(), "-m".into(), "xf_adapter.venv_provisioner".into(),
+                "--payload-json".into(), payload.to_string(),
+            ],
+            current_dir: None,
+            env,
+        };
+        let diagnostics = WorkerDiagnostics::new("venv_provisioner", &req.model_name, None);
+        let child = diagnostics.spawn(&spec).map_err(|_| {
             SupervisorError::BadRequest("Could not start the server's virtualenv provisioner".into())
         })?;
 
+        let reap = || {
+            let _ = child.shutdown_and_wait_job_empty(0, PROVISION_JOB_REAP_TIMEOUT_MS);
+            let _ = std::fs::remove_dir_all(&target_dir);
+        };
         let started = Instant::now();
-        let status = loop {
+        let exit_code = loop {
             if cancel_flag.load(Ordering::SeqCst) {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_dir_all(&target_dir);
+                diagnostics.event("venv_provision", "cancelled", "none", None);
+                reap();
                 return Err(SupervisorError::Cancelled(req.model_name.clone()));
             }
             if started.elapsed() > PROVISION_TIMEOUT {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_dir_all(&target_dir);
+                diagnostics.event("venv_provision", "failed", "timeout", None);
+                reap();
                 return Err(SupervisorError::BadRequest(format!(
                     "Timed out auto-creating virtualenv for `{}` after {}s",
                     req.model_name,
                     PROVISION_TIMEOUT.as_secs()
                 )));
             }
-            match child.try_wait() {
+            match child.try_exit_code() {
                 Ok(Some(st)) => break st,
                 Ok(None) => tokio::time::sleep(Duration::from_millis(100)).await,
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = std::fs::remove_dir_all(&target_dir);
+                    diagnostics.event("venv_provision", "failed", "process_wait", None);
+                    reap();
                     return Err(SupervisorError::BadRequest(format!(
                         "Error waiting for venv provisioner for `{}`: {e}",
                         req.model_name
@@ -310,12 +348,12 @@ impl VenvProvisioner {
             }
         };
 
-        if !status.success() {
-            let _ = std::fs::remove_dir_all(&target_dir);
+        if exit_code != 0 {
+            reap();
             return Err(SupervisorError::BadRequest(format!(
                 "Auto-creating virtualenv for `{}` failed (exit {})",
                 req.model_name,
-                status.code().unwrap_or(-1)
+                exit_code as i32
             )));
         }
 

@@ -183,7 +183,7 @@ pub async fn create_chat_completion(
         .metrics
         .begin_request(model_uid, &meta, stream);
     if stream {
-        match session.invoke_stream("llm_chat", params).await {
+        match session.invoke_inference_stream(model_uid, "llm_chat", params).await {
             Ok(st) => sse_from_multiplexed_stream(st, true, None, guard),
             Err(e) => {
                 guard.mark_error();
@@ -191,7 +191,7 @@ pub async fn create_chat_completion(
             }
         }
     } else {
-        match session.invoke_unary("llm_chat", params, INFERENCE_TIMEOUT).await {
+        match session.invoke_inference_unary(model_uid, "llm_chat", params, INFERENCE_TIMEOUT).await {
             Ok(res) => {
                 guard.record_ttft();
                 guard.record_usage_json(&res);
@@ -254,7 +254,7 @@ pub async fn create_completion(
         .metrics
         .begin_request(model_uid, &meta, stream);
     if stream {
-        match session.invoke_stream("llm_completions", params).await {
+        match session.invoke_inference_stream(model_uid, "llm_completions", params).await {
             Ok(st) => sse_from_multiplexed_stream(st, false, None, guard),
             Err(e) => {
                 guard.mark_error();
@@ -262,7 +262,7 @@ pub async fn create_completion(
             }
         }
     } else {
-        match session.invoke_unary("llm_completions", params, INFERENCE_TIMEOUT).await {
+        match session.invoke_inference_unary(model_uid, "llm_completions", params, INFERENCE_TIMEOUT).await {
             Ok(res) => {
                 guard.record_ttft();
                 guard.record_usage_json(&res);
@@ -336,7 +336,7 @@ pub async fn create_response(
         .metrics
         .begin_request(model_uid, &meta, stream);
     if stream {
-        match session.invoke_stream("llm_responses", params).await {
+        match session.invoke_inference_stream(model_uid, "llm_responses", params).await {
             Ok(st) => sse_from_multiplexed_stream(st, false, None, guard),
             Err(e) => {
                 guard.mark_error();
@@ -344,7 +344,7 @@ pub async fn create_response(
             }
         }
     } else {
-        match session.invoke_unary("llm_responses", params, INFERENCE_TIMEOUT).await {
+        match session.invoke_inference_unary(model_uid, "llm_responses", params, INFERENCE_TIMEOUT).await {
             Ok(res) => {
                 guard.record_ttft();
                 guard.record_usage_json(&res);
@@ -442,7 +442,7 @@ async fn handle_anthropic_message(
         .metrics
         .begin_request(model_uid, &meta, stream);
     if stream {
-        match session.invoke_stream("anthropic_messages", params).await {
+        match session.invoke_inference_stream(model_uid, "anthropic_messages", params).await {
             Ok(st) => sse_from_multiplexed_stream(st, false, Some(req_id), guard),
             Err(e) => {
                 guard.mark_error();
@@ -450,7 +450,7 @@ async fn handle_anthropic_message(
             }
         }
     } else {
-        match session.invoke_unary("anthropic_messages", params, INFERENCE_TIMEOUT).await {
+        match session.invoke_inference_unary(model_uid, "anthropic_messages", params, INFERENCE_TIMEOUT).await {
             Ok(res) => {
                 guard.record_ttft();
                 guard.record_usage_json(&res);

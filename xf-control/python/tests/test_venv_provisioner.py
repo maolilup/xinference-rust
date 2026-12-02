@@ -1,5 +1,8 @@
+import contextlib
+import io
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from xf_adapter import venv_provisioner
@@ -29,8 +32,55 @@ class VenvProvisionerTests(unittest.TestCase):
             "--default-index", self.payload["index_url"], "--index-strategy", "first-index",
         ])
 
-    def test_uv_error_keeps_utf8_diagnostic(self):
-        message = "\u256d\u2500\u25b6 Cannot resolve NumPy"
-        script = f"import sys; sys.stderr.buffer.write(bytes.fromhex('{message.encode().hex()}')); sys.exit(1)"
-        with self.assertRaisesRegex(RuntimeError, message):
-            venv_provisioner._run_uv([sys.executable, "-B", "-c", script], "uv pip install")
+    def test_uv_failure_reports_only_stage_class_and_exit_code(self):
+        diagnostic = io.StringIO()
+        with contextlib.redirect_stderr(diagnostic), self.assertRaisesRegex(RuntimeError, r"uv_install.*17"):
+            venv_provisioner._run_uv(
+                [sys.executable, "-B", "-c", "import sys; sys.exit(17)"], "uv_install",
+            )
+        self.assertEqual(diagnostic.getvalue().splitlines(), [
+            "XF_DIAGNOSTIC_V1 uv_install started none -",
+            "XF_DIAGNOSTIC_V1 uv_install failed uv_exit 17",
+        ])
+
+    def test_flux_default_engine_keeps_the_diffusers_requirement(self):
+        from xinference.model.image.engine_family import IMAGE_ENGINES
+
+        family = SimpleNamespace(virtualenv=SimpleNamespace(packages=[
+            'diffusers>=0.42.0 ; #engine# == "diffusers"',
+            'sglang ; #engine# == "sglang"',
+        ]))
+        with (
+            patch.dict(IMAGE_ENGINES, {"flux-3-image-klein": {"diffusers": {}}}),
+            patch.object(venv_provisioner, "_resolve_model_family", return_value=family),
+        ):
+            packages, _, _, _ = venv_provisioner._resolve_packages_from_v420({
+                "model_type": "image", "model_name": "flux-3-image-klein",
+            })
+
+        self.assertIn("diffusers>=0.42.0", packages)
+        self.assertNotIn("sglang", packages)
+
+    def test_image_package_selection_respects_explicit_engines_and_ocr_gguf(self):
+        from xinference.model.image.engine_family import IMAGE_ENGINES
+        from xinference.model.image.ocr.ocr_family import OCR_ENGINES
+
+        family = SimpleNamespace(virtualenv=SimpleNamespace(packages=[
+            'diffusers ; #engine# == "diffusers"',
+            'example-gpu-runtime ; #engine# == "vLLM"',
+            'example-ocr-runtime ; #engine# == "llama.cpp"',
+        ]))
+        with (
+            patch.dict(IMAGE_ENGINES, {"image-fixture": {"diffusers": {}, "vLLM": {}}}),
+            patch.dict(OCR_ENGINES, {"ocr-fixture": {"transformers": {}, "llama.cpp": {}}}),
+            patch.object(venv_provisioner, "_resolve_model_family", return_value=family),
+        ):
+            packages, _, _, _ = venv_provisioner._resolve_packages_from_v420({
+                "model_type": "image", "model_name": "image-fixture", "model_engine": "vllm",
+            })
+            self.assertIn("example-gpu-runtime", packages)
+            self.assertNotIn("diffusers", packages)
+            packages, _, _, _ = venv_provisioner._resolve_packages_from_v420({
+                "model_type": "image", "model_name": "ocr-fixture", "gguf_model_path": "weights.gguf",
+            })
+            self.assertIn("example-ocr-runtime", packages)

@@ -254,6 +254,21 @@ async fn runtime_log_route_drains_retained_archives_before_the_active_file() {
     }
 }
 
+#[tokio::test]
+async fn runtime_log_route_reports_collector_failure_even_when_history_is_readable() {
+    let tmp = tempdir().unwrap();
+    let (state, app, _) = build_test_state(tmp.path(), false, OidcService::new());
+    fs::create_dir_all(&state.paths.log_dir).unwrap();
+    fs::write(state.paths.log_dir.join("runtime.log"), "history\n").unwrap();
+    let app = app.layer(axum::Extension(
+        xf_server::runtime_log::RuntimeLogHealth::default(),
+    ));
+    let (status, response) =
+        send_req(&app, Method::GET, "/v1/cluster/runtime-logs", None, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response, json!({"detail": "Runtime logs are unavailable"}));
+}
+
 async fn mock_pypi_simple() -> Html<&'static str> {
     Html(
         r#"<!DOCTYPE html>

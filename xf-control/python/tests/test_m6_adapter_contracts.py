@@ -2,13 +2,14 @@
 
 import asyncio
 import concurrent.futures
+import sys
 import threading
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 
 from xf_adapter.inference_handlers import dispatch_real_inference
-from xf_adapter.model_engine import ModelEngineHost, RealtimeEndpointError
+from xf_adapter.model_engine import ModelEngineHost, RealtimeEndpointError, _create_single_modality_instance
 from xf_adapter.request_ledger import RequestRejectedError
 
 
@@ -44,6 +45,33 @@ class _DummyLlmModel:
 
 
 class AdapterM6ContractsTests(unittest.TestCase):
+    def test_image_creation_receives_the_selected_engine_format_and_quantization(self):
+        utils = ModuleType("xinference.model.utils")
+        utils.resolve_download_hub = lambda hub, _: hub
+        core = ModuleType("xinference.model.image.core")
+
+        def create_image_model_instance(*args, **kwargs):
+            return kwargs
+
+        core.create_image_model_instance = create_image_model_instance
+        with mock.patch.dict(sys.modules, {utils.__name__: utils, core.__name__: core}):
+            result = _create_single_modality_instance({
+                "model_uid": "ocr",
+                "model_type": "image",
+                "model_name": "example-ocr",
+                "model_engine": "llama.cpp",
+                "model_format": "ggufv2",
+                "quantization": "Q8_0",
+                "kwargs": {"model_engine": "transformers", "gguf_model_path": "weights.gguf"},
+            })
+
+        self.assertEqual(result, {
+            "model_engine": "llama.cpp",
+            "model_format": "ggufv2",
+            "quantization": "Q8_0",
+            "gguf_model_path": "weights.gguf",
+        })
+
     def test_load_model_extracts_ability_and_context_from_model_family(self):
         host = ModelEngineHost(max_in_flight=2)
         dummy = _DummyLlmModel()

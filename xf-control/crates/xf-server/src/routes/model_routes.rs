@@ -2,12 +2,13 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use xf_registry::RegistryError;
+use xf_registry::{ModelType, RegistryError};
 
 use crate::app_state::SharedState;
 use crate::auth_guard::{require_auth, MaybePeerAddr};
+use crate::routes::catalog_cache;
 use crate::routes::cluster_routes::DetailedQuery;
 
 fn registry_error_to_response(err: RegistryError) -> Response {
@@ -21,6 +22,22 @@ fn registry_error_to_response(err: RegistryError) -> Response {
         RegistryError::Io(_) | RegistryError::Json(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(json!({ "detail": err.to_string() }))).into_response()
+}
+
+fn registry_response<T: Serialize>(result: Result<T, RegistryError>) -> Response {
+    match result {
+        Ok(data) => Json(data).into_response(),
+        Err(err) => registry_error_to_response(err),
+    }
+}
+
+async fn cached_registry_response<T: Serialize + Send + 'static>(
+    operation: impl FnOnce() -> Result<T, RegistryError> + Send + 'static,
+) -> Response {
+    match tokio::task::spawn_blocking(operation).await {
+        Ok(result) => registry_response(result),
+        Err(err) => registry_error_to_response(RegistryError::Io(std::io::Error::other(err))),
+    }
 }
 
 pub async fn get_model_families(State(state): State<SharedState>) -> impl IntoResponse {
@@ -38,13 +55,17 @@ pub async fn list_model_registrations(
     if let Err(resp) = require_auth(&state, "GET", &path, &headers, peer.0, &["models:list"]) {
         return resp;
     }
-    match state
-        .registry
-        .list_model_registrations(&model_type, q.detailed)
-    {
-        Ok(items) => Json(items).into_response(),
-        Err(e) => registry_error_to_response(e),
-    }
+    let Some(kind) = ModelType::parse(&model_type)
+        .filter(|&kind| q.detailed && catalog_cache::supports_cache_status(kind))
+    else {
+        return registry_response(state.registry.list_model_registrations(&model_type, q.detailed));
+    };
+    cached_registry_response(move || {
+        let mut items = state.registry.list_model_registrations(&model_type, true)?;
+        catalog_cache::annotate_registrations(&state, kind, &mut items);
+        Ok(items)
+    })
+    .await
 }
 
 pub async fn get_model_registration(
@@ -57,13 +78,16 @@ pub async fn get_model_registration(
     if let Err(resp) = require_auth(&state, "GET", &path, &headers, peer.0, &["models:list"]) {
         return resp;
     }
-    match state
-        .registry
-        .get_model_registration(&model_type, &model_name)
-    {
-        Ok(item) => Json(item).into_response(),
-        Err(e) => registry_error_to_response(e),
-    }
+    let Some(kind) = ModelType::parse(&model_type).filter(|&kind| catalog_cache::supports_cache_status(kind))
+    else {
+        return registry_response(state.registry.get_model_registration(&model_type, &model_name));
+    };
+    cached_registry_response(move || {
+        let mut item = state.registry.get_model_registration(&model_type, &model_name)?;
+        catalog_cache::annotate_registrations(&state, kind, std::slice::from_mut(&mut item));
+        Ok(item)
+    })
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,10 +153,17 @@ pub async fn get_model_versions(
     if let Err(resp) = require_auth(&state, "GET", &path, &headers, peer.0, &["models:list"]) {
         return resp;
     }
-    match state.registry.get_model_versions(&model_type, &model_name) {
-        Ok(items) => Json(items).into_response(),
-        Err(e) => registry_error_to_response(e),
-    }
+    let Some(kind) = ModelType::parse(&model_type).filter(|&kind| catalog_cache::supports_cache_status(kind))
+    else {
+        return registry_response(state.registry.get_model_versions(&model_type, &model_name));
+    };
+    cached_registry_response(move || {
+        let mut versions = state.registry.get_model_versions(&model_type, &model_name)?;
+        let registration = state.registry.get_model_registration(&model_type, &model_name)?;
+        catalog_cache::annotate_versions(&state, kind, &registration, &mut versions);
+        Ok(versions)
+    })
+    .await
 }
 
 pub async fn query_engines_default(

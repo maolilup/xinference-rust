@@ -15,6 +15,8 @@ use xf_store::{
     ACTIVE_DOWNLOAD_STATUSES, RESUMABLE_DOWNLOAD_STATUSES,
 };
 
+use crate::worker_progress::{log_download_status, DownloadProgressLog, WORKER_PROGRESS_LOG_TARGET};
+
 #[derive(Debug, Error)]
 pub enum DownloadManagerError {
     #[error("store error: {0}")]
@@ -341,6 +343,7 @@ impl DownloadManager {
             updated_at: now,
         };
         self.store.upsert(&rec)?;
+        log_download_status(&cache_uid, "pending");
         self.spawn_or_record_error(rec.clone(), false, waiter)?;
         Ok(self.store.get(&cache_uid)?.unwrap_or(rec))
     }
@@ -432,6 +435,9 @@ impl DownloadManager {
                 ..Default::default()
             },
         );
+        if matches!(result, Ok(true)) {
+            log_download_status(cache_uid, "paused");
+        }
         notify_completion(
             &self.completion_waiters,
             cache_uid,
@@ -486,6 +492,7 @@ impl DownloadManager {
             },
         )?;
         let updated = self.store.get(cache_uid)?.unwrap_or(existing);
+        log_download_status(cache_uid, "resuming");
         self.spawn_or_record_error(updated.clone(), true, None)?;
         Ok(self.store.get(cache_uid)?.unwrap_or(updated))
     }
@@ -507,7 +514,7 @@ impl DownloadManager {
                     existing.status
                 )));
             }
-            self.store.update(
+            let persisted = self.store.update(
                 cache_uid,
                 DownloadTaskPatch {
                     status: Some("cancelled".to_string()),
@@ -526,6 +533,9 @@ impl DownloadManager {
                     .lock()
                     .unwrap()
                     .insert(cache_uid.to_string(), my_op_id);
+            }
+            if persisted {
+                log_download_status(cache_uid, "cancelled");
             }
             notify_completion(&self.completion_waiters, cache_uid, Err(cache_cancelled()));
             (worker, my_op_id)
@@ -559,7 +569,7 @@ impl DownloadManager {
     ) -> Result<(), DownloadManagerError> {
         let cache_uid = rec.cache_uid.clone();
         if let Err(err) = self.spawn_worker_locked(rec, is_resume, waiter) {
-            self.store.update(
+            let persisted = self.store.update(
                 &cache_uid,
                 DownloadTaskPatch {
                     status: Some("failed".into()),
@@ -567,6 +577,9 @@ impl DownloadManager {
                     ..Default::default()
                 },
             )?;
+            if persisted {
+                log_download_status(&cache_uid, "failed");
+            }
             let _ = std::fs::remove_file(self.lock_file_for(&cache_uid));
             let _ = std::fs::remove_file(self.task_file_for(&cache_uid));
             return Err(err);
@@ -709,7 +722,7 @@ impl DownloadManager {
             self.worker_config.abi_config.clone(),
         ) else {
             let detail = "Server download worker runtime is not configured".to_string();
-            self.store.update(
+            let persisted = self.store.update(
                 &rec.cache_uid,
                 DownloadTaskPatch {
                     status: Some("failed".to_string()),
@@ -717,6 +730,9 @@ impl DownloadManager {
                     ..Default::default()
                 },
             )?;
+            if persisted {
+                log_download_status(&rec.cache_uid, "failed");
+            }
             if let Some(waiter) = waiter {
                 let _ = waiter.send(Err(DownloadManagerError::CacheFailed {
                     status: 503,
@@ -792,7 +808,9 @@ impl DownloadManager {
             is_resume,
         );
 
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         std::thread::spawn(move || {
+            let _subscriber = tracing::dispatcher::set_default(&dispatch);
             let _ = std::fs::create_dir_all(&cache_root);
             let spawn_result = {
                 // A pausing or cancelling caller must account for an in-flight process spawn.
@@ -801,11 +819,21 @@ impl DownloadManager {
                 {
                     return;
                 }
-                JobBoundChild::spawn(&spec).map(|child| {
+                let diagnostics = crate::worker_diagnostics::WorkerDiagnostics::new(
+                    "download", &cache_uid, Some(my_token),
+                );
+                diagnostics.spawn(&spec).map(|child| {
                     *child_pid.lock().unwrap() = Some(child.pid());
                     *slot = Some(child);
                 })
             };
+            let mut progress_log = DownloadProgressLog::default();
+            if spawn_result.is_ok() {
+                let _transition = transition_lock.lock().unwrap();
+                if !cancel_requested.load(Ordering::SeqCst) && !pause_requested.load(Ordering::SeqCst) {
+                    log_download_status(&cache_uid, "downloading");
+                }
+            }
             let run_result: Result<(), String> = match spawn_result {
                 Ok(()) => loop {
                     if cancel_requested.load(Ordering::SeqCst)
@@ -838,6 +866,21 @@ impl DownloadManager {
                                 "Server download worker exited with non-zero code {code}"
                             ))
                         };
+                    }
+                    if progress_log.ready() {
+                        let _transition = transition_lock.lock().unwrap();
+                        if cancel_requested.load(Ordering::SeqCst)
+                            || pause_requested.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
+                        if let Ok(Some(row)) = store.get(&cache_uid) {
+                            if row.status == "downloading" {
+                                if let Some(files) = row.download_files.as_array().filter(|files| !files.is_empty()) {
+                                    progress_log.record(&cache_uid, None, row.progress, files);
+                                }
+                            }
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(40));
                 },
@@ -1038,6 +1081,7 @@ fn finish_terminal_if_owned(
             DownloadTaskPatch {
                 status: Some("completed".to_string()),
                 progress: Some(1.0),
+                download_files: Some(json!([])),
                 error: Some(None),
                 ..Default::default()
             },
@@ -1073,8 +1117,15 @@ fn finish_terminal_if_owned(
             )
         }
     };
-    let outcome = store
-        .update(cache_uid, patch)
+    let persisted_status = if completion.is_ok() { "completed" } else { "failed" };
+    let persisted = store.update(cache_uid, patch);
+    if matches!(persisted, Ok(true)) {
+        log_download_status(cache_uid, persisted_status);
+    } else {
+        tracing::warn!(target: WORKER_PROGRESS_LOG_TARGET, download_id = ?cache_uid,
+            status = "state_write_failed", "Download outcome could not be saved");
+    }
+    let outcome = persisted
         .map_err(DownloadManagerError::from)
         .and_then(|updated| {
             if updated {

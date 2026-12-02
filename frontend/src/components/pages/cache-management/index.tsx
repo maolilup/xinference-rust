@@ -206,7 +206,8 @@ export default function CacheManagement() {
   const [environments, setEnvironments] = useState<ModelEnvItem[]>([]);
   const [activeTab, setActiveTab] = useState<TabValue>('models');
   const [query, setQuery] = useState('');
-  const [initialLoading, setInitialLoading] = useState(true);
+  const [modelsLoading, setModelsLoading] = useState(true);
+  const [environmentsLoading, setEnvironmentsLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
   const [downloadActionUid, setDownloadActionUid] = useState<string>();
@@ -325,18 +326,17 @@ export default function CacheManagement() {
     }));
   }, []);
 
-  const loadAll = useCallback(async () => {
-    setInitialLoading(true);
-    try {
-      await Promise.all([loadDownloads(), loadCachedModels(), loadEnvironments()]);
-    } finally {
-      setInitialLoading(false);
-    }
-  }, [loadCachedModels, loadDownloads, loadEnvironments]);
+  useEffect(() => {
+    setModelsLoading(true);
+    void Promise.allSettled([loadDownloads(), loadCachedModels()]).then(() => {
+      setModelsLoading(false);
+    });
+  }, [loadCachedModels, loadDownloads]);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    setEnvironmentsLoading(true);
+    void Promise.allSettled([loadEnvironments()]).then(() => setEnvironmentsLoading(false));
+  }, [loadEnvironments]);
 
   useEffect(() => {
     if (!canViewDownloads) return;
@@ -373,7 +373,11 @@ export default function CacheManagement() {
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
-      await Promise.all([loadDownloads(), loadCachedModels(), loadEnvironments()]);
+      if (activeTab === 'environments') {
+        await Promise.allSettled([loadEnvironments()]);
+      } else {
+        await Promise.allSettled([loadDownloads(), loadCachedModels()]);
+      }
     } finally {
       setRefreshing(false);
     }
@@ -547,7 +551,7 @@ export default function CacheManagement() {
     <PageContainer
       title={t('cacheManagement.title')}
       subTitle={t('cacheManagement.description')}
-      loading={initialLoading}
+      loading={activeTab === 'environments' ? environmentsLoading : modelsLoading}
       extraContent={
         <Button variant="outline" loading={refreshing} onClick={() => void handleRefresh()}>
           <RefreshCw className="size-4" />

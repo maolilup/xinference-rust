@@ -9,6 +9,7 @@ use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
+use xf_process::job_object_win::ChildOutput;
 use xf_process::job_object_win::worker_spawn::{PendingAdapterJob, WorkerSpawnRequest};
 use xf_process::{JobBoundChild, RawProcessSpawn};
 use xf_protocol::{FrameEnvelope, FrameTransport, FrameType, ProtocolError};
@@ -42,6 +43,13 @@ struct WorkerHello {
     token: String,
     pid: u32,
     version: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum AdapterSpawnReply {
+    Captured { pid: u32 },
+    Legacy(Result<u32, String>),
 }
 
 struct ActiveWorker {
@@ -218,7 +226,7 @@ impl LocalWorker {
     pub(crate) async fn spawn_adapter(
         &self,
         spec: RawProcessSpawn,
-    ) -> Result<JobBoundChild, RuntimeError> {
+    ) -> Result<(JobBoundChild, ChildOutput), RuntimeError> {
         let mut slot = self.slot.lock().await;
         self.ensure_worker(&mut slot).await?;
         let job = PendingAdapterJob::new()?;
@@ -233,16 +241,30 @@ impl LocalWorker {
                 .await?;
             let frame = worker.transport.recv().await?;
             check_frame(&frame, FrameType::End)?;
-            Ok::<Result<u32, String>, RuntimeError>(frame.decode_json()?)
+            Ok::<AdapterSpawnReply, RuntimeError>(frame.decode_json()?)
         })
         .await
         .map_err(|_| RuntimeError::Timeout("local Worker adapter spawn"))??;
+        let adapter = match reply {
+            AdapterSpawnReply::Captured { pid } => {
+                let adapter = job.adopt(pid)?;
+                let ack = FrameEnvelope::json(FrameType::Pong, 0, &())?;
+                timeout(self.command_timeout, worker.transport.send(&ack))
+                    .await
+                    .map_err(|_| RuntimeError::Timeout("local Worker adapter adoption"))??;
+                adapter
+            }
+            AdapterSpawnReply::Legacy(Ok(pid)) => job.adopt(pid)?,
+            AdapterSpawnReply::Legacy(Err(message)) => {
+                slot.active = Some(worker);
+                return Err(RuntimeError::RemoteError {
+                    code: "adapter_spawn".into(),
+                    message,
+                });
+            }
+        };
         slot.active = Some(worker);
-        let pid = reply.map_err(|message| RuntimeError::RemoteError {
-            code: "adapter_spawn".into(),
-            message,
-        })?;
-        Ok(job.adopt(pid)?)
+        Ok(adapter)
     }
 }
 
@@ -274,10 +296,22 @@ pub async fn run_local_worker(version: &str) -> Result<(), RuntimeError> {
         let request: WorkerSpawnRequest = frame.decode_json()?;
         // Only the server's private control channel can send this request. It duplicates
         // exactly two non-inheritable handles into this live Worker per invocation.
-        let result = unsafe { request.spawn() }.map_err(|e| e.to_string());
-        transport
-            .send(&FrameEnvelope::json(FrameType::End, 0, &result)?)
-            .await?;
+        let captures_output = request.captures_output();
+        match unsafe { request.spawn() } {
+            Ok((process, pid)) if captures_output => {
+                let reply = AdapterSpawnReply::Captured { pid };
+                transport.send(&FrameEnvelope::json(FrameType::End, 0, &reply)?).await?;
+                // Preserve the PID even when Python exits before the API opens its handle.
+                check_frame(&transport.recv().await?, FrameType::Pong)?;
+                drop(process);
+            }
+            result => {
+                let reply = AdapterSpawnReply::Legacy(
+                    result.map(|(_process, pid)| pid).map_err(|error| error.to_string()),
+                );
+                transport.send(&FrameEnvelope::json(FrameType::End, 0, &reply)?).await?;
+            }
+        }
     }
 }
 

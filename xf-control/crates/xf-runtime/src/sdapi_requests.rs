@@ -126,7 +126,7 @@ impl SdapiRequests {
         wait: Duration,
     ) -> Result<Value, SupervisorError> {
         let Some(request_id) = request_id.filter(|id| !id.is_empty()) else {
-            return Ok(session.invoke_unary(method, params, wait).await?);
+            return Ok(session.invoke_inference_unary(model_uid, method, params, wait).await?);
         };
         let registration = self.register(model_uid, request_id)?;
         let permit = tokio::select! {
@@ -151,11 +151,12 @@ impl SdapiRequests {
             });
             stream
         };
+        session.track_inference(&mut stream, model_uid, method, true);
         let deadline = Instant::now() + wait;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(RuntimeError::Timeout("data_frame").into());
+                return Err(stream.data_timeout().into());
             }
             match stream.next_event_timeout(remaining).await? {
                 Some(StreamEvent::ChunkJson(chunk)) => {

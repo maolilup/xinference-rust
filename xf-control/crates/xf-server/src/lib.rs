@@ -7,6 +7,7 @@ pub mod frontend;
 pub mod hardware_probe;
 pub mod hosted_supervisor;
 pub mod metrics_registry;
+mod model_gpu_memory;
 pub mod multipart_parser;
 pub mod oidc_service;
 pub mod ops_service;

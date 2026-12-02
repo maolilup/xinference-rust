@@ -32,6 +32,28 @@ use windows::Win32::System::Threading::{
 
 mod stdio;
 pub mod worker_spawn;
+pub use stdio::ChildOutput;
+
+pub struct ChildExitMonitor(OwnedHandle);
+
+impl ChildExitMonitor {
+    /// Wait without keeping the Job itself alive.
+    pub fn wait(self) -> Result<u32, ProcessError> {
+        let handle = HANDLE(self.0.as_raw_handle() as isize);
+        if unsafe { WaitForSingleObject(handle, u32::MAX) } != WAIT_OBJECT_0 {
+            return Err(ProcessError::Win32 {
+                op: "WaitForSingleObject(child diagnostics)",
+                source: windows::core::Error::from_win32(),
+            });
+        }
+        let mut code = 0;
+        unsafe { GetExitCodeProcess(handle, &mut code) }.map_err(|source| ProcessError::Win32 {
+            op: "GetExitCodeProcess(child diagnostics)",
+            source,
+        })?;
+        Ok(code)
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ProcessError {
@@ -87,6 +109,17 @@ unsafe impl Sync for JobBoundChild {}
 impl JobBoundChild {
     pub fn spawn(spec: &RawProcessSpawn) -> Result<Self, ProcessError> {
         Self::spawn_with_create_hooks(spec, || {}, |_| {})
+    }
+
+    /// Redirect stdout and stderr to distinct, privately inherited pipes.
+    pub fn spawn_captured(spec: &RawProcessSpawn) -> Result<(Self, ChildOutput), ProcessError> {
+        let (stdio, output) = stdio::capture()?;
+        let child = Self::spawn_inner(spec, Some(stdio.handles()), || {}, |_| {})?;
+        Ok((child, output))
+    }
+
+    pub fn exit_monitor(&self) -> Result<ChildExitMonitor, ProcessError> {
+        stdio::duplicate(self.process, false).map(ChildExitMonitor)
     }
 
     /// Spawn with privately redirected standard streams and return the parent's pipe ends.

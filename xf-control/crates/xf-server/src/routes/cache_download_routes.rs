@@ -10,9 +10,8 @@ use xf_runtime::DownloadManagerError;
 
 use crate::app_state::SharedState;
 use crate::auth_guard::{require_auth, MaybePeerAddr};
+use crate::routes::cache_artifacts;
 use crate::routes::virtualenv_routes::maintenance_err_to_response;
-
-mod cache_artifacts;
 
 const FORBIDDEN_CLIENT_KEYS: &[&str] = &[
     "worker_exe",

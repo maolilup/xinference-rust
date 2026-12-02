@@ -13,6 +13,8 @@ pub mod resource_reservation;
 mod sdapi_requests;
 pub mod supervisor_facade;
 pub mod venv_provisioner;
+mod worker_diagnostics;
+mod worker_progress;
 
 pub use autostart_scheduler::AutostartScheduler;
 pub use download_manager::{DownloadManager, DownloadManagerError, DownloadWorkerConfig};
@@ -31,3 +33,6 @@ pub use resource_reservation::{
 };
 pub use sdapi_requests::{RequestProgressSnapshot, DEFAULT_ABORT_BLOCK_SECONDS};
 pub use supervisor_facade::{ReplicaSummary, RuntimeSupervisor};
+pub use worker_progress::{
+    inference_usage_tokens, with_inference_request_id, ProgressLogThrottle, WORKER_PROGRESS_LOG_TARGET,
+};

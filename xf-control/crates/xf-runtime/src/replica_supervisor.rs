@@ -46,11 +46,59 @@ pub enum SupervisorError {
     Runtime(#[from] RuntimeError),
 }
 
+impl SupervisorError {
+    pub fn diagnostic_kind(&self) -> &'static str {
+        match self {
+            Self::ModelNotFound(_) => "model_not_found",
+            Self::BadRequest(_) => "invalid_request",
+            Self::Conflict(_) => "conflict",
+            Self::ServiceUnavailable(_) => "unavailable",
+            Self::Cancelled(_) => "cancelled",
+            Self::Runtime(error) => error.diagnostic_kind(),
+        }
+    }
+
+    pub fn hub_launch_diagnostic(&self) -> Option<&'static str> {
+        let Self::Runtime(RuntimeError::RemoteError { code, .. }) = self else {
+            return None;
+        };
+        Some(match code.as_str() {
+            "hub_access_denied" => "Model Hub denied download access. Accept the repository terms if required and configure an authorized token for the selected Hub.",
+            "hub_repository_unavailable" => "The selected Model Hub repository or revision was unavailable. Check the download source and repository access. Gated repositories may return 404 until access is granted.",
+            "hub_connection_failed" => "Could not connect to the selected Model Hub. Check network and proxy settings.",
+            "hub_download_failed" => "Model Hub download failed after retrying. Check the selected download source, repository access, and the network.",
+            _ => return None,
+        })
+    }
+}
+
 fn deserialize_present_opt_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
 where
     D: Deserializer<'de>,
 {
     Value::deserialize(deserializer).map(Some)
+}
+
+fn parse_replica_count(value: &Value) -> Result<usize, &'static str> {
+    let count = value
+        .as_u64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0);
+    count.ok_or("replica must be a positive integer")
+}
+
+#[cfg(test)]
+#[test]
+fn launch_and_expansion_accept_numeric_replica_strings() {
+    let raw = json!({ "model_name": "fixture", "replica": "3" });
+    assert_eq!(LaunchModelRequest::from_json_value(&raw).unwrap().replica, Some(3));
+    assert_eq!(AddReplicaRequest::from_json_value(&raw).unwrap().replica, 3);
+    for replica in [json!(0), json!("0"), json!(-1), json!("1.5"), json!(true), json!("")] {
+        let raw = json!({ "model_name": "fixture", "replica": replica });
+        assert!(LaunchModelRequest::from_json_value(&raw).is_err());
+        assert!(AddReplicaRequest::from_json_value(&raw).is_err());
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -123,11 +171,7 @@ impl LaunchModelRequest {
             .to_string();
         let replica = match obj.get("replica") {
             None | Some(Value::Null) => None,
-            Some(Value::Number(n)) if !n.is_f64() => match n.as_u64() {
-                Some(v) => Some(v as usize),
-                None => return Err("replica must be a positive integer".to_string()),
-            },
-            Some(_) => return Err("replica must be a positive integer".to_string()),
+            Some(value) => Some(parse_replica_count(value)?),
         };
         let max_in_flight = match obj.get("max_in_flight") {
             None | Some(Value::Null) => None,
@@ -218,19 +262,8 @@ impl AddReplicaRequest {
             .ok_or_else(|| SupervisorError::BadRequest("Invalid request body".into()))?;
         let replica = match obj.get("replica") {
             None | Some(Value::Null) => 1,
-            Some(Value::Number(n)) if !n.is_f64() => match n.as_i64() {
-                Some(v) if v >= 1 => v as usize,
-                _ => {
-                    return Err(SupervisorError::BadRequest(
-                        "replica must be a positive integer".into(),
-                    ))
-                }
-            },
-            Some(_) => {
-                return Err(SupervisorError::BadRequest(
-                    "replica must be a positive integer".into(),
-                ))
-            }
+            Some(value) => parse_replica_count(value)
+                .map_err(|error| SupervisorError::BadRequest(error.into()))?,
         };
         let model_engine = match obj.get("model_engine") {
             None | Some(Value::Null) => None,
@@ -642,14 +675,14 @@ impl ReplicaSupervisor {
     async fn execute_prepared_launch(
         &self,
         model_uid: String,
-        req: LaunchModelRequest,
+        mut req: LaunchModelRequest,
         gpu_plans: Vec<ReplicaGpuPlan>,
         guard: ReservationGuard,
         cancel_flag: Arc<AtomicBool>,
         keep_error_instance: bool,
     ) -> Result<String, SupervisorError> {
         let result = self
-            .launch_model_inner(&model_uid, &req, &gpu_plans, &cancel_flag)
+            .launch_model_inner(&model_uid, &mut req, &gpu_plans, &cancel_flag)
             .await;
 
         let cancelled = {
@@ -714,6 +747,11 @@ impl ReplicaSupervisor {
             }
             Err(err) => {
                 let cancelled = matches!(&err, SupervisorError::Cancelled(_));
+                let detail = err.hub_launch_diagnostic().unwrap_or(if cancelled {
+                    "Model launch cancelled"
+                } else {
+                    "Model launch failed"
+                });
                 let preserve_error = keep_error_instance && !cancelled;
                 if preserve_error {
                     let mut p = self.pending_launches.write().unwrap();
@@ -725,15 +763,17 @@ impl ReplicaSupervisor {
                 }
                 guard.rollback(
                     if cancelled { "CANCELLED" } else { "ERROR" },
-                    if cancelled {
-                        "Model launch cancelled"
-                    } else {
-                        "Model launch failed"
-                    },
+                    detail,
                     preserve_error,
                 );
-                tracing::warn!(%model_uid, error = %err, "Model launch failed");
-                self.coordinator.record_event(&model_uid, "ERROR", "Model launch failed");
+                if cancelled {
+                    tracing::info!(target: crate::WORKER_PROGRESS_LOG_TARGET, ?model_uid, "Model launch cancelled");
+                    self.coordinator.record_event(&model_uid, "INFO", detail);
+                } else {
+                    tracing::warn!(target: crate::WORKER_PROGRESS_LOG_TARGET, ?model_uid,
+                        error_kind = err.diagnostic_kind(), reason = detail, "Model launch failed");
+                    self.coordinator.record_event(&model_uid, "ERROR", detail);
+                }
                 Err(err)
             }
         }
@@ -742,7 +782,7 @@ impl ReplicaSupervisor {
     async fn launch_model_inner(
         &self,
         model_uid: &str,
-        req: &LaunchModelRequest,
+        req: &mut LaunchModelRequest,
         gpu_plans: &[ReplicaGpuPlan],
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<(Vec<ActiveReplica>, Value, ResolvedVenv, String, bool), SupervisorError> {
@@ -925,10 +965,18 @@ impl ReplicaSupervisor {
             }
             let load_params =
                 self.build_load_model_params(model_uid, req, eff_engine.as_deref(), &merged_kwargs);
+            let mut download_log = crate::worker_progress::DownloadProgressLog::default();
             let loaded_with_progress = session.invoke_unary_reporting(
                 "load_model", load_params, Duration::from_secs(300), |chunk| {
                     if launch_progress.is_some() {
                         self.coordinator.report_replica_download(model_uid, plan.replica_id, chunk);
+                    }
+                    if let Some(files) = chunk["download_files"].as_array().filter(|files| !files.is_empty()) {
+                        if download_log.ready() {
+                            download_log.record(
+                                model_uid, Some(plan.replica_id), chunk["progress"].as_f64().unwrap_or(0.0), files,
+                            );
+                        }
                     }
                 },
             );
@@ -1117,6 +1165,7 @@ impl ReplicaSupervisor {
     fn try_resolve_existing_model_venv(
         &self,
         req: &LaunchModelRequest,
+        require_matching_writable_engine: bool,
     ) -> Result<Option<ResolvedVenv>, SupervisorError> {
         validate_path_segment("model_name", &req.model_name)?;
         if let Some(ref eng) = req.model_engine {
@@ -1148,7 +1197,11 @@ impl ReplicaSupervisor {
         ];
         for v4_root in search_roots.into_iter().flatten() {
             let model_dir = v4_root.join(&req.model_name);
+            let require_matching_engine = require_matching_writable_engine && v4_root == self.writable_virtualenv_dir;
             for eng in &engine_candidates {
+                if require_matching_engine && eng == "default" {
+                    continue;
+                }
                 let eng_dir = model_dir.join(eng);
                 if let Some(venv_path) = pick_latest_python_subdir(&eng_dir) {
                     if let Ok(v) = ResolvedVenv::resolve(&venv_path, &self.abi_config, true) {
@@ -1156,6 +1209,9 @@ impl ReplicaSupervisor {
                         return Ok(Some(v));
                     }
                 }
+            }
+            if require_matching_engine {
+                continue;
             }
             // Also scan any engine directory under `<v4_root>/<model_name>`
             if let Ok(rd) = std::fs::read_dir(&model_dir) {
@@ -1184,7 +1240,7 @@ impl ReplicaSupervisor {
 
     #[cfg(test)]
     fn resolve_model_venv(&self, req: &LaunchModelRequest) -> Result<ResolvedVenv, SupervisorError> {
-        if let Some(resolved) = self.try_resolve_existing_model_venv(req)? {
+        if let Some(resolved) = self.try_resolve_existing_model_venv(req, false)? {
             return Ok(resolved);
         }
 
@@ -1203,7 +1259,7 @@ impl ReplicaSupervisor {
     async fn resolve_or_provision_model_venv(
         &self,
         model_uid: &str,
-        req: &LaunchModelRequest,
+        req: &mut LaunchModelRequest,
         adapter_mode: &str,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<ResolvedVenv, SupervisorError> {
@@ -1221,7 +1277,24 @@ impl ReplicaSupervisor {
             )));
         }
 
-        if let Some(resolved) = self.try_resolve_existing_model_venv(req)? {
+        let automatic_image = adapter_mode != "mock" && req.model_type.eq_ignore_ascii_case("image")
+            && req.model_engine.as_deref().is_none_or(|engine| engine.trim().is_empty());
+        if automatic_image && req.virtual_env_dir.is_none() {
+            let selected = tokio::select! {
+                biased;
+                _ = wait_until_cancelled(cancel_flag) => return Err(SupervisorError::Cancelled(model_uid.into())),
+                result = self.venv_provisioner.resolve_image_engine(req, &self.xinference_home) => result?,
+            };
+            if let Some(engine) = selected {
+                req.model_engine = Some(engine);
+            }
+        }
+
+        let require_matching_writable_engine = adapter_mode != "mock"
+            && req.model_type.eq_ignore_ascii_case("image")
+            && req.model_engine.as_deref().is_some_and(|engine| !engine.trim().is_empty());
+
+        if let Some(resolved) = self.try_resolve_existing_model_venv(req, require_matching_writable_engine)? {
             return Ok(resolved);
         }
 
@@ -1386,6 +1459,22 @@ impl ReplicaSupervisor {
             out.insert(uid.clone(), rec.metadata.clone());
         }
         out
+    }
+
+    pub fn running_gpu_processes(&self) -> HashMap<String, Vec<u32>> {
+        self.models
+            .read()
+            .unwrap()
+            .iter()
+            .filter_map(|(uid, record)| {
+                let record = record.read().unwrap();
+                let pids: Vec<_> = record.replicas.iter()
+                    .filter(|replica| !replica.gpu_indices.is_empty() && replica.session.is_healthy())
+                    .map(|replica| replica.session.child_pid())
+                    .collect();
+                (!pids.is_empty()).then(|| (uid.clone(), pids))
+            })
+            .collect()
     }
 
     pub fn describe_model(&self, model_uid: &str) -> Result<Value, SupervisorError> {
@@ -2101,7 +2190,8 @@ impl ReplicaSupervisor {
                             replica_restored = snap.session.is_healthy();
                         }
                         Err(e) => {
-                            tracing::warn!(model_uid = %uid, error = %e, "In-place reload failed");
+                            tracing::warn!(target: crate::WORKER_PROGRESS_LOG_TARGET,
+                                model_uid = ?uid, error_kind = e.diagnostic_kind(), "In-place reload failed");
                             replica_err = "In-place reload failed; see server logs for details".into();
                             replica_restored = snap.session.is_healthy();
                         }
@@ -2123,7 +2213,7 @@ impl ReplicaSupervisor {
                         engine_config: rep_cfg,
                     };
                     match sup
-                        .resolve_or_provision_model_venv(&uid, &rep_req, &adapter_mode, &cancel_flag)
+                        .resolve_or_provision_model_venv(&uid, &mut rep_req, &adapter_mode, &cancel_flag)
                         .await
                     {
                         Ok(new_venv) => {
@@ -2206,7 +2296,8 @@ impl ReplicaSupervisor {
                                             match old.shutdown().await {
                                                 Ok(_) => replica_ok = true,
                                                 Err(e) => {
-                                                    tracing::warn!(model_uid = %uid, error = %e, "Could not retire old replica");
+                                                    tracing::warn!(target: crate::WORKER_PROGRESS_LOG_TARGET,
+                                                        model_uid = ?uid, error_kind = e.diagnostic_kind(), "Could not retire old replica");
                                                     replica_err = "Could not retire the old replica; see server logs for details".into();
                                                 }
                                             }
@@ -2224,7 +2315,8 @@ impl ReplicaSupervisor {
                                     }
                                 }
                                 Err(e) => {
-                                    tracing::warn!(model_uid = %uid, error = %e, "Replacement replica failed");
+                                    tracing::warn!(target: crate::WORKER_PROGRESS_LOG_TARGET,
+                                        model_uid = ?uid, error_kind = e.diagnostic_kind(), "Replacement replica failed");
                                     replica_err = "Replacement replica failed; see server logs for details".into();
                                     // Existing replica stays alive and serving!
                                     replica_restored = snap.session.is_healthy();
@@ -2232,7 +2324,8 @@ impl ReplicaSupervisor {
                             }
                         }
                         Err(e) => {
-                            tracing::warn!(model_uid = %uid, error = %e, "Could not prepare replacement replica");
+                            tracing::warn!(target: crate::WORKER_PROGRESS_LOG_TARGET,
+                                model_uid = ?uid, error_kind = e.diagnostic_kind(), "Could not prepare replacement replica");
                             replica_err = "Could not prepare the replacement replica; see server logs for details".into();
                             replica_restored = snap.session.is_healthy();
                         }

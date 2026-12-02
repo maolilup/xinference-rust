@@ -1,3 +1,4 @@
+mod asset_specs;
 pub mod auto_register_llm;
 mod builtin_catalog;
 pub mod catalog_updater;
@@ -12,6 +13,7 @@ pub mod vllm_supported;
 pub use builtin_catalog::CatalogEntry;
 pub use model_type::ModelType;
 pub use registry_facade::{CatalogStats, RegistryError, RegistryFacade};
+pub use version_builder::extract_quantizations;
 pub use vllm_supported::{installed_vllm_version, vllm_supported_response};
 
 #[cfg(test)]

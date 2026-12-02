@@ -22,5 +22,8 @@ thiserror.workspace = true
 tracing.workspace = true
 xf-config = { path = "../xf-config" }
 
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 tempfile.workspace = true

@@ -199,7 +199,7 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
     )?;
     if args.hosted {
         // The managed API child owns the local runtime log.
-        init_tracing(&args.log_level, None)?;
+        let _runtime_log = init_tracing(&args.log_level, None)?;
         let exe_path = std::env::current_exe()?;
         let child_args: Vec<String> = std::env::args()
             .skip(1)
@@ -258,7 +258,7 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
     } else {
         None
     };
-    init_tracing(&args.log_level, Some(&paths.log_dir))?;
+    let runtime_log = init_tracing(&args.log_level, Some(&paths.log_dir))?;
     let auth = AuthFacade::open(&paths, auth_cfg)?;
     let setup_token = if auth_enabled { auth.setup_token()? } else { None };
 
@@ -364,7 +364,7 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
         bind_addr,
     });
 
-    let app = build_router(state);
+    let app = build_router(state).layer(axum::Extension(runtime_log.health()));
     tracing::info!(
         target: RUNTIME_LOG_TARGET,
         "xf-server listening on http://{} (startup {} ms)",
