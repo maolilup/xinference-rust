@@ -112,11 +112,24 @@ def _load_matching_builtin_families(
     if not os.path.isdir(models_dir):
         return []
 
-    candidate_files: List[str] = []
-    direct = os.path.join(models_dir, f"{model_name}.json")
-    if os.path.isfile(direct):
-        candidate_files.append(direct)
+    # Bundled v4.2.0 families have one JSON file per name. Treat launch names as
+    # file names only when they cannot select a path outside the catalog.
+    direct = None
+    if model_name and not any(separator in model_name for separator in ("/", "\\", ":", "\0")):
+        direct = os.path.join(models_dir, f"{model_name}.json")
+        if os.path.isfile(direct):
+            matches = _parse_matching_families_from_file(
+                direct,
+                model_name,
+                is_builtin=True,
+                llm_family_cls=llm_family_cls,
+                flatten_quantizations=flatten_quantizations,
+                family_identity_key=family_identity_key,
+            )
+            if matches:
+                return matches
 
+    candidate_files: List[str] = []
     needle = f'"{model_name}"'
     for fname in sorted(os.listdir(models_dir)):
         if not fname.endswith(".json"):

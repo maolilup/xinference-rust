@@ -127,6 +127,13 @@ def _install_lazy_model_pkg_shim() -> None:
         pkg.__package__ = "xinference.model"
         sys.modules["xinference.model"] = pkg
 
+        if getattr(xinference, "__version__", None) == "4.2.0":
+            from .registry_imports import install_lazy_registry_lookup
+            from .worker_type_imports import install_worker_types_finder
+
+            install_lazy_registry_lookup()
+            install_worker_types_finder()
+
     from xinference.model.cache_manager import CacheManager  # type: ignore
 
     _wrap_cache_method_two_tier(CacheManager)

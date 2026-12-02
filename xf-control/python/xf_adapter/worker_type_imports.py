@@ -1,0 +1,42 @@
+"""Use v4.2.0's optional Anthropic type fallback in model worker processes."""
+
+from __future__ import annotations
+
+import builtins
+import sys
+from importlib.machinery import PathFinder, SourceFileLoader
+
+
+class _WorkerTypesLoader(SourceFileLoader):
+    def exec_module(self, module):
+        normal_import = builtins.__import__
+
+        def import_during_type_setup(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "anthropic.types" and level == 0:
+                raise ImportError("Optional Anthropic API types are deferred in model workers")
+            return normal_import(name, globals, locals, fromlist, level)
+
+        scoped = vars(builtins).copy()
+        scoped["__import__"] = import_during_type_setup
+        module.__dict__["__builtins__"] = scoped
+        try:
+            super().exec_module(module)
+        finally:
+            # Functions defined by the module retain a reference to this dictionary.
+            scoped["__import__"] = normal_import
+
+
+class _WorkerTypesFinder:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname != "xinference.types" or "anthropic.types" in sys.modules:
+            return None
+        spec = PathFinder.find_spec(fullname, path, target)
+        if spec is None or not isinstance(spec.loader, SourceFileLoader):
+            return None
+        spec.loader = _WorkerTypesLoader(fullname, spec.loader.path)
+        return spec
+
+
+def install_worker_types_finder() -> None:
+    # The adapter calls this only when it creates its private v4.2.0 model shim.
+    sys.meta_path.insert(0, _WorkerTypesFinder())
