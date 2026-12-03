@@ -167,10 +167,17 @@ def _ensure_builtin_registered(
     mod_name = mod_map.get(model_type)
     if not mod_name:
         return
-    mod = importlib.import_module(mod_name)
-    reg_fn = getattr(mod, "register_builtin_model", None)
-    if callable(reg_fn):
-        reg_fn()
+    if model_type == "embedding":
+        from .embedding_lazy_registry import register_single_embedding_family
+
+        registered = register_single_embedding_family(model_name, model_engine)
+    else:
+        registered = False
+    if not registered:
+        mod = importlib.import_module(mod_name)
+        reg_fn = getattr(mod, "register_builtin_model", None)
+        if callable(reg_fn):
+            reg_fn()
     if model_type == "LLM":
         from xinference.model.llm.cache_manager import LLMCacheManager  # type: ignore
 
