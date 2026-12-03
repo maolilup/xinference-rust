@@ -12,11 +12,12 @@ Guarantees:
 
 from __future__ import annotations
 
-import importlib.util
 import os
 import site
 import sys
 from typing import Dict, List, Optional, Set, Tuple
+
+from .module_probe import find_module_spec, package_provenance
 
 SKIPPED_PTH_NAMES = frozenset({"_xinference_parent.pth"})
 
@@ -143,7 +144,7 @@ def initialize_venv_and_abi() -> Dict[str, object]:
 
 
 def collect_env_probe(
-    bootstrap_info: Dict[str, object], *, probe_xinference: bool = True
+    bootstrap_info: Dict[str, object], *, probe_xinference: bool = True, verify_imports: bool = False
 ) -> Dict[str, object]:
     """Collect module provenance & ABI metadata for the Rust `HELLO` self-check."""
     xinference_file: Optional[str] = None
@@ -153,27 +154,10 @@ def collect_env_probe(
     native_modules: Dict[str, str] = {}
 
     if probe_xinference:
-        try:
-            import xinference  # type: ignore
-
-            xinference_file = getattr(xinference, "__file__", None)
-            xinference_version = getattr(xinference, "__version__", None)
-        except Exception as exc:
-            xinference_version = f"IMPORT_ERROR:{type(exc).__name__}:{exc}"
-
-        try:
-            import importlib.metadata as _ilm
-            import xoscar  # type: ignore
-
-            xoscar_file = getattr(xoscar, "__file__", None)
-            xoscar_version = getattr(xoscar, "__version__", None)
-            if not xoscar_version or xoscar_version.startswith("0+"):
-                try:
-                    xoscar_version = _ilm.version("xoscar")
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        xinference_file, xinference_version = package_provenance(
+            "xinference", verify_import=verify_imports
+        )
+        xoscar_file, xoscar_version = package_provenance("xoscar", verify_import=verify_imports)
 
     # Locate key native extension binaries without initializing CUDA or allocating VRAM.
     for mod_name in (
@@ -183,7 +167,7 @@ def collect_env_probe(
         "torch",
     ):
         try:
-            spec = importlib.util.find_spec(mod_name)
+            spec = find_module_spec(mod_name)
             if spec and spec.origin:
                 native_modules[mod_name] = spec.origin
         except Exception:

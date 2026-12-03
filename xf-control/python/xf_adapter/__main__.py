@@ -18,7 +18,11 @@ def main() -> int:
         from .dual_channel_host import DualChannelHost
 
         adapter_mode = os.environ.get("XF_ADAPTER_MODE", "mock")
-        env_probe = collect_env_probe(bootstrap, probe_xinference=adapter_mode in ("selfcheck", "model"))
+        env_probe = collect_env_probe(
+            bootstrap,
+            probe_xinference=adapter_mode in ("selfcheck", "model"),
+            verify_imports=adapter_mode == "selfcheck",
+        )
         host = DualChannelHost(
             runtime_id=os.environ["XF_RUNTIME_ID"],
             generation=int(os.environ.get("XF_GENERATION", "1")),
