@@ -126,6 +126,10 @@ pub fn build_adapter_spawn_spec(
         launch.ipc.cancel_wait_window_ms.to_string(),
     );
     env_map.insert(
+        "XF_SHUTDOWN_GRACE_MS".to_string(),
+        launch.ipc.shutdown_grace_ms.to_string(),
+    );
+    env_map.insert(
         "XF_SETTLED_CAPACITY".to_string(),
         launch.ipc.settled_capacity.to_string(),
     );

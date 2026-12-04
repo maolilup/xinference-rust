@@ -19,6 +19,7 @@ import time
 import types
 from typing import Any, Dict, Iterator, Optional
 
+from .batch_inference_loop import BatchInferenceLoop
 from .realtime_host import (
     MockRealtimeAdapter,
     RealtimeEndpointError,
@@ -344,6 +345,7 @@ class ModelEngineHost:
         self._reconfiguring = False
         self._quarantined = False
         self._realtime = RealtimeRuntimeHost()
+        self._batch_loop: BatchInferenceLoop | None = None
 
     def load_model(
         self, params: Dict[str, Any], *, cancel_event=None, emit_progress=None
@@ -393,6 +395,8 @@ class ModelEngineHost:
                 ctx_len = getattr(spec, "context_length", None)
 
             self._model = model
+            if params["model_type"] in ("embedding", "rerank"):
+                self._batch_loop = BatchInferenceLoop()
             self._meta = {
                 "model_uid": params["model_uid"],
                 "model_type": params["model_type"],
@@ -409,6 +413,11 @@ class ModelEngineHost:
                 "cuda_allocated_mib": cuda_allocated_mib,
             }
             return {"status": "loaded", **self._meta}
+
+    @property
+    def batch_loop(self) -> BatchInferenceLoop | None:
+        """Only borrow this loop while holding an active model call."""
+        return self._batch_loop
 
     @contextlib.contextmanager
     def using_model(self) -> Iterator[Any]:
@@ -472,11 +481,33 @@ class ModelEngineHost:
             self._active_realtime -= 1
             self._cond.notify_all()
 
-    def stop_realtime(self) -> None:
-        with self._lifecycle_lock:
+    def shutdown(self, *, timeout: float) -> bool:
+        """Try to clean up an exiting worker within the remaining IPC grace period."""
+        deadline = time.monotonic() + timeout
+        if not self._lifecycle_lock.acquire(timeout=timeout):
+            return False
+        try:
             with self._cond:
                 self._quarantined = True
-            self._realtime.stop()
+            self._realtime.stop(timeout=max(0.0, deadline - time.monotonic()))
+            if self._batch_loop is None:
+                return True
+            with self._cond:
+                drained = self._cond.wait_for(
+                    lambda: self._active_calls == 0,
+                    timeout=max(0.0, deadline - time.monotonic()),
+                )
+            if not drained:
+                return False
+            return self._close_batch_loop(timeout=max(0.0, deadline - time.monotonic()))
+        finally:
+            self._lifecycle_lock.release()
+
+    def _close_batch_loop(self, *, timeout: float | None = None) -> bool:
+        if self._batch_loop is not None and not self._batch_loop.close(timeout=timeout):
+            return False
+        self._batch_loop = None
+        return True
 
     def transcribe(self, params: Dict[str, Any], audio_bytes: bytes) -> Any:
         with self.using_model() as model:
@@ -558,6 +589,8 @@ class ModelEngineHost:
                 while self._active_calls or self._active_realtime:
                     self._cond.wait()
                 t0 = time.perf_counter()
+            self._close_batch_loop()
+            with self._cond:
                 self._model = None
                 self._meta = {}
             gc.collect()

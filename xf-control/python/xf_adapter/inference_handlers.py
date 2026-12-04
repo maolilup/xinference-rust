@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from .cancel_hooks import (
     RequestCancelledError,
@@ -28,6 +28,9 @@ from .cancel_hooks import (
 )
 from .framing import HARD_MAX_DATA_CHUNK_BYTES
 from .sdapi_progressor import SdapiProgressor
+
+if TYPE_CHECKING:
+    from .batch_inference_loop import BatchInferenceLoop
 
 EmitJsonFn = Callable[[Dict[str, Any]], None]
 EmitBinaryFn = Callable[[bytes], None]
@@ -73,6 +76,16 @@ def _resolve_awaitable(res: Any) -> Any:
     if inspect.isawaitable(res):
         return asyncio.run(res)
     return res
+
+
+def _call_batch_inference(
+    model: Any, call: Callable[[], Any], cancel_event: threading.Event,
+    batch_loop: BatchInferenceLoop | None,
+) -> Any:
+    if batch_loop is not None:
+        return batch_loop.run(model, call, cancel_event)
+    with TorchCancelGuard(model, cancel_event):
+        return _resolve_awaitable(call())
 
 
 def _is_stream_result(res: Any) -> bool:
@@ -233,6 +246,8 @@ def dispatch_real_inference(
     cancel_event: threading.Event,
     emit_json: EmitJsonFn,
     emit_binary: EmitBinaryFn,
+    *,
+    batch_loop: BatchInferenceLoop | None = None,
 ) -> Dict[str, Any]:
     """Execute a real loaded `v4.2.0` model method with cooperative cancellation."""
     if cancel_event.is_set():
@@ -472,8 +487,9 @@ def dispatch_real_inference(
         inp = params.get("input")
         encoding_format = params.get("encoding_format")
         kwargs = dict(params.get("kwargs") or {})
-        with TorchCancelGuard(model, cancel_event):
-            res = _resolve_awaitable(model.create_embedding(inp, **kwargs))
+        res = _call_batch_inference(
+            model, lambda: model.create_embedding(inp, **kwargs), cancel_event, batch_loop,
+        )
         if encoding_format == "base64" and isinstance(res, dict):
             return _encode_embeddings_base64(res)
         return res
@@ -485,18 +501,20 @@ def dispatch_real_inference(
 
     if method == "rerank":
         kwargs = dict(params.get("kwargs") or {})
-        with TorchCancelGuard(model, cancel_event):
-            return _resolve_awaitable(
-                model.rerank(
-                    documents=params.get("documents") or [],
-                    query=params.get("query"),
-                    top_n=params.get("top_n"),
-                    max_chunks_per_doc=params.get("max_chunks_per_doc"),
-                    return_documents=bool(params.get("return_documents", False)),
-                    return_len=bool(params.get("return_len", False)),
-                    **kwargs,
-                )
-            )
+        return _call_batch_inference(
+            model,
+            lambda: model.rerank(
+                documents=params.get("documents") or [],
+                query=params.get("query"),
+                top_n=params.get("top_n"),
+                max_chunks_per_doc=params.get("max_chunks_per_doc"),
+                return_documents=bool(params.get("return_documents", False)),
+                return_len=bool(params.get("return_len", False)),
+                **kwargs,
+            ),
+            cancel_event,
+            batch_loop,
+        )
 
     # ---------------- IMAGE / OCR ----------------
     if method == "image_generations":

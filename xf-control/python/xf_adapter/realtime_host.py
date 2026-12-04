@@ -204,17 +204,20 @@ class RealtimeRuntimeHost:
                 await self._runtime.stop()
                 self._runtime = None
 
-    def stop(self) -> None:
+    def stop(self, *, timeout: float | None = None) -> None:
         loop = self._loop
         if loop is None:
             return
-        from xinference.core.realtime.protocol import RealtimeLimits  # type: ignore
+        if timeout is None:
+            from xinference.core.realtime.protocol import RealtimeLimits  # type: ignore
+
+            timeout = RealtimeLimits.drain_timeout
 
         if self._stop_future is None:
             self._stop_future = asyncio.run_coroutine_threadsafe(self._stop_runtime(), loop)
         # A timed-out waiter leaves this future and the runtime owned for the next stop.
         try:
-            self._stop_future.result(timeout=RealtimeLimits.drain_timeout)
+            self._stop_future.result(timeout=timeout)
         except TimeoutError as exc:
             raise RealtimeEndpointError("endpoint_unavailable", "Realtime native work is still draining") from exc
         self._stop_future = None

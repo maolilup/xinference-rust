@@ -59,6 +59,7 @@ class DualChannelHost:
         cancel_wait_ms: int,
         settled_capacity: int,
         data_chunk_bytes: int,
+        shutdown_grace_ms: int,
         max_in_flight: int = 1,
     ) -> None:
         self._runtime_id = runtime_id
@@ -69,6 +70,7 @@ class DualChannelHost:
         self._env_probe = env_probe
         self._adapter_mode = adapter_mode
         self._data_chunk_bytes = min(data_chunk_bytes, HARD_MAX_DATA_CHUNK_BYTES)
+        self._shutdown_grace_seconds = shutdown_grace_ms / 1000.0
 
         self._ledger = RequestLedger(
             max_settled=settled_capacity,
@@ -372,6 +374,7 @@ class DualChannelHost:
                             entry.cancel_event,
                             _emit_json,
                             _emit_binary,
+                            batch_loop=self._engine.batch_loop,
                         )
                 with self._data_send_lock:
                     if self._adapter_mode == "mock" and res is None:
@@ -504,15 +507,16 @@ class DualChannelHost:
         try:
             self._data_loop()
         finally:
+            shutdown_deadline = time.monotonic() + self._shutdown_grace_seconds
+
+            def remaining() -> float:
+                return max(0.0, shutdown_deadline - time.monotonic())
+
             if self._invalidated_notified and ctrl_thread.is_alive():
                 # Let the coordinator read FRAME_GENERATION_INVALIDATED and send FRAME_SHUTDOWN
                 # before tearing down the control socket (prevents Windows WSAECONNRESET 10054).
-                ctrl_thread.join(timeout=0.5)
+                ctrl_thread.join(timeout=min(0.5, remaining()))
             self._stop_event.set()
-            try:
-                self._engine.stop_realtime()
-            except Exception:
-                pass
             for sock in (self._data_sock, self._control_sock):
                 if sock is not None:
                     try:
@@ -523,5 +527,9 @@ class DualChannelHost:
                         sock.close()
                     except OSError:
                         pass
-            ctrl_thread.join(timeout=1.0)
-            watch_thread.join(timeout=1.0)
+            try:
+                self._engine.shutdown(timeout=remaining())
+            except Exception:
+                pass
+            ctrl_thread.join(timeout=remaining())
+            watch_thread.join(timeout=remaining())

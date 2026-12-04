@@ -8,15 +8,19 @@ from __future__ import annotations
 
 import sys
 import threading
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Protocol, Tuple
 
 
 class RequestCancelledError(Exception):
     """Raised cooperatively inside an active inference call when CANCEL arrives."""
 
 
+class CancellationSignal(Protocol):
+    def is_set(self) -> bool: ...
+
+
 _HOOK_LOCK = threading.Lock()
-_THREAD_CANCEL_STACKS: Dict[int, List[threading.Event]] = {}
+_THREAD_CANCEL_STACKS: Dict[int, List[CancellationSignal]] = {}
 # Keyed by `id(mod)` -> [mod_ref, removable_handle, refcount]
 _MODULE_HOOKS: Dict[int, List[Any]] = {}
 
@@ -81,7 +85,7 @@ class TorchCancelGuard:
     PyTorch modules so concurrent requests on a shared model only observe their own thread's
     `cancel_event` and abort cleanly without cancelling sibling threads."""
 
-    def __init__(self, model_wrapper: Any, cancel_event: threading.Event) -> None:
+    def __init__(self, model_wrapper: Any, cancel_event: CancellationSignal) -> None:
         self._model_wrapper = model_wrapper
         self._cancel_event = cancel_event
         self._owner_tid: Optional[int] = None
