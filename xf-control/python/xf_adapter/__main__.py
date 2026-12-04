@@ -10,6 +10,8 @@ import sys
 from .bootstrap_env import collect_env_probe, initialize_venv_and_abi
 from .worker_diagnostics import classify_failure, report
 
+_DEFAULT_SHUTDOWN_GRACE_MS = 2_000
+
 
 def main() -> int:
     report("bootstrap", "started")
@@ -34,6 +36,7 @@ def main() -> int:
             cancel_wait_ms=int(os.environ.get("XF_CANCEL_WAIT_MS", "30000")),
             settled_capacity=int(os.environ.get("XF_SETTLED_CAPACITY", "4096")),
             data_chunk_bytes=int(os.environ.get("XF_DATA_CHUNK_BYTES", "65536")),
+            shutdown_grace_ms=int(os.environ.get("XF_SHUTDOWN_GRACE_MS", _DEFAULT_SHUTDOWN_GRACE_MS)),
             max_in_flight=int(os.environ.get("XF_MAX_IN_FLIGHT", "1")),
         )
     except Exception as exc:
