@@ -136,6 +136,29 @@ class VenvProvisionerTests(unittest.TestCase):
             packages, _, _, _ = venv_provisioner._resolve_packages_from_v420(self.payload)
         self.assertEqual(packages, ["diffusers==0.35.0", explicit])
 
+    def test_diffusers_and_transformers_git_urls_participate_in_joint_resolution(self):
+        diffusers = "git+https://github.com/huggingface/diffusers"
+        pinned = f"{diffusers}.git@refs/pull/14412/head"
+        transformers = "git+https://github.com/huggingface/transformers.git@main"
+        inactive = f'{transformers} ; python_version >= "99"'
+        unrelated = "git+https://github.com/example/diffusers-toolkit"
+        subdirectory = f"{diffusers}#subdirectory=examples/toolkit"
+        cases = (
+            ([diffusers], [diffusers, "transformers"]),
+            ([pinned], [pinned, "transformers"]),
+            ([diffusers, transformers], [diffusers, transformers]),
+            ([diffusers, inactive], [diffusers, inactive, "transformers"]),
+            ([f'{diffusers} ; #engine# == "diffusers"'], []),
+            ([unrelated, subdirectory], [unrelated, subdirectory]),
+        )
+        for declared, expected in cases:
+            family = SimpleNamespace(virtualenv=SimpleNamespace(packages=declared))
+            with self.subTest(declared=declared), patch.object(
+                venv_provisioner, "_resolve_model_family", return_value=family
+            ):
+                packages, _, _, _ = venv_provisioner._resolve_packages_from_v420(self.payload)
+                self.assertEqual(packages, expected)
+
     def test_explicit_package_source_remains_authoritative(self):
         self.payload["index_url"] = "https://packages.example.invalid/simple"
         _, _, _, options = venv_provisioner._resolve_packages_from_v420(self.payload)

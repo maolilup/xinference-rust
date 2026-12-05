@@ -17,6 +17,7 @@ import sys
 import tempfile
 from contextlib import redirect_stdout
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlsplit
 
 from .bootstrap_env import initialize_venv_and_abi
 from .model_engine import _ensure_builtin_registered, _install_lazy_model_pkg_shim
@@ -154,7 +155,23 @@ def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], Lis
         try:
             requirement = Requirement(spec)
         except InvalidRequirement:
-            return None
+            if not spec.startswith("git+"):
+                return None
+            # Older catalog entries use pip's bare Git URL form. Infer only
+            # the two runtime package names involved in joint resolution.
+            try:
+                source = urlsplit(spec.split(maxsplit=1)[0])
+                fragment = parse_qs(source.fragment, keep_blank_values=True)
+                path = source.path.partition("@")[0].rstrip("/")
+                repository = path.rsplit("/", 1)[-1].lower().removesuffix(".git")
+                if "subdirectory" in fragment and "egg" not in fragment:
+                    return None
+                name = canonicalize_name(fragment.get("egg", [repository])[0])
+                if name not in {"diffusers", "transformers"}:
+                    return None
+                requirement = Requirement(f"{name} @ {spec}")
+            except ValueError:
+                return None
         if requirement.marker is None or requirement.marker.evaluate():
             return canonicalize_name(requirement.name)
         return None
