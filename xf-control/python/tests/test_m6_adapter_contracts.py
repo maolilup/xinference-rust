@@ -2,12 +2,14 @@
 
 import asyncio
 import concurrent.futures
+import os
 import sys
 import threading
 import unittest
 from types import ModuleType, SimpleNamespace
 from unittest import mock
 
+from xf_adapter.bootstrap_env import initialize_venv_and_abi
 from xf_adapter.inference_handlers import dispatch_real_inference
 from xf_adapter.model_engine import ModelEngineHost, RealtimeEndpointError, _create_single_modality_instance
 from xf_adapter.request_ledger import RequestRejectedError
@@ -45,6 +47,33 @@ class _DummyLlmModel:
 
 
 class AdapterM6ContractsTests(unittest.TestCase):
+    def test_bootstrap_normalizes_virtualenv_flag_before_upstream_imports(self):
+        with mock.patch("xf_adapter.bootstrap_env._find_venv_root", return_value=(None, {})):
+            for value, expected in (("true", "1"), ("false", "0"), (" ON ", "1"), (" Off ", "0")):
+                with self.subTest(value=value), mock.patch.dict(os.environ, {
+                    "XINFERENCE_ENABLE_VIRTUAL_ENV": value, "XF_ABI_SITE_PACKAGES": "",
+                }):
+                    initialize_venv_and_abi()
+                    self.assertEqual(os.environ["XINFERENCE_ENABLE_VIRTUAL_ENV"], expected)
+
+    def test_old_media_default_uses_upstream_engine_selection(self):
+        utils = ModuleType("xinference.model.utils")
+        utils.resolve_download_hub = lambda hub, _: hub
+        for kind in ("audio", "image", "video", "world"):
+            with self.subTest(kind=kind):
+                core = ModuleType(f"xinference.model.{kind}.core")
+                setattr(core, f"create_{kind}_model_instance", lambda *args, **kwargs: kwargs)
+                with mock.patch.dict(sys.modules, {utils.__name__: utils, core.__name__: core}):
+                    result = _create_single_modality_instance({
+                        "model_uid": "model-rep0", "model_name": "fixture", "model_type": kind,
+                        "model_engine": "default", "quantization": "Q4_K_M",
+                        "kwargs": {"trust_remote_code": True, "model_engine": "default"},
+                    })
+                self.assertIsNone(result.get("model_engine"))
+                self.assertNotIn("trust_remote_code", result)
+                if kind == "video":
+                    self.assertEqual(result["quantization"], "Q4_K_M")
+
     def test_image_creation_receives_the_selected_engine_format_and_quantization(self):
         utils = ModuleType("xinference.model.utils")
         utils.resolve_download_hub = lambda hub, _: hub

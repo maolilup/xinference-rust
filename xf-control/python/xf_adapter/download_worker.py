@@ -29,7 +29,6 @@ def _update_db(
     status: str | None = None,
     progress: float | None = None,
     download_files: List[Dict[str, Any]] | None = None,
-    error: str | None = None,
     model_version: str | None = None,
 ) -> None:
     if not db_path:
@@ -49,9 +48,6 @@ def _update_db(
         if download_files is not None:
             sets.append("download_files = ?")
             vals.append(json.dumps(download_files, ensure_ascii=False))
-        if error is not None:
-            sets.append("error = ?")
-            vals.append(error)
         if model_version is not None:
             sets.append("model_version = ?")
             vals.append(model_version)
@@ -328,11 +324,15 @@ def _download() -> int:
         result_path.write_text(json.dumps({"version_info": version_info}), encoding="utf-8")
         return 0
     except Exception as exc:
-        err_msg = f"{type(exc).__name__}: {exc}"
-        _update_db(db_path, cache_uid, error=err_msg)
         status = 400 if isinstance(exc, ValueError) else 503 if isinstance(exc, RuntimeError) else 500
-        result_path.write_text(json.dumps({"status": status, "detail": str(exc)}), encoding="utf-8")
-        report("download", "failed", hub_launch_error(exc) or classify_failure(exc))
+        if mirror_dir_str and isinstance(exc, FileNotFoundError):
+            code = "download_mirror_file_missing"
+        else:
+            code = hub_launch_error(exc) or (
+                "download_invalid_parameters" if status == 400 else "download_failed"
+            )
+        result_path.write_text(json.dumps({"status": status, "code": code}), encoding="utf-8")
+        report("download", "failed", code)
         return 1
 
 

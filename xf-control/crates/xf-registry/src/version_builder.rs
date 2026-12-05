@@ -63,6 +63,14 @@ pub(crate) fn build_model_versions(
 }
 
 pub fn extract_quantizations(spec: &Value) -> Vec<String> {
+    let mut out = declared_quantizations(spec);
+    if out.is_empty() {
+        out.push("none".to_string());
+    }
+    out
+}
+
+pub(crate) fn declared_quantizations(spec: &Value) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(arr) = spec.get("quantizations").and_then(Value::as_array) {
         for q in arr {
@@ -90,9 +98,6 @@ pub fn extract_quantizations(spec: &Value) -> Vec<String> {
                 }
             }
         }
-    }
-    if out.is_empty() {
-        out.push("none".to_string());
     }
     out
 }

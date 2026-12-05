@@ -9,12 +9,29 @@ use serde_json::{json, Value};
 use xf_config::AbiBaseConfig;
 use xf_process::{RawProcessSpawn, ResolvedVenv};
 
+use crate::dual_channel_session::RuntimeError;
 use crate::replica_supervisor::{validate_path_segment, LaunchModelRequest, SupervisorError};
 use crate::worker_diagnostics::WorkerDiagnostics;
 
 const PROVISION_TIMEOUT: Duration = Duration::from_secs(600);
 const PROVISION_JOB_REAP_TIMEOUT_MS: u64 = 5_000;
-const IMAGE_ENGINE_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(60);
+const MODEL_ENGINE_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(60);
+const DEPENDENCY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const REPAIRED_VENV_SUFFIX: &str = "+xf-deps1";
+const REPAIRED_VENV_READY: &str = ".xf-dependencies-ready";
+
+pub(crate) fn is_selectable_venv(path: &Path) -> bool {
+    path.join("pyvenv.cfg").is_file()
+        && (!path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(REPAIRED_VENV_SUFFIX))
+            || path.join(REPAIRED_VENV_READY).is_file())
+}
+
+fn dependency_setup_failed(code: &str) -> SupervisorError {
+    RuntimeError::RemoteError {
+        code: code.into(),
+        message: "Model environment setup failed".into(),
+    }.into()
+}
 
 pub(crate) fn resolve_configured_venv(
     path: &Path,
@@ -81,16 +98,22 @@ impl VenvProvisioner {
         self.auto_create_venv
     }
 
-    fn resolve_base_python(&self) -> Result<BaseProvisionerPython, SupervisorError> {
+    fn resolve_base_python(
+        &self,
+        required_abi: Option<&str>,
+    ) -> Result<BaseProvisionerPython, SupervisorError> {
         if let Some(explicit) = std::env::var_os("XF_PROVISIONER_PYTHON").filter(|v| !v.is_empty()) {
             let py_path = PathBuf::from(explicit);
-            if let Some(base) = self.inspect_python_candidate(&py_path) {
+            if let Some(base) = self.inspect_python_candidate(&py_path).filter(|base| {
+                required_abi.is_none_or(|abi| base.python_version.split('.').take(2).eq(abi.split('.')))
+            }) {
                 return Ok(base);
             }
         }
 
         if let Some(ref fb) = self.fallback_python_venv {
-            if let Ok(resolved) = ResolvedVenv::resolve(fb, &self.abi_config, true) {
+            if let Some(resolved) = ResolvedVenv::resolve(fb, &self.abi_config, true).ok()
+                .filter(|resolved| required_abi.is_none_or(|abi| abi == resolved.python_abi)) {
                 return Ok(BaseProvisionerPython {
                     python_exe: resolved.python_executable,
                     python_version: resolved.python_version,
@@ -99,11 +122,15 @@ impl VenvProvisioner {
             }
         }
 
-        for abi in ["3.12", "3.11", "3.10", "3.13"] {
+        let abis = required_abi
+            .as_ref()
+            .map_or(["3.12", "3.11", "3.10", "3.13"].as_slice(), std::slice::from_ref);
+        for &abi in abis {
             if let Some(paths) = self.abi_config.base_paths_for_abi(abi) {
                 for sp in paths {
                     if let Some(venv_root) = sp.parent().and_then(Path::parent) {
-                        if let Ok(resolved) = ResolvedVenv::resolve(venv_root, &self.abi_config, true) {
+                        if let Some(resolved) = ResolvedVenv::resolve(venv_root, &self.abi_config, true).ok()
+                            .filter(|resolved| abi == resolved.python_abi) {
                             return Ok(BaseProvisionerPython {
                                 python_exe: resolved.python_executable,
                                 python_version: resolved.python_version,
@@ -115,6 +142,9 @@ impl VenvProvisioner {
             }
         }
 
+        if required_abi.is_some() {
+            return Err(dependency_setup_failed("launch_environment_setup"));
+        }
         Err(SupervisorError::BadRequest(
             "No provisioner base Python found; configure fallback venv or ABI base with a Python environment"
                 .to_string(),
@@ -173,41 +203,46 @@ impl VenvProvisioner {
             .join(python_version))
     }
 
-    pub(super) async fn resolve_image_engine(
+    pub(super) async fn resolve_model_engine(
         &self,
         request: &LaunchModelRequest,
         xinference_home: &Path,
     ) -> Result<Option<String>, SupervisorError> {
-        let Ok(base) = self.resolve_base_python() else {
+        let Ok(base) = self.resolve_base_python(None) else {
             return Ok(None);
         };
         let payload = json!({
+            "model_type": request.model_type,
             "model_name": request.model_name,
             "model_format": request.model_format,
             "gguf_quantization": request.extra_kwargs.get("gguf_quantization"),
             "gguf_model_path": request.extra_kwargs.get("gguf_model_path"),
         }).to_string();
         let mut cmd = tokio::process::Command::new(&base.python_exe);
-        cmd.args(["-S", "-B", "-m", "xf_adapter.venv_provisioner", "--resolve-image-engine", "--payload-json", &payload]);
+        cmd.args(["-P", "-S", "-B", "-m", "xf_adapter.venv_provisioner", "--resolve-model-engine", "--payload-json", &payload]);
         cmd.env("PYTHONPATH", &self.abi_config.adapter_python_dir);
         if let Ok(paths) = AbiBaseConfig::join_abi_paths(&base.abi_base_paths) {
             cmd.env("XF_ABI_SITE_PACKAGES", paths);
         }
         cmd.env("XINFERENCE_HOME", xinference_home)
             .envs(self.abi_config.model_environment())
+            .env("XINFERENCE_ENABLE_VIRTUAL_ENV", "1")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
-        let unavailable = || SupervisorError::ServiceUnavailable("Could not resolve the default image engine".into());
-        let output = tokio::time::timeout(IMAGE_ENGINE_RESOLUTION_TIMEOUT, cmd.output())
+        let unavailable = || SupervisorError::ServiceUnavailable("Could not resolve the model's default engine".into());
+        let output = tokio::time::timeout(MODEL_ENGINE_RESOLUTION_TIMEOUT, cmd.output())
             .await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
         if !output.status.success() {
             return Err(unavailable());
         }
         let response: Value = serde_json::from_slice(&output.stdout).map_err(|_| unavailable())?;
+        if response.get("model_engine").is_some_and(Value::is_null) {
+            return Ok(None);
+        }
         let engine = response["model_engine"].as_str().ok_or_else(unavailable)?;
         validate_path_segment("model_engine", engine)?;
         Ok(Some(engine.to_owned()))
@@ -219,15 +254,22 @@ impl VenvProvisioner {
         xinference_home: &Path,
         writable_cache_dir: &Path,
         cancel_flag: &Arc<AtomicBool>,
+        repair_abi: Option<&str>,
     ) -> Result<ResolvedVenv, SupervisorError> {
-        let base = self.resolve_base_python()?;
+        let base = self.resolve_base_python(repair_abi)?;
+        let repair_dependencies = repair_abi.is_some();
         let engine_dir = req
             .model_engine
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_else(|| "default".to_string());
-        let target_dir = self.target_venv_dir(&req.model_name, &engine_dir, &base.python_version)?;
+        let version_dir = if repair_dependencies {
+            format!("{}{}", base.python_version, REPAIRED_VENV_SUFFIX)
+        } else {
+            base.python_version.clone()
+        };
+        let target_dir = self.target_venv_dir(&req.model_name, &engine_dir, &version_dir)?;
 
         let lock = {
             let mut guard = self.provision_locks.lock().unwrap();
@@ -243,10 +285,15 @@ impl VenvProvisioner {
         }
 
         // Another concurrent launch may have completed provisioning while we waited on the lock.
-        if target_dir.join("pyvenv.cfg").is_file()
+        if is_selectable_venv(&target_dir)
             && target_dir.join("Scripts").join("python.exe").is_file()
         {
-            return resolve_configured_venv(&target_dir, &self.abi_config);
+            let resolved = resolve_configured_venv(&target_dir, &self.abi_config)?;
+            if !repair_dependencies || self.existing_dependencies_compatible(&resolved).await? {
+                return Ok(resolved);
+            }
+            // The completed replacement may still be in use. Keep it intact.
+            return Err(dependency_setup_failed("launch_dependency_resolution"));
         }
 
         if target_dir.exists() {
@@ -303,7 +350,7 @@ impl VenvProvisioner {
         let spec = RawProcessSpawn {
             executable: base.python_exe,
             args: vec![
-                "-S".into(), "-B".into(), "-m".into(), "xf_adapter.venv_provisioner".into(),
+                "-P".into(), "-S".into(), "-B".into(), "-m".into(), "xf_adapter.venv_provisioner".into(),
                 "--payload-json".into(), payload.to_string(),
             ],
             current_dir: None,
@@ -350,14 +397,64 @@ impl VenvProvisioner {
 
         if exit_code != 0 {
             reap();
-            return Err(SupervisorError::BadRequest(format!(
-                "Auto-creating virtualenv for `{}` failed (exit {})",
-                req.model_name,
-                exit_code as i32
-            )));
+            return Err(dependency_setup_failed(
+                diagnostics.provision_failure().unwrap_or("launch_environment_setup"),
+            ));
         }
 
-        resolve_configured_venv(&target_dir, &self.abi_config)
+        let resolved = resolve_configured_venv(&target_dir, &self.abi_config).inspect_err(|_| reap())?;
+        let compatible = self.existing_dependencies_compatible(&resolved).await.inspect_err(|_| reap())?;
+        if cancel_flag.load(Ordering::SeqCst) {
+            reap();
+            return Err(SupervisorError::Cancelled(req.model_name.clone()));
+        }
+        if !compatible {
+            reap();
+            return Err(dependency_setup_failed("launch_dependency_resolution"));
+        }
+        if repair_dependencies {
+            std::fs::write(target_dir.join(REPAIRED_VENV_READY), b"").map_err(|_| {
+                reap();
+                dependency_setup_failed("launch_environment_setup")
+            })?;
+        }
+        Ok(resolved)
+    }
+
+    pub(crate) async fn existing_dependencies_compatible(
+        &self,
+        venv: &ResolvedVenv,
+    ) -> Result<bool, SupervisorError> {
+        let site_packages = venv.venv_root.join("Lib").join("site-packages");
+        let has_dedicated_diffusers = std::fs::read_dir(site_packages).is_ok_and(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                entry.file_name().to_str().is_some_and(|name| name.starts_with("diffusers-") && name.ends_with(".dist-info"))
+            })
+        });
+        if !has_dedicated_diffusers {
+            return Ok(true);
+        }
+
+        let mut cmd = tokio::process::Command::new(&venv.python_executable);
+        cmd.args(["-P", "-S", "-B", "-m", "xf_adapter.venv_dependency_probe"])
+            .env("PYTHONPATH", &self.abi_config.adapter_python_dir)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Ok(paths) = AbiBaseConfig::join_abi_paths(&venv.abi_base_paths) {
+            cmd.env("XF_ABI_SITE_PACKAGES", paths);
+        }
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+        let unavailable = || dependency_setup_failed("launch_environment_setup");
+        let output = tokio::time::timeout(DEPENDENCY_PROBE_TIMEOUT, cmd.output())
+            .await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
+        if !output.status.success() {
+            return Err(unavailable());
+        }
+        let result: Value = serde_json::from_slice(&output.stdout).map_err(|_| unavailable())?;
+        result["compatible"].as_bool().ok_or_else(unavailable)
     }
 }
 
@@ -413,6 +510,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn repaired_environment_is_not_selectable_until_marked_ready() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = tmp.path().join("3.12.5");
+        let repaired = tmp.path().join(format!("3.12.5{REPAIRED_VENV_SUFFIX}"));
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&repaired).unwrap();
+        for path in [&original, &repaired] {
+            std::fs::write(path.join("pyvenv.cfg"), b"version = 3.12.5\n").unwrap();
+        }
+        assert!(is_selectable_venv(&original));
+        assert!(!is_selectable_venv(&repaired));
+        std::fs::write(repaired.join(REPAIRED_VENV_READY), b"").unwrap();
+        assert!(is_selectable_venv(&repaired));
+    }
+
+    #[test]
+    fn repairing_an_old_environment_selects_a_base_with_the_same_abi() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_base = |name: &str, version: &str| {
+            let base = tmp.path().join(name);
+            let site = base.join("Lib/site-packages");
+            std::fs::create_dir_all(&site).unwrap();
+            std::fs::create_dir(base.join("Scripts")).unwrap();
+            std::fs::write(base.join("Scripts/python.exe"), b"").unwrap();
+            std::fs::write(base.join("pyvenv.cfg"), format!("version = {version}\n")).unwrap();
+            (base, site)
+        };
+        let (fallback, py312) = make_base("py312", "3.12.5");
+        let (matching, py311) = make_base("py311", "3.11.9");
+        let abi = AbiBaseConfig::from_env(tmp.path().join("adapter"))
+            .with_abi_base("3.11", vec![py311])
+            .with_abi_base("3.12", vec![py312]);
+        let provisioner = VenvProvisioner::new(tmp.path().join("model-envs"), abi, Some(fallback));
+        let selected = provisioner.resolve_base_python(Some("3.11")).unwrap();
+        assert_eq!(selected.python_exe, matching.join("Scripts/python.exe"));
+        assert!(provisioner.resolve_base_python(Some("3.9")).is_err());
+    }
+
     #[tokio::test]
     async fn failed_provision_removes_partial_directory_cleanly() {
         let tmp = tempfile::tempdir().unwrap();
@@ -433,7 +569,7 @@ mod tests {
 
         let flag = Arc::new(AtomicBool::new(false));
         let err = prov
-            .provision_model_venv(&sample_req("new-model", Some("default")), tmp.path(), tmp.path(), &flag)
+            .provision_model_venv(&sample_req("new-model", Some("default")), tmp.path(), tmp.path(), &flag, None)
             .await
             .unwrap_err();
         assert!(matches!(err, SupervisorError::BadRequest(_)));
@@ -455,7 +591,7 @@ mod tests {
 
         let flag = Arc::new(AtomicBool::new(true));
         let err = prov
-            .provision_model_venv(&sample_req("new-model", Some("default")), tmp.path(), tmp.path(), &flag)
+            .provision_model_venv(&sample_req("new-model", Some("default")), tmp.path(), tmp.path(), &flag, None)
             .await
             .unwrap_err();
         assert!(matches!(err, SupervisorError::Cancelled(_)));

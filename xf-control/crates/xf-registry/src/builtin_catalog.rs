@@ -119,22 +119,14 @@ fn overlay_downloaded_builtins(
             items
         };
 
-        let mut downloaded_names = HashSet::new();
         let mut additions = Vec::new();
         for item in items {
-            if let Some(name) = record_name(&item).filter(|name| !name.is_empty()) {
-                downloaded_names.insert(name.to_string());
-                additions.push(CatalogEntry {
-                    model_type,
-                    model_name: name.to_string(),
-                    is_builtin: true,
-                    raw: item,
-                });
-            }
+            append_builtin_record(model_type, item, true, &mut additions);
         }
         if !additions.is_empty() {
+            let downloaded_names: HashSet<_> = additions.iter().map(|entry| entry.model_name.as_str()).collect();
             base.retain(|entry| {
-                !(entry.model_type == model_type && downloaded_names.contains(&entry.model_name))
+                !(entry.model_type == model_type && downloaded_names.contains(entry.model_name.as_str()))
             });
             base.extend(additions);
         }
@@ -216,30 +208,65 @@ fn parse_chunk(tasks: &[(ModelType, PathBuf)]) -> Result<Vec<CatalogEntry>, Regi
         match parsed {
             Value::Array(items) => {
                 for item in items {
-                    if let Some(name) = item.get("model_name").and_then(Value::as_str) {
-                        out.push(CatalogEntry {
-                            model_type: *mt,
-                            model_name: name.to_string(),
-                            is_builtin: true,
-                            raw: item,
-                        });
-                    }
+                    append_builtin_record(*mt, item, false, &mut out);
                 }
             }
             Value::Object(_) => {
-                if let Some(name) = parsed.get("model_name").and_then(Value::as_str) {
-                    out.push(CatalogEntry {
-                        model_type: *mt,
-                        model_name: name.to_string(),
-                        is_builtin: true,
-                        raw: parsed,
-                    });
-                }
+                append_builtin_record(*mt, parsed, false, &mut out);
             }
             _ => {}
         }
     }
     Ok(out)
+}
+
+fn append_builtin_record(
+    model_type: ModelType,
+    mut record: Value,
+    allow_family_name: bool,
+    out: &mut Vec<CatalogEntry>,
+) {
+    // The upstream World loader registers each nested spec by its own name.
+    // Keep its hub map intact because Rust resolves assets later.
+    if model_type == ModelType::World {
+        if let Some(family) = record.as_object_mut() {
+            if let Some(Value::Array(specs)) = family.remove("model_specs") {
+                if !specs.is_empty() {
+                    for spec in specs.into_iter().filter_map(|spec| match spec {
+                        Value::Object(spec) => Some(spec),
+                        _ => None,
+                    }) {
+                        let mut variant = family.clone();
+                        variant.extend(spec);
+                        append_named_builtin_record(model_type, Value::Object(variant), false, out);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    append_named_builtin_record(model_type, record, allow_family_name, out);
+}
+
+fn append_named_builtin_record(
+    model_type: ModelType,
+    record: Value,
+    allow_family_name: bool,
+    out: &mut Vec<CatalogEntry>,
+) {
+    let name = if allow_family_name {
+        record_name(&record)
+    } else {
+        record["model_name"].as_str()
+    };
+    if let Some(name) = name.filter(|name| !name.is_empty()) {
+        out.push(CatalogEntry {
+            model_type,
+            model_name: name.to_owned(),
+            is_builtin: true,
+            raw: record,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +294,43 @@ mod tests {
                 "model_id": format!("org/{name}")
             }]
         })
+    }
+
+    #[test]
+    fn expands_named_world_variants_from_bundled_and_downloaded_catalogs() {
+        let dir = tempdir().unwrap();
+        let packaged = dir.path().join("packaged");
+        let downloaded = dir.path().join("downloaded");
+        let world_dir = packaged.join("world").join("models");
+        fs::create_dir_all(&world_dir).unwrap();
+        fs::create_dir_all(downloaded.join("world")).unwrap();
+        let family = json!([{
+            "model_family": "LingBot-World-V2",
+            "model_format": "pytorch",
+            "virtualenv": {"packages": ["torch"]},
+            "model_specs": [
+                {"model_name": "LingBot-World-V2-14B-Causal-Fast", "model_src": {"huggingface": {"model_id": "org/fast"}}},
+                {"model_name": "LingBot-World-V2-14B-Causal-Pretrain", "model_src": {"huggingface": {"model_id": "org/pretrain"}}}
+            ]
+        }]);
+        fs::write(world_dir.join("LingBot-World-V2.json"), family.to_string()).unwrap();
+        let (catalog, _) = BuiltinCatalog::load(packaged.clone(), downloaded.clone()).unwrap();
+        let entries = catalog.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].model_name, "LingBot-World-V2-14B-Causal-Fast");
+        assert_eq!(entries[0].raw["model_format"], "pytorch");
+        assert_eq!(entries[0].raw["virtualenv"]["packages"], json!(["torch"]));
+        assert_eq!(entries[0].raw["model_src"]["huggingface"]["model_id"], "org/fast");
+        assert!(entries[0].raw.get("model_specs").is_none());
+        drop(entries);
+
+        let mut overlay = family;
+        overlay[0]["model_specs"][0]["model_src"]["huggingface"]["model_id"] = json!("org/fast-updated");
+        fs::write(downloaded_catalog_path(&downloaded, ModelType::World), overlay.to_string()).unwrap();
+        let (catalog, _) = BuiltinCatalog::load(packaged, downloaded).unwrap();
+        let entries = catalog.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].raw["model_src"]["huggingface"]["model_id"], "org/fast-updated");
     }
 
     #[test]

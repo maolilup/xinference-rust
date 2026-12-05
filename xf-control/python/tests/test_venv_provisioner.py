@@ -1,11 +1,61 @@
 import contextlib
 import io
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from xf_adapter import venv_provisioner
+
+
+class VenvDependencyProbeTests(unittest.TestCase):
+    def setUp(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        self.child = Path(temporary, "child")
+        self.base = Path(temporary, "base")
+        self.child.mkdir()
+        self.base.mkdir()
+        self.paths = [str(self.child), str(self.base)]
+
+    @staticmethod
+    def add_distribution(site, name, version, *dependencies):
+        dist = site / f"{name.replace('-', '_')}-{version}.dist-info"
+        dist.mkdir()
+        requires = "".join(f"Requires-Dist: {requirement}\n" for requirement in dependencies)
+        (dist / "METADATA").write_text(
+            f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\n{requires}\n",
+            encoding="utf-8",
+        )
+
+    def test_detects_child_hub_shadowing_inherited_transformers_dependency(self):
+        from xf_adapter.venv_dependency_probe import find_overlay_conflict
+
+        self.add_distribution(self.child, "diffusers", "0.43.0", "huggingface-hub>=1")
+        self.add_distribution(self.base, "transformers", "5.17.0", "huggingface-hub>=1.5,<2")
+        self.add_distribution(self.base, "huggingface-hub", "1.16.1")
+        self.add_distribution(self.child, "huggingface-hub", "2.5.0")
+
+        self.assertEqual(
+            find_overlay_conflict(self.child, self.paths),
+            ("transformers", "huggingface-hub"),
+        )
+
+        self.add_distribution(self.child, "transformers", "5.24.0", "huggingface-hub>=2")
+        self.assertIsNone(find_overlay_conflict(self.child, self.paths))
+
+    def test_skips_base_only_diffusers_and_optional_dependencies(self):
+        from xf_adapter.venv_dependency_probe import find_overlay_conflict
+
+        self.add_distribution(self.base, "diffusers", "0.43.0")
+        self.add_distribution(self.base, "transformers", "5.17.0", "huggingface-hub<2")
+        self.add_distribution(self.child, "huggingface-hub", "2.5.0")
+        self.assertIsNone(find_overlay_conflict(self.child, self.paths))
+
+        self.add_distribution(self.child, "diffusers", "0.43.0", 'example ; extra == "dev"')
+        self.add_distribution(self.child, "transformers", "5.24.0", 'example ; python_version >= "99"')
+        self.assertIsNone(find_overlay_conflict(self.child, self.paths))
 
 
 class VenvProvisionerTests(unittest.TestCase):
@@ -19,11 +69,72 @@ class VenvProvisionerTests(unittest.TestCase):
                 del venv_provisioner.os.environ[name]
         self.payload = {"model_type": "embedding", "model_engine": "sentence_transformers"}
 
-    def test_cuda_backend_keeps_numpy_on_normal_index(self):
+    def test_cuda_backend_keeps_other_packages_on_normal_index(self):
         _, excludes, constraints, options = venv_provisioner._resolve_packages_from_v420(self.payload)
         self.assertEqual(excludes, ["torch", "torchvision"])
-        self.assertIn("numpy==2.5.5", constraints)
+        self.assertEqual(constraints, [])
         self.assertEqual(options, ["--index-strategy", "first-index", "--torch-backend", "cu130"])
+
+    def test_numpy_follows_explicit_family_requirements_across_versions(self):
+        for requirement in ("numpy==1.26.4", "NumPy==2.2.6", "numpy>=1.23.5,<2"):
+            with (
+                self.subTest(requirement=requirement),
+                patch.object(venv_provisioner, "_resolve_model_family", return_value=SimpleNamespace(
+                    virtualenv=SimpleNamespace(packages=[requirement]),
+                )),
+            ):
+                packages, _, constraints, _ = venv_provisioner._resolve_packages_from_v420(self.payload)
+                self.assertIn(requirement, packages)
+                self.assertEqual(constraints, [])
+
+    def test_numpy_system_marker_and_request_override(self):
+        family = SimpleNamespace(virtualenv=SimpleNamespace(packages=["#system_numpy#"]))
+        with patch.object(venv_provisioner, "_resolve_model_family", return_value=family):
+            _, _, constraints, _ = venv_provisioner._resolve_packages_from_v420(self.payload)
+            self.assertEqual(constraints, ["numpy==2.5.5"])
+
+            self.payload["extra_packages"] = ["NumPy==1.26.4"]
+            packages, _, constraints, _ = venv_provisioner._resolve_packages_from_v420(self.payload)
+            self.assertEqual(packages, ["NumPy==1.26.4"])
+            self.assertEqual(constraints, [])
+
+    def test_active_conditional_system_marker_preserves_explicit_numpy(self):
+        family = SimpleNamespace(virtualenv=SimpleNamespace(packages=[
+            "numpy==1.26.4",
+            '#system_numpy# ; #engine# == "sentence_transformers"',
+        ]))
+        with patch.object(venv_provisioner, "_resolve_model_family", return_value=family):
+            packages, _, constraints, _ = venv_provisioner._resolve_packages_from_v420(self.payload)
+        self.assertEqual(packages, ["numpy==1.26.4"])
+        self.assertEqual(constraints, [])
+
+    def test_request_overrides_conditional_family_requirement(self):
+        family = SimpleNamespace(virtualenv=SimpleNamespace(packages=[
+            'sentence_transformers<5 ; #engine# == "sentence_transformers"',
+        ]))
+        self.payload["extra_packages"] = ["Sentence-Transformers>=5"]
+        with patch.object(venv_provisioner, "_resolve_model_family", return_value=family):
+            packages, _, _, _ = venv_provisioner._resolve_packages_from_v420(self.payload)
+        self.assertEqual(packages, ["Sentence-Transformers>=5"])
+
+    def test_diffusers_resolves_its_optional_transformers_in_the_same_plan(self):
+        family = SimpleNamespace(virtualenv=SimpleNamespace(packages=[
+            "diffusers>=0.33.0",
+            'transformers==4.56.0 ; python_version >= "99"',
+            "#system_numpy#",
+        ]))
+        with patch.object(venv_provisioner, "_resolve_model_family", return_value=family):
+            packages, _, constraints, _ = venv_provisioner._resolve_packages_from_v420(self.payload)
+        self.assertIn("diffusers>=0.33.0", packages)
+        self.assertIn("transformers", packages)
+        self.assertEqual(constraints, ["numpy==2.5.5"])
+
+    def test_diffusers_preserves_active_transformers_requirement(self):
+        explicit = "Transformers[accelerate,tiktoken]==4.56.0"
+        family = SimpleNamespace(virtualenv=SimpleNamespace(packages=["diffusers==0.35.0", explicit]))
+        with patch.object(venv_provisioner, "_resolve_model_family", return_value=family):
+            packages, _, _, _ = venv_provisioner._resolve_packages_from_v420(self.payload)
+        self.assertEqual(packages, ["diffusers==0.35.0", explicit])
 
     def test_explicit_package_source_remains_authoritative(self):
         self.payload["index_url"] = "https://packages.example.invalid/simple"

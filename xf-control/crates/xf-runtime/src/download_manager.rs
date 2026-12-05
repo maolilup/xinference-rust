@@ -834,7 +834,7 @@ impl DownloadManager {
                     log_download_status(&cache_uid, "downloading");
                 }
             }
-            let run_result: Result<(), String> = match spawn_result {
+            let run_result = match spawn_result {
                 Ok(()) => loop {
                     if cancel_requested.load(Ordering::SeqCst)
                         || pause_requested.load(Ordering::SeqCst)
@@ -862,9 +862,7 @@ impl DownloadManager {
                         break if code == 0 {
                             Ok(())
                         } else {
-                            Err(format!(
-                                "Server download worker exited with non-zero code {code}"
-                            ))
+                            Err("Server download worker exited before completing the transfer")
                         };
                     }
                     if progress_log.ready() {
@@ -884,7 +882,7 @@ impl DownloadManager {
                     }
                     std::thread::sleep(Duration::from_millis(40));
                 },
-                Err(e) => Err(format!("Failed to spawn server download worker: {e}")),
+                Err(_) => Err("Failed to start server download worker"),
             };
 
             finish_terminal_if_owned(
@@ -1046,7 +1044,7 @@ fn finish_terminal_if_owned(
     task_path: &Path,
     cancel_requested: &AtomicBool,
     pause_requested: &AtomicBool,
-    run_result: Result<(), String>,
+    run_result: Result<(), &'static str>,
 ) {
     let _tg = transition_lock.lock().unwrap();
     if cancel_requested.load(Ordering::SeqCst) || pause_requested.load(Ordering::SeqCst) {
@@ -1074,7 +1072,7 @@ fn finish_terminal_if_owned(
                         !entries.is_empty() && entries.iter().all(Value::is_object)
                     })
             })
-            .ok_or_else(|| "Download worker did not return version info".to_string())
+            .ok_or("Download worker did not return version info")
     });
     let (patch, completion) = match result {
         Ok(version_info) => (
@@ -1093,27 +1091,18 @@ fn finish_terminal_if_owned(
                 "version_info": version_info,
             })),
         ),
-        Err(msg) => {
-            let existing_err = store
-                .get(cache_uid)
-                .ok()
-                .flatten()
-                .and_then(|r| r.error)
-                .filter(|s| !s.trim().is_empty());
-            let final_err = existing_err.unwrap_or(msg);
-            let response = worker_result.as_ref();
-            let status = response.and_then(|v| v["status"].as_u64()).unwrap_or(500) as u16;
-            let detail = response
-                .and_then(|v| v["detail"].as_str())
-                .unwrap_or(&final_err)
-                .to_string();
+        Err(message) => {
+            let (status, detail) = download_failure_response(worker_result.as_ref(), message);
             (
                 DownloadTaskPatch {
                     status: Some("failed".to_string()),
-                    error: Some(Some(final_err)),
+                    error: Some(Some(detail.to_string())),
                     ..Default::default()
                 },
-                Err(DownloadManagerError::CacheFailed { status, detail }),
+                Err(DownloadManagerError::CacheFailed {
+                    status,
+                    detail: detail.to_string(),
+                }),
             )
         }
     };
@@ -1138,6 +1127,26 @@ fn finish_terminal_if_owned(
             }
         });
     notify_completion(completion_waiters, cache_uid, outcome);
+}
+
+fn download_failure_response(
+    response: Option<&Value>,
+    fallback: &'static str,
+) -> (u16, &'static str) {
+    let Some(response) = response else {
+        return (500, fallback);
+    };
+    let status = match response["status"].as_u64() {
+        Some(400) => 400,
+        Some(503) => 503,
+        _ => 500,
+    };
+    let detail = response["code"]
+        .as_str()
+        .filter(|code| code.starts_with("download_") || code.starts_with("hub_"))
+        .and_then(crate::worker_diagnostics::model_failure_detail)
+        .unwrap_or(fallback);
+    (status, detail)
 }
 
 fn notify_completion(waiters: &CompletionWaiters, cache_uid: &str, result: Completion) {
@@ -1195,6 +1204,21 @@ fn dir_size_bytes(path: &Path) -> u64 {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn download_worker_results_use_only_allowlisted_statuses_and_details() {
+        let response = json!({"status": 503, "code": "hub_access_denied", "detail": "private token"});
+        let (status, detail) = download_failure_response(Some(&response), "generic failure");
+        assert_eq!(status, 503);
+        assert!(detail.contains("denied download access"));
+        assert!(!detail.contains("private token"));
+
+        let response = json!({"status": 401, "code": "private token", "detail": "private token"});
+        assert_eq!(
+            download_failure_response(Some(&response), "generic failure"),
+            (500, "generic failure")
+        );
+    }
 
     #[test]
     fn concurrent_cancel_during_pausing_cannot_revert_to_paused() {

@@ -13,11 +13,14 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
+from contextlib import redirect_stdout
 from typing import Any, Dict, List, Optional, Tuple
 
 from .bootstrap_env import initialize_venv_and_abi
 from .model_engine import _ensure_builtin_registered, _install_lazy_model_pkg_shim
+from .multimodal_engine import normalize_model_engine, resolve_multimodal_engine
 from .worker_diagnostics import classify_failure, report
 
 _PROTECTED_ABI_PKGS = frozenset({"torch", "torchvision"})
@@ -32,7 +35,7 @@ def _resolve_model_family(payload: Dict[str, Any]) -> Any:
 
     model_type = payload["model_type"]
     model_name = payload["model_name"]
-    model_engine = payload.get("model_engine")
+    model_engine = normalize_model_engine(model_type, payload.get("model_engine"))
     model_format = payload.get("model_format")
     model_size = payload.get("model_size_in_billions")
     quantization = payload.get("quantization")
@@ -64,7 +67,7 @@ def _resolve_model_family(payload: Dict[str, Any]) -> Any:
         return match_audio(
             model_name,
             download_hub=download_hub,
-            model_engine=model_engine,
+            model_engine=resolve_multimodal_engine(payload),
             quantization=quantization,
         )
     if model_type == "image":
@@ -74,7 +77,9 @@ def _resolve_model_family(payload: Dict[str, Any]) -> Any:
     if model_type == "video":
         from xinference.model.video.core import match_diffusion  # type: ignore
 
-        return match_diffusion(model_name, download_hub=download_hub)
+        return match_diffusion(
+            model_name, download_hub=download_hub, model_engine=resolve_multimodal_engine(payload)
+        )
     if model_type == "world":
         from xinference.model.world.core import match_world_model  # type: ignore
 
@@ -103,22 +108,14 @@ def _detect_cuda_version() -> Optional[str]:
     return None
 
 
-def _resolve_image_engine(payload: Dict[str, Any]) -> str:
-    from xinference.model.image.core import resolve_image_model_engine  # type: ignore
-
-    requested = payload.get("model_engine") or None
-    return resolve_image_model_engine(
-        payload["model_name"],
-        requested,
-        payload.get("model_format"),
-        payload.get("gguf_quantization"),
-        payload.get("gguf_model_path"),
-    ) or requested or "diffusers"
-
-
 def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], List[str], List[str], List[str]]:
     """Return `(install_specs, exclude_pkgs, constraint_specs, source_options)`."""
-    from xinference.core.utils import filter_virtualenv_packages_by_markers  # type: ignore
+    from packaging.requirements import InvalidRequirement, Requirement
+    from packaging.utils import canonicalize_name
+    from xinference.core.utils import (  # type: ignore
+        filter_virtualenv_packages_by_markers,
+        merge_virtual_env_packages,
+    )
     from xinference.core.virtual_env_manager import (  # type: ignore
         PYTORCH_CUDA_WHEEL_URLS,
         build_uv_source_options,
@@ -129,11 +126,12 @@ def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], Lis
         get_engine_virtualenv_index_strategy,
     )
 
-    model_engine = payload.get("model_engine")
     model_format = payload.get("model_format")
     family = _resolve_model_family(payload)
-    if str(payload.get("model_type", "")).lower() == "image":
-        model_engine = _resolve_image_engine(payload)
+    if payload["model_type"] in {"image", "audio", "video", "world"}:
+        model_engine = resolve_multimodal_engine(payload)
+    else:
+        model_engine = payload.get("model_engine")
 
     raw_packages: List[str] = list(
         get_engine_model_format_virtualenv_packages(model_engine, model_format)
@@ -145,50 +143,60 @@ def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], Lis
     elif model_engine:
         raw_packages.append(f"#{model_engine.lower().replace('-', '_').replace('.', '_')}_dependencies#")
 
-    extra_packages = payload.get("extra_packages") or []
-    raw_packages.extend(str(p) for p in extra_packages if str(p).strip())
-
     cuda_version = _detect_cuda_version()
-    # Filter engine/cuda markers first so wrong-engine dependency placeholders are dropped,
-    # then expand #<engine>_dependencies#, then filter any nested platform/cuda markers.
     filtered = filter_virtualenv_packages_by_markers(raw_packages, model_engine, cuda_version)
     expanded = expand_engine_dependency_placeholders(filtered, model_engine)
-    active = filter_virtualenv_packages_by_markers(expanded, model_engine, cuda_version)
-    active = ensure_system_torch_pin(active)
+    family_packages = filter_virtualenv_packages_by_markers(expanded, model_engine, cuda_version)
+    extra_packages = [str(p) for p in payload.get("extra_packages") or [] if str(p).strip()]
+    extra_packages = filter_virtualenv_packages_by_markers(extra_packages, model_engine, cuda_version)
 
+    def active_name(spec: str) -> Optional[str]:
+        try:
+            requirement = Requirement(spec)
+        except InvalidRequirement:
+            return None
+        if requirement.marker is None or requirement.marker.evaluate():
+            return canonicalize_name(requirement.name)
+        return None
+
+    def system_name(spec: str) -> Optional[str]:
+        head = spec.partition(";")[0].strip()
+        if head.startswith("#system_") and head.endswith("#"):
+            return canonicalize_name(head[len("#system_") : -1])
+        return None
+
+    # Resolve engine/CUDA markers before v4.2.0's name-based merge. Once
+    # conditional system entries are active, an explicit family requirement
+    # takes precedence over its host version preference.
+    family_names = {name for pkg in family_packages if (name := active_name(pkg)) is not None}
+    family_packages = [pkg for pkg in family_packages if system_name(pkg) not in family_names]
+    active = ensure_system_torch_pin(merge_virtual_env_packages(family_packages, extra_packages))
+    packages = [(package, active_name(package)) for package in active]
+    explicit_names = {name for _, name in packages if name is not None}
     excludes: List[str] = sorted(_PROTECTED_ABI_PKGS)
     constraints: List[str] = []
     install_specs: List[str] = []
-    seen_specs: set[str] = set()
 
-    for pkg in active:
-        head = pkg.split(";", 1)[0].strip()
-        if head.startswith("#system_") and head.endswith("#"):
-            sys_name = head[len("#system_") : -1].lower()
-            if sys_name in _PROTECTED_ABI_PKGS:
+    for pkg, name in packages:
+        sys_name = system_name(pkg)
+        if sys_name is not None:
+            if sys_name in _PROTECTED_ABI_PKGS or sys_name in explicit_names:
+                continue
+            _, separator, marker = pkg.partition(";")
+            if separator and active_name(f"{sys_name};{marker}") is None:
                 continue
             abi_ver = _abi_pkg_version(sys_name)
-            if abi_ver:
-                if sys_name == "numpy":
-                    constraints.append(f"numpy=={abi_ver}")
-                else:
-                    spec = f"{sys_name}=={abi_ver}"
-                    if spec not in seen_specs:
-                        seen_specs.add(spec)
-                        install_specs.append(spec)
-            continue
-
-        norm_name = head.split("[", 1)[0].split("=", 1)[0].split("<", 1)[0].split(">", 1)[0].strip().lower()
-        if norm_name in _PROTECTED_ABI_PKGS:
-            continue
-        if pkg not in seen_specs:
-            seen_specs.add(pkg)
+            pkg = f"{sys_name}=={abi_ver}" if abi_ver else sys_name
+            if sys_name == "numpy" and abi_ver:
+                constraints.append(pkg)
+                continue
+        if name not in _PROTECTED_ABI_PKGS:
             install_specs.append(pkg)
 
-    # Pin numpy if present in ABI base so compiled extensions stay ABI-compatible
-    numpy_ver = _abi_pkg_version("numpy")
-    if numpy_ver and not any(c.startswith("numpy==") for c in constraints):
-        constraints.append(f"numpy=={numpy_ver}")
+    # Diffusers pipelines can import Transformers even though Diffusers lists it
+    # as optional. Resolve both with the same Hub and tokenizers dependencies.
+    if "diffusers" in explicit_names and "transformers" not in explicit_names:
+        install_specs.append("transformers")
 
     conf: Dict[str, Any] = {
         "index_url": payload.get("index_url") or (getattr(family_venv, "index_url", None) if family_venv else None),
@@ -197,7 +205,9 @@ def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], Lis
         or get_engine_virtualenv_extra_index_urls(model_engine),
         "find_links": payload.get("find_links")
         or (getattr(family_venv, "find_links", None) if family_venv else None),
-        "index_strategy": get_engine_virtualenv_index_strategy(model_engine) or "first-index",
+        "index_strategy": (getattr(family_venv, "index_strategy", None) if family_venv else None)
+        or get_engine_virtualenv_index_strategy(model_engine)
+        or "first-index",
     }
     source_options = build_uv_source_options(conf, allow_public_install=True)
     torch_backend = (_abi_pkg_version("torch") or "").partition("+")[2]
@@ -209,7 +219,7 @@ def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], Lis
         # Keep NumPy and other PyPI packages on their normal indexes. uv applies
         # this backend only to PyTorch ecosystem packages such as torchaudio.
         source_options.extend(["--torch-backend", torch_backend])
-    return install_specs, excludes, constraints, source_options
+    return list(dict.fromkeys(install_specs)), excludes, list(dict.fromkeys(constraints)), source_options
 
 
 def _run_uv(command: List[str], operation: str) -> None:
@@ -301,18 +311,24 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Provision isolated v4 model virtualenv")
     parser.add_argument("--payload-json", required=True)
-    parser.add_argument("--resolve-image-engine", action="store_true")
+    engine_mode = parser.add_mutually_exclusive_group()
+    engine_mode.add_argument("--resolve-model-engine", action="store_true")
+    engine_mode.add_argument("--resolve-image-engine", action="store_true")
     args = parser.parse_args()
 
-    stage = "image_engine" if args.resolve_image_engine else "venv_provision"
+    resolve_engine = args.resolve_model_engine or args.resolve_image_engine
+    stage = "image_engine" if resolve_engine else "venv_provision"
     report(stage, "started")
     try:
         initialize_venv_and_abi()
         _install_lazy_model_pkg_shim()
         payload = json.loads(args.payload_json)
-        if args.resolve_image_engine:
-            _ensure_builtin_registered("image", model_name=payload["model_name"])
-            res = {"model_engine": _resolve_image_engine(payload)}
+        if resolve_engine:
+            if args.resolve_image_engine:
+                payload["model_type"] = "image"
+            with redirect_stdout(sys.stderr):
+                _ensure_builtin_registered(payload["model_type"], model_name=payload["model_name"])
+                res = {"model_engine": resolve_multimodal_engine(payload)}
         else:
             res = _provision(payload)
         print(json.dumps(res, ensure_ascii=False), flush=True)

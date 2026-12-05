@@ -29,6 +29,7 @@ from .framing import (
     send_json_frame,
 )
 from .inference_handlers import dispatch_mock_inference, dispatch_real_inference
+from .launch_diagnostic import model_launch_error
 from .model_engine import ModelEngineHost
 from .realtime_host import RealtimeEndpointError
 from .request_ledger import (
@@ -398,28 +399,21 @@ class DualChannelHost:
                     )
             except OSError:
                 pass
-        except OSError as exc:
-            if method == "load_model":
-                report("model_load", "failed", classify_failure(exc))
         except Exception as exc:
+            if method != "load_model" and isinstance(exc, OSError):
+                return
             try:
                 if method == "load_model":
-                    from .launch_diagnostic import hub_launch_error
-
-                    hub_error = hub_launch_error(exc)
+                    err_code = model_launch_error(exc)
+                    report("model_load", "failed", err_code)
+                    message = "Model launch failed"
                 else:
-                    hub_error = None
-                report(
-                    "model_load" if method == "load_model" else "inference",
-                    "failed", hub_error or classify_failure(exc),
-                )
-                if hub_error:
-                    err_code = hub_error
-                elif isinstance(exc, (RealtimeEndpointError, RequestRejectedError)):
-                    err_code = exc.code
-                else:
-                    err_code = "bad_request" if isinstance(exc, ValueError) else "execution_error"
-                message = "Model Hub download failed" if hub_error else (str(exc).strip() or type(exc).__name__)
+                    report("inference", "failed", classify_failure(exc))
+                    if isinstance(exc, (RealtimeEndpointError, RequestRejectedError)):
+                        err_code = exc.code
+                    else:
+                        err_code = "bad_request" if isinstance(exc, ValueError) else "execution_error"
+                    message = str(exc).strip() or type(exc).__name__
                 with self._data_send_lock:
                     send_json_frame(
                         self._data_sock,

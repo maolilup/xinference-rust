@@ -1,20 +1,57 @@
 use std::collections::HashSet;
 use std::io::{self, Read};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use xf_process::job_object_win::ChildOutput;
 use xf_process::{JobBoundChild, ProcessError, RawProcessSpawn};
 
 use crate::WORKER_PROGRESS_LOG_TARGET;
 
+mod model_failure;
+
+pub(crate) use model_failure::{model_failure_detail, model_launch_failure_status};
+
 const MAX_DIAGNOSTIC_LINE: usize = 256;
 const MAX_ID_CHARS: usize = 256;
+const PROVISION_DIAGNOSTIC_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+
+#[derive(Default)]
+struct ProvisionDiagnostics {
+    solver_failed: bool,
+    uv_venv_failed: bool,
+    uv_install_failed: bool,
+    drained: bool,
+}
+
+impl ProvisionDiagnostics {
+    fn record(&mut self, record: &Record) {
+        match (record.stage, record.status, record.error_class) {
+            ("native", "failed", "uv_dependency_resolution") => self.solver_failed = true,
+            ("uv_venv", "failed", "uv_exit" | "uv_start") => self.uv_venv_failed = true,
+            ("uv_install", "failed", "uv_exit" | "uv_start") => self.uv_install_failed = true,
+            _ => {}
+        }
+    }
+
+    fn failure(&self) -> Option<&'static str> {
+        if self.uv_install_failed && self.solver_failed {
+            Some("launch_dependency_resolution")
+        } else if self.uv_venv_failed || self.uv_install_failed {
+            Some("launch_environment_setup")
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct WorkerDiagnostics {
     kind: &'static str,
     id: String,
     generation_or_attempt: Option<u64>,
+    provision: Option<Arc<(Mutex<ProvisionDiagnostics>, Condvar)>>,
 }
 
 impl WorkerDiagnostics {
@@ -23,6 +60,7 @@ impl WorkerDiagnostics {
             kind,
             id: id.chars().take(MAX_ID_CHARS).collect(),
             generation_or_attempt,
+            provision: (kind == "venv_provisioner").then(Arc::default),
         }
     }
 
@@ -47,6 +85,9 @@ impl WorkerDiagnostics {
         self.background(move |diagnostics| {
             let mut emitted = HashSet::new();
             let result = read_diagnostics(output.stderr, |record| {
+                if let Some((state, _)) = diagnostics.provision.as_deref() {
+                    state.lock().unwrap().record(&record);
+                }
                 // Only the first instance of each allowed stage, status and error class
                 // is emitted per process. Third-party stderr cannot flood the log.
                 if emitted.insert((record.stage, record.status, record.error_class)) {
@@ -58,6 +99,10 @@ impl WorkerDiagnostics {
                     );
                 }
             });
+            if let Some((state, finished)) = diagnostics.provision.as_deref() {
+                state.lock().unwrap().drained = true;
+                finished.notify_all();
+            }
             match result {
                 Ok(bytes) => diagnostics.stream_summary(pid, "stderr", bytes),
                 Err(_) => diagnostics.event("stderr", "failed", "pipe_read", None),
@@ -72,6 +117,18 @@ impl WorkerDiagnostics {
             }),
             Err(_) => self.event("exit", "failed", "process_wait", None),
         }
+    }
+
+    /// Call after reaping the provisioner's Job so its redirected stderr can drain.
+    pub(crate) fn provision_failure(&self) -> Option<&'static str> {
+        let (state, finished) = self.provision.as_deref()?;
+        let state = state.lock().unwrap();
+        let (state, _) = finished
+            .wait_timeout_while(state, PROVISION_DIAGNOSTIC_DRAIN_TIMEOUT, |state| {
+                !state.drained
+            })
+            .unwrap();
+        state.failure()
     }
 
     pub(crate) fn event(
@@ -200,6 +257,17 @@ fn parse_record(line: &[u8]) -> Option<Record> {
             "hub_repository_unavailable",
             "hub_connection_failed",
             "hub_download_failed",
+            "launch_engine_mismatch",
+            "launch_invalid_parameters",
+            "launch_engine_arguments",
+            "launch_missing_dependency",
+            "launch_io_error",
+            "launch_out_of_memory",
+            "launch_runtime_error",
+            "launch_failed",
+            "download_invalid_parameters",
+            "download_mirror_file_missing",
+            "download_failed",
             "uv_exit",
             "uv_start",
             "cuda_out_of_memory",
@@ -261,6 +329,22 @@ fn read_diagnostics(mut input: impl Read, mut report: impl FnMut(Record)) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provision_failure_needs_a_failed_uv_install_and_prefers_solver_evidence() {
+        let mut outcome = ProvisionDiagnostics::default();
+        let solver =
+            parse_record(b"No solution found when resolving dependencies: hidden URL").unwrap();
+        let failed = parse_record(b"XF_DIAGNOSTIC_V1 uv_install failed uv_exit 1").unwrap();
+        outcome.record(&solver);
+        assert_eq!(outcome.failure(), None);
+        outcome.record(&failed);
+        assert_eq!(outcome.failure(), Some("launch_dependency_resolution"));
+
+        let mut outcome = ProvisionDiagnostics::default();
+        outcome.record(&failed);
+        assert_eq!(outcome.failure(), Some("launch_environment_setup"));
+    }
 
     #[test]
     fn diagnostics_only_publish_bounded_allowlisted_fields() {

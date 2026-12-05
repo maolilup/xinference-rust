@@ -270,7 +270,9 @@ async fn cache_post_waits_for_mirror_completion_and_cancel() {
     })).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(failure["detail"].as_str().unwrap().contains("not found in server local mirror"));
-    assert_eq!(state.downloads.store().get("missing").unwrap().unwrap().status, "failed");
+    let failed = state.downloads.store().get("missing").unwrap().unwrap();
+    assert_eq!(failed.status, "failed");
+    assert_eq!(failed.error.as_deref(), failure["detail"].as_str());
     let log = fs::read_to_string(log_path).unwrap();
     for (id, statuses) in [
         ("download", &["completed"][..]),
