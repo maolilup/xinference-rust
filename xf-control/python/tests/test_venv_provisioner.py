@@ -166,6 +166,30 @@ class VenvProvisionerTests(unittest.TestCase):
             "--default-index", self.payload["index_url"], "--index-strategy", "first-index",
         ])
 
+    def test_declared_nonisolated_build_sees_abi_without_installing_torch(self):
+        family = SimpleNamespace(virtualenv=SimpleNamespace(
+            packages=["flash-attn", "#system_torch#"], no_build_isolation=True,
+        ))
+        versions = {"torch": "2.14.1+cu130", "setuptools": "81.0", "packaging": "26.0"}
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(venv_provisioner, "_resolve_model_family", return_value=family),
+            patch.object(venv_provisioner, "_abi_pkg_version", versions.get),
+            patch.object(venv_provisioner, "_run_uv") as run,
+            patch.dict(venv_provisioner.os.environ, {"PYTHONPATH": "adapter", "XF_ABI_SITE_PACKAGES": "abi"}),
+        ):
+            target = Path(root, "isolated")
+            plan = venv_provisioner._provision({**self.payload, "base_python": sys.executable, "target_dir": target})
+        _, seed, install = run.call_args_list
+        self.assertEqual(seed.args[1], "uv_build_dependencies")
+        self.assertEqual(seed.args[0][-1], "wheel")
+        self.assertNotIn("--no-build-isolation", seed.args[0])
+        self.assertIn("--no-build-isolation", install.args[0])
+        self.assertEqual(install.kwargs["env"]["PYTHONPATH"], venv_provisioner.os.pathsep.join(("adapter", "abi")))
+        self.assertEqual(install.kwargs["env"]["PYTHONDONTWRITEBYTECODE"], "1")
+        self.assertEqual(plan["installed_specs"], ["flash-attn"])
+        self.assertEqual(plan["excluded_abi_pkgs"], ["torch", "torchvision"])
+
     def test_uv_failure_reports_only_stage_class_and_exit_code(self):
         diagnostic = io.StringIO()
         with contextlib.redirect_stderr(diagnostic), self.assertRaisesRegex(RuntimeError, r"uv_install.*17"):

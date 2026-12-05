@@ -26,6 +26,10 @@ def report_model_downloads(
                 files = downloader.get_download_progress_details()
                 if not files and not had_files:
                     continue
+                if len(files) > _MAX_REPORTED_FILES:
+                    # Keep active bars visible in the bounded IPC view even when
+                    # earlier entries are completed and retained by upstream.
+                    files.sort(key=lambda file: file.get("status") == "completed")
                 try:
                     emit({
                         "stage": "downloading" if files else "loading",

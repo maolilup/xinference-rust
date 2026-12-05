@@ -8,6 +8,7 @@ pub mod hello_validator;
 pub mod maintenance_service;
 pub mod model_reload;
 mod model_launch_params;
+mod model_load_deadline;
 pub mod multiplexed_session;
 pub mod replica_supervisor;
 pub mod resource_reservation;

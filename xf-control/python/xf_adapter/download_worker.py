@@ -17,7 +17,7 @@ from typing import Any, Dict, List
 from .bootstrap_env import initialize_venv_and_abi
 from .launch_download_progress import report_model_downloads
 from .launch_diagnostic import hub_launch_error
-from .worker_diagnostics import classify_failure, report
+from .worker_diagnostics import classify_failure, report, report_hub_failure
 
 _MAX_ACTIVE_PROGRESS = 0.99
 
@@ -333,6 +333,8 @@ def _download() -> int:
             )
         result_path.write_text(json.dumps({"status": status, "code": code}), encoding="utf-8")
         report("download", "failed", code)
+        if code.startswith("hub_"):
+            report_hub_failure(exc)
         return 1
 
 

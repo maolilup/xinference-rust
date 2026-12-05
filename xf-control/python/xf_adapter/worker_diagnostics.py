@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sys
 
+from .launch_diagnostic import hub_failure_context
+
 
 def report(
     stage: str, status: str, error_class: str = "none", exit_code: int | None = None,
@@ -13,6 +15,16 @@ def report(
         sys.stderr.write(f"XF_DIAGNOSTIC_V1 {stage} {status} {error_class} {code}\n")
         sys.stderr.flush()
     except (OSError, ValueError):
+        pass
+
+
+def report_hub_failure(exc: Exception) -> None:
+    try:
+        if context := hub_failure_context(exc):
+            provider, repo, revision, status = context
+            sys.stderr.write(f"XF_HUB_FAILURE_V1 {provider} {repo} {revision} {status}\n")
+            sys.stderr.flush()
+    except (AttributeError, OSError, RuntimeError, ValueError):
         pass
 
 

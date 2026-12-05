@@ -27,6 +27,8 @@ fn launch_diagnostic(code: &str) -> Option<(u16, &'static str)> {
         "launch_io_error" => (500, "The model runtime could not access a required file. Check the model location, cache, and file permissions."),
         "launch_out_of_memory" => (503, "The model engine ran out of memory while loading the model."),
         "launch_dependency_resolution" => (503, "The model environment's Python requirements could not be resolved. Check the model packages, Python version, and package index settings."),
+        "launch_flash_attention_build" => (503, "Building flash-attn for this model environment failed. Provide a compatible wheel or check the CUDA and C++ build tools."),
+        "launch_package_build" => (503, "Building a Python package for the model environment failed. Check the build dependencies and platform support."),
         "launch_environment_setup" => (503, "The model's Python virtualenv could not be prepared. Check the Python installation and package sources."),
         "launch_runtime_error" => (503, "Model launch failed. Check the server logs for details."),
         "launch_failed" => (500, "Model launch failed. Check the server logs for details."),

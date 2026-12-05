@@ -78,6 +78,11 @@ mod error_tests {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "could not be resolved",
             ),
+            (
+                "launch_flash_attention_build",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Building flash-attn",
+            ),
         ] {
             let response = supervisor_error_to_response(
                 xf_runtime::RuntimeError::RemoteError {
@@ -93,6 +98,17 @@ mod error_tests {
             assert!(detail.contains(expected), "{detail}");
             assert!(!detail.contains("secret token"), "{detail}");
         }
+    }
+
+    #[tokio::test]
+    async fn model_download_stall_informs_the_user_with_504() {
+        let response = supervisor_error_to_response(
+            xf_runtime::RuntimeError::Timeout("model weight download without byte progress").into(),
+        );
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["detail"], "Model weight download timed out without byte progress.");
     }
 }
 

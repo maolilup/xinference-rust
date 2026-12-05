@@ -65,6 +65,7 @@ class DownloadWorkerProgressTests(unittest.TestCase):
                     return conn.execute("SELECT status, progress, download_files FROM download_tasks").fetchone()
 
             files = [{"name": "model.gguf", "downloaded_bytes": 12, "total_bytes": 48}]
+            retained = {"name": "config.json", "downloaded_bytes": 1, "total_bytes": 1, "status": "completed"}
 
             class Downloader:
                 def __init__(self, **kwargs):
@@ -77,7 +78,7 @@ class DownloadWorkerProgressTests(unittest.TestCase):
                     return None
 
                 def get_download_progress_details(self):
-                    return files
+                    return [retained, *files]
 
                 def get_progress(self):
                     return 0.25
@@ -99,6 +100,7 @@ class DownloadWorkerProgressTests(unittest.TestCase):
                 patch.dict(os.environ),
                 patch.dict(sys.modules, {"xinference.model.utils": SimpleNamespace(CancellableDownloader=Downloader)}),
                 patch.object(launch_download_progress, "_INTERVAL_SECONDS", 0.01),
+                patch.object(launch_download_progress, "_MAX_REPORTED_FILES", 1),
                 patch.object(download_worker, "resolve_v420_cache_manager", return_value=(manager, family)),
             ):
                 result = download_worker._run_v420_real_download({"cache_uid": "test"}, root, str(db_path))

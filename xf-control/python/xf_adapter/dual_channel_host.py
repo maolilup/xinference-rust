@@ -38,7 +38,7 @@ from .request_ledger import (
     RequestLedger,
     RequestRejectedError,
 )
-from .worker_diagnostics import classify_failure, report
+from .worker_diagnostics import classify_failure, report, report_hub_failure
 
 
 def _parse_addr(addr: str) -> Tuple[str, int]:
@@ -406,6 +406,8 @@ class DualChannelHost:
                 if method == "load_model":
                     err_code = model_launch_error(exc)
                     report("model_load", "failed", err_code)
+                    if err_code.startswith("hub_"):
+                        report_hub_failure(exc)
                     message = "Model launch failed"
                 else:
                     report("inference", "failed", classify_failure(exc))

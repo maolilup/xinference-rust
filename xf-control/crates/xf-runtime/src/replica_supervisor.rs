@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 use thiserror::Error;
 use tokio::sync::{oneshot, watch};
-use xf_config::{AbiBaseConfig, IpcRuntimeConfig};
+use xf_config::{AbiBaseConfig, IpcRuntimeConfig, ModelLoadTimeouts};
 use xf_process::{JobShutdownSummary, ResolvedVenv};
 use xf_store::{validate_model_uid, LaunchHistoryStore};
 
@@ -17,6 +17,7 @@ use crate::dual_channel_session::{ReplicaStartOptions, RuntimeError};
 use crate::gpu_allocator::{detect_host_gpu_indices, plan_replica_gpus, ReplicaGpuPlan};
 use crate::launch_progress::LaunchReplicaProgress;
 use crate::model_launch_params::{build_load_model_params, effective_model_engine, uses_upstream_engine_default};
+use crate::model_load_deadline::{MODEL_DOWNLOAD_STALLED, MODEL_INITIALIZATION_TIMEOUT, MODEL_LOAD_TOTAL_TIMEOUT};
 use crate::model_reload::{
     build_reload_config_response, extract_replica_engine_config, update_reload_progress_fields,
     validate_reload_payload,
@@ -60,10 +61,13 @@ impl SupervisorError {
     }
 
     pub fn model_launch_diagnostic(&self) -> Option<&'static str> {
-        let Self::Runtime(RuntimeError::RemoteError { code, .. }) = self else {
-            return None;
-        };
-        crate::worker_diagnostics::model_failure_detail(code)
+        match self {
+            Self::Runtime(RuntimeError::RemoteError { code, .. }) => crate::worker_diagnostics::model_failure_detail(code),
+            Self::Runtime(RuntimeError::Timeout(MODEL_DOWNLOAD_STALLED)) => Some("Model weight download timed out without byte progress."),
+            Self::Runtime(RuntimeError::Timeout(MODEL_INITIALIZATION_TIMEOUT)) => Some("Model initialization timed out."),
+            Self::Runtime(RuntimeError::Timeout(MODEL_LOAD_TOTAL_TIMEOUT)) => Some("Model download and initialization reached the total time limit."),
+            _ => None,
+        }
     }
 
     pub fn model_launch_failure_status(&self) -> Option<u16> {
@@ -414,6 +418,7 @@ pub struct ReplicaSupervisor {
     system_settings: Option<Arc<xf_store::SystemSettingsStore>>,
     generation_counter: AtomicU64,
     cancel_launch_timeout: Duration,
+    model_load_timeouts: ModelLoadTimeouts,
     coordinator: ResourceCoordinator,
     sdapi_requests: SdapiRequests,
     models: RwLock<HashMap<String, Arc<RwLock<ActiveModelRecord>>>>,
@@ -459,6 +464,7 @@ impl ReplicaSupervisor {
                     .and_then(|raw| raw.parse().ok())
                     .unwrap_or(DEFAULT_CANCEL_LAUNCH_TIMEOUT_SECONDS),
             ),
+            model_load_timeouts: ModelLoadTimeouts::from_env(),
             coordinator: ResourceCoordinator::new(),
             sdapi_requests: SdapiRequests::new(),
             models: RwLock::new(HashMap::new()),
@@ -981,8 +987,8 @@ impl ReplicaSupervisor {
                 model_uid, req, eff_engine.as_deref(), &merged_kwargs, venv_enabled,
             );
             let mut download_log = crate::worker_progress::DownloadProgressLog::default();
-            let loaded_with_progress = session.invoke_unary_reporting(
-                "load_model", load_params, Duration::from_secs(300), |chunk| {
+            let loaded_with_progress = session.invoke_model_load_reporting(
+                load_params, self.model_load_timeouts, |chunk| {
                     if launch_progress.is_some() {
                         self.coordinator.report_replica_download(model_uid, plan.replica_id, chunk);
                     }

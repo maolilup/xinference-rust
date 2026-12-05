@@ -25,6 +25,8 @@ from .multimodal_engine import normalize_model_engine, resolve_multimodal_engine
 from .worker_diagnostics import classify_failure, report
 
 _PROTECTED_ABI_PKGS = frozenset({"torch", "torchvision"})
+_BUILD_BOOTSTRAP_PACKAGES = ("setuptools", "wheel", "packaging")
+_NO_BUILD_ISOLATION = "--no-build-isolation"
 _UV_SOURCE_ENV = (
     "UV_INDEX", "UV_DEFAULT_INDEX", "UV_INDEX_URL", "UV_EXTRA_INDEX_URL",
     "UV_NO_INDEX", "UV_FIND_LINKS", "UV_CONFIG_FILE", "UV_TORCH_BACKEND",
@@ -110,7 +112,7 @@ def _detect_cuda_version() -> Optional[str]:
 
 
 def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], List[str], List[str], List[str]]:
-    """Return `(install_specs, exclude_pkgs, constraint_specs, source_options)`."""
+    """Return `(install_specs, exclude_pkgs, constraint_specs, install_options)`."""
     from packaging.requirements import InvalidRequirement, Requirement
     from packaging.utils import canonicalize_name
     from xinference.core.utils import (  # type: ignore
@@ -236,15 +238,17 @@ def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], Lis
         # Keep NumPy and other PyPI packages on their normal indexes. uv applies
         # this backend only to PyTorch ecosystem packages such as torchaudio.
         source_options.extend(["--torch-backend", torch_backend])
+    if getattr(family_venv, "no_build_isolation", False):
+        source_options.append(_NO_BUILD_ISOLATION)
     return list(dict.fromkeys(install_specs)), excludes, list(dict.fromkeys(constraints)), source_options
 
 
-def _run_uv(command: List[str], operation: str) -> None:
+def _run_uv(command: List[str], operation: str, *, env: Optional[Dict[str, str]] = None) -> None:
     report(operation, "started")
     try:
         # Rust owns both pipes and drains them as uv runs. Keep its output out of
         # Python exceptions, and never accumulate a complete uv transcript in memory.
-        result = subprocess.run(command)
+        result = subprocess.run(command, env=env)
     except OSError:
         report(operation, "failed", "uv_start")
         raise RuntimeError(f"{operation} could not start") from None
@@ -274,6 +278,21 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
         created = True
         venv_python = os.path.join(target_dir, "Scripts", "python.exe")
         if install_specs:
+            install_env = None
+            if _NO_BUILD_ISOLATION in source_options:
+                index_options = [option for option in source_options if option != _NO_BUILD_ISOLATION]
+                bootstrap = [pkg for pkg in _BUILD_BOOTSTRAP_PACKAGES if not _abi_pkg_version(pkg)]
+                if bootstrap:
+                    _run_uv(
+                        [uv_bin, "pip", "install", "--python", venv_python, *index_options, *bootstrap],
+                        "uv_build_dependencies",
+                    )
+                # Source builds may import torch while preparing metadata. Make
+                # the same trusted ABI base visible without installing a second torch.
+                install_env = dict(os.environ)
+                paths = [install_env.get(key, "") for key in ("PYTHONPATH", "XF_ABI_SITE_PACKAGES")]
+                install_env["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
+                install_env["PYTHONDONTWRITEBYTECODE"] = "1"
             with tempfile.TemporaryDirectory() as tmpd:
                 excl_file = os.path.join(tmpd, "excludes.txt")
                 with open(excl_file, "w", encoding="utf-8") as f:
@@ -296,7 +315,7 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
                     cmd.extend(["--constraints", c_file])
                 cmd.extend(source_options)
                 cmd.extend(install_specs)
-                _run_uv(cmd, "uv_install")
+                _run_uv(cmd, "uv_install", env=install_env)
 
         sp = os.path.join(target_dir, "Lib", "site-packages")
         if os.path.isdir(sp):

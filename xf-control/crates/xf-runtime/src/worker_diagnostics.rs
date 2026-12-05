@@ -10,8 +10,10 @@ use xf_process::{JobBoundChild, ProcessError, RawProcessSpawn};
 use crate::WORKER_PROGRESS_LOG_TARGET;
 
 mod model_failure;
+mod hub_failure;
 
 pub(crate) use model_failure::{model_failure_detail, model_launch_failure_status};
+use hub_failure::HubFailure;
 
 const MAX_DIAGNOSTIC_LINE: usize = 256;
 const MAX_ID_CHARS: usize = 256;
@@ -20,6 +22,8 @@ const PROVISION_DIAGNOSTIC_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 #[derive(Default)]
 struct ProvisionDiagnostics {
     solver_failed: bool,
+    build_failed: bool,
+    flash_attention_build_failed: bool,
     uv_venv_failed: bool,
     uv_install_failed: bool,
     drained: bool,
@@ -29,14 +33,20 @@ impl ProvisionDiagnostics {
     fn record(&mut self, record: &Record) {
         match (record.stage, record.status, record.error_class) {
             ("native", "failed", "uv_dependency_resolution") => self.solver_failed = true,
+            ("native", "failed", "uv_package_build") => self.build_failed = true,
+            ("native", "failed", "uv_flash_attention_build") => self.flash_attention_build_failed = true,
             ("uv_venv", "failed", "uv_exit" | "uv_start") => self.uv_venv_failed = true,
-            ("uv_install", "failed", "uv_exit" | "uv_start") => self.uv_install_failed = true,
+            ("uv_install" | "uv_build_dependencies", "failed", "uv_exit" | "uv_start") => self.uv_install_failed = true,
             _ => {}
         }
     }
 
     fn failure(&self) -> Option<&'static str> {
-        if self.uv_install_failed && self.solver_failed {
+        if self.uv_install_failed && self.flash_attention_build_failed {
+            Some("launch_flash_attention_build")
+        } else if self.uv_install_failed && self.build_failed {
+            Some("launch_package_build")
+        } else if self.uv_install_failed && self.solver_failed {
             Some("launch_dependency_resolution")
         } else if self.uv_venv_failed || self.uv_install_failed {
             Some("launch_environment_setup")
@@ -91,12 +101,15 @@ impl WorkerDiagnostics {
                 // Only the first instance of each allowed stage, status and error class
                 // is emitted per process. Third-party stderr cannot flood the log.
                 if emitted.insert((record.stage, record.status, record.error_class)) {
-                    diagnostics.event(
-                        record.stage,
-                        record.status,
-                        record.error_class,
-                        record.exit_code,
-                    );
+                    if let Some(hub) = record.hub {
+                        tracing::warn!(target: WORKER_PROGRESS_LOG_TARGET,
+                            worker_kind = diagnostics.kind, worker_id = ?diagnostics.id,
+                            provider = hub.provider, repository = %hub.repository,
+                            revision = %hub.revision, http_status = hub.status,
+                            "Model Hub request failed");
+                    } else {
+                        diagnostics.event(record.stage, record.status, record.error_class, record.exit_code);
+                    }
                 }
             });
             if let Some((state, finished)) = diagnostics.provision.as_deref() {
@@ -196,6 +209,7 @@ struct Record {
     status: &'static str,
     error_class: &'static str,
     exit_code: Option<i64>,
+    hub: Option<HubFailure>,
 }
 
 fn allowlisted(value: &str, choices: &[&'static str]) -> Option<&'static str> {
@@ -205,6 +219,12 @@ fn allowlisted(value: &str, choices: &[&'static str]) -> Option<&'static str> {
 fn parse_record(line: &[u8]) -> Option<Record> {
     let line = String::from_utf8_lossy(line);
     let line = line.trim_end_matches(['\r', '\n']);
+    if let Some(fields) = line.strip_prefix("XF_HUB_FAILURE_V1 ") {
+        return Some(Record {
+            stage: "hub", status: "failed", error_class: "hub_http", exit_code: None,
+            hub: Some(HubFailure::parse(fields)?),
+        });
+    }
     let Some(fields) = line.strip_prefix("XF_DIAGNOSTIC_V1 ") else {
         // Match fixed symptoms but publish only the corresponding category.
         let error_class = [
@@ -218,6 +238,8 @@ fn parse_record(line: &[u8]) -> Option<Record> {
                 "No solution found when resolving dependencies",
                 "uv_dependency_resolution",
             ),
+            ("Failed to build `flash-attn", "uv_flash_attention_build"),
+            ("Failed to build `", "uv_package_build"),
         ]
         .into_iter()
         .find_map(|(symptom, class)| line.contains(symptom).then_some(class))?;
@@ -226,6 +248,7 @@ fn parse_record(line: &[u8]) -> Option<Record> {
             status: "failed",
             error_class,
             exit_code: None,
+            hub: None,
         });
     };
     let mut fields = fields.split(' ');
@@ -240,6 +263,7 @@ fn parse_record(line: &[u8]) -> Option<Record> {
             "venv_provision",
             "uv_venv",
             "uv_install",
+            "uv_build_dependencies",
         ],
     )?;
     let status = allowlisted(fields.next()?, &["started", "succeeded", "failed"])?;
@@ -285,6 +309,7 @@ fn parse_record(line: &[u8]) -> Option<Record> {
         status,
         error_class,
         exit_code,
+        hub: None,
     })
 }
 
@@ -344,6 +369,24 @@ mod tests {
         let mut outcome = ProvisionDiagnostics::default();
         outcome.record(&failed);
         assert_eq!(outcome.failure(), Some("launch_environment_setup"));
+        outcome.record(&parse_record(b"Failed to build `flash-attn==2.8.3` from private source").unwrap());
+        assert_eq!(outcome.failure(), Some("launch_flash_attention_build"));
+    }
+
+    #[test]
+    fn hub_context_accepts_identifiers_without_urls_or_credentials() {
+        let hub = parse_record(b"XF_HUB_FAILURE_V1 huggingface org/component refs/pr/7 404").unwrap().hub.unwrap();
+        assert_eq!(hub.repository, "org/component");
+        assert_eq!(hub.revision, "refs/pr/7");
+        assert_eq!(hub.status, 404);
+        for invalid in [
+            "XF_HUB_FAILURE_V1 huggingface org/component?token=SECRET main 404",
+            "XF_HUB_FAILURE_V1 other org/component main 404",
+            "XF_HUB_FAILURE_V1 modelscope org/component main 200",
+            "XF_HUB_FAILURE_V1 huggingface org/component main 404 bearer-token",
+        ] {
+            assert!(parse_record(invalid.as_bytes()).is_none());
+        }
     }
 
     #[test]
@@ -365,19 +408,22 @@ mod tests {
                     stage: "native",
                     status: "failed",
                     error_class: "cuda_out_of_memory",
-                    exit_code: None
+                    exit_code: None,
+                    hub: None,
                 },
                 Record {
                     stage: "uv_install",
                     status: "failed",
                     error_class: "uv_exit",
-                    exit_code: Some(17)
+                    exit_code: Some(17),
+                    hub: None,
                 },
                 Record {
                     stage: "download",
                     status: "succeeded",
                     error_class: "none",
-                    exit_code: None
+                    exit_code: None,
+                    hub: None,
                 },
             ]
         );
