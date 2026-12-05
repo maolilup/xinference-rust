@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Per-ABI read-only base site-packages mapping and Python host environment configuration.
@@ -68,16 +69,25 @@ impl AbiBaseConfig {
     }
 
     pub fn model_environment(&self) -> impl Iterator<Item = (&'static str, PathBuf)> + '_ {
-        self.model_runtime_paths.iter().flat_map(|(home, registry)| {
-            [
-                ("XINFERENCE_HOME", home.clone()),
-                ("XF_MODEL_REGISTRY_DIR", registry.clone()),
-                ("HF_HUB_CACHE", home.join("huggingface")),
-                ("HUGGINGFACE_HUB_CACHE", home.join("huggingface")),
-                ("MODELSCOPE_CACHE", home.join("modelscope")),
-                ("XDG_CACHE_HOME", home.join("openmind_hub")),
-            ]
-        })
+        // Xinference redirects XDG_CACHE_HOME before the Hub SDK initializes,
+        // even when no installed model runtime paths were configured.
+        inherited_hf_token_path(|key| env::var_os(key), env::home_dir())
+            .map(|path| ("HF_TOKEN_PATH", path))
+            .into_iter()
+            .chain(
+                self.model_runtime_paths
+                    .iter()
+                    .flat_map(|(home, registry)| {
+                        [
+                            ("XINFERENCE_HOME", home.clone()),
+                            ("XF_MODEL_REGISTRY_DIR", registry.clone()),
+                            ("HF_HUB_CACHE", home.join("huggingface")),
+                            ("HUGGINGFACE_HUB_CACHE", home.join("huggingface")),
+                            ("MODELSCOPE_CACHE", home.join("modelscope")),
+                            ("XDG_CACHE_HOME", home.join("openmind_hub")),
+                        ]
+                    }),
+            )
     }
 
     pub fn with_writable_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -121,5 +131,58 @@ impl AbiBaseConfig {
             return PathBuf::from(p);
         }
         workspace_hint.join("python")
+    }
+}
+
+fn inherited_hf_token_path(
+    lookup: impl Fn(&str) -> Option<OsString>,
+    user_home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if lookup("HF_TOKEN_PATH").is_some() {
+        return None;
+    }
+    let hf_home = lookup("HF_HOME").map(PathBuf::from).or_else(|| {
+        lookup("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| user_home.map(|home| home.join(".cache")))
+            .map(|cache| cache.join("huggingface"))
+    })?;
+    Some(hf_home.join("token"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_path_keeps_hugging_face_precedence_before_model_cache_isolation() {
+        for (vars, expected) in [
+            (vec![], Some("user/.cache/huggingface/token")),
+            (
+                vec![("XDG_CACHE_HOME", "original-cache")],
+                Some("original-cache/huggingface/token"),
+            ),
+            (
+                vec![("XDG_CACHE_HOME", "original-cache"), ("HF_HOME", "hf-home")],
+                Some("hf-home/token"),
+            ),
+            (
+                vec![("HF_HOME", "hf-home"), ("HF_TOKEN_PATH", "explicit/token")],
+                None,
+            ),
+        ] {
+            let actual = inherited_hf_token_path(
+                |key| {
+                    vars.iter()
+                        .find(|(name, _)| *name == key)
+                        .map(|(_, path)| OsString::from(path))
+                },
+                Some(PathBuf::from("user")),
+            );
+            assert_eq!(
+                actual,
+                expected.map(|path| path.split('/').collect::<PathBuf>())
+            );
+        }
     }
 }
