@@ -20,6 +20,7 @@ import types
 from typing import Any, Dict, Iterator, Optional
 
 from .batch_inference_loop import BatchInferenceLoop
+from .multimodal_engine import normalize_model_engine
 from .realtime_host import (
     MockRealtimeAdapter,
     RealtimeEndpointError,
@@ -199,22 +200,26 @@ def _create_single_modality_instance(params: Dict[str, Any]) -> Any:
     model_uid = params["model_uid"]
     model_type = params["model_type"]
     model_name = params["model_name"]
-    model_engine = params.get("model_engine")
+    model_engine = normalize_model_engine(model_type, params.get("model_engine"))
     model_format = params.get("model_format")
     model_size = params.get("model_size_in_billions")
     quantization = params.get("quantization")
     download_hub = params.get("download_hub")
     model_path = params.get("model_path")
     extra_kwargs = dict(params.get("kwargs") or {})
+    extra_kwargs.pop("model_engine", None)
 
     resolved_hub = resolve_download_hub(download_hub, model_path)
     if model_type != "LLM":
         extra_kwargs.pop("enable_thinking", None)
+    if model_type in {"audio", "rerank", "image", "video", "world", "flexible"} or (
+        model_type == "embedding" and model_engine and model_engine.lower() != "vllm"
+    ):
+        extra_kwargs.pop("trust_remote_code", None)
 
     if model_type == "audio":
         from xinference.model.audio.core import create_audio_model_instance  # type: ignore
 
-        extra_kwargs.pop("trust_remote_code", None)
         return create_audio_model_instance(
             model_uid,
             model_name,
@@ -242,8 +247,6 @@ def _create_single_modality_instance(params: Dict[str, Any]) -> Any:
     if model_type == "embedding":
         from xinference.model.embedding.core import create_embedding_model_instance  # type: ignore
 
-        if model_engine and model_engine.lower() != "vllm":
-            extra_kwargs.pop("trust_remote_code", None)
         return create_embedding_model_instance(
             model_uid,
             model_name,
@@ -257,7 +260,6 @@ def _create_single_modality_instance(params: Dict[str, Any]) -> Any:
     if model_type == "rerank":
         from xinference.model.rerank.core import create_rerank_model_instance  # type: ignore
 
-        extra_kwargs.pop("trust_remote_code", None)
         return create_rerank_model_instance(
             model_uid,
             model_name,
@@ -292,6 +294,7 @@ def _create_single_modality_instance(params: Dict[str, Any]) -> Any:
             model_path=model_path,
             model_engine=model_engine,
             model_format=model_format,
+            quantization=quantization,
             **extra_kwargs,
         )
     if model_type == "world":

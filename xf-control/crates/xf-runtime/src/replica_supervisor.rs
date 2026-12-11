@@ -9,13 +9,15 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 use thiserror::Error;
 use tokio::sync::{oneshot, watch};
-use xf_config::{AbiBaseConfig, IpcRuntimeConfig};
+use xf_config::{AbiBaseConfig, IpcRuntimeConfig, ModelLoadTimeouts};
 use xf_process::{JobShutdownSummary, ResolvedVenv};
 use xf_store::{validate_model_uid, LaunchHistoryStore};
 
 use crate::dual_channel_session::{ReplicaStartOptions, RuntimeError};
 use crate::gpu_allocator::{detect_host_gpu_indices, plan_replica_gpus, ReplicaGpuPlan};
 use crate::launch_progress::LaunchReplicaProgress;
+use crate::model_launch_params::{build_load_model_params, effective_model_engine, uses_upstream_engine_default};
+use crate::model_load_deadline::{MODEL_DOWNLOAD_STALLED, MODEL_INITIALIZATION_TIMEOUT, MODEL_LOAD_TOTAL_TIMEOUT};
 use crate::model_reload::{
     build_reload_config_response, extract_replica_engine_config, update_reload_progress_fields,
     validate_reload_payload,
@@ -26,7 +28,7 @@ use crate::resource_reservation::{
     ResourceReservationRequest,
 };
 use crate::sdapi_requests::{RequestProgressSnapshot, SdapiRequests};
-use crate::venv_provisioner::{resolve_configured_venv, VenvProvisioner};
+use crate::venv_provisioner::{is_selectable_venv, resolve_configured_venv, VenvProvisioner};
 
 const DEFAULT_CANCEL_LAUNCH_TIMEOUT_SECONDS: u64 = 60;
 
@@ -58,17 +60,21 @@ impl SupervisorError {
         }
     }
 
-    pub fn hub_launch_diagnostic(&self) -> Option<&'static str> {
+    pub fn model_launch_diagnostic(&self) -> Option<&'static str> {
+        match self {
+            Self::Runtime(RuntimeError::RemoteError { code, .. }) => crate::worker_diagnostics::model_failure_detail(code),
+            Self::Runtime(RuntimeError::Timeout(MODEL_DOWNLOAD_STALLED)) => Some("Model weight download timed out without byte progress."),
+            Self::Runtime(RuntimeError::Timeout(MODEL_INITIALIZATION_TIMEOUT)) => Some("Model initialization timed out."),
+            Self::Runtime(RuntimeError::Timeout(MODEL_LOAD_TOTAL_TIMEOUT)) => Some("Model download and initialization reached the total time limit."),
+            _ => None,
+        }
+    }
+
+    pub fn model_launch_failure_status(&self) -> Option<u16> {
         let Self::Runtime(RuntimeError::RemoteError { code, .. }) = self else {
             return None;
         };
-        Some(match code.as_str() {
-            "hub_access_denied" => "Model Hub denied download access. Accept the repository terms if required and configure an authorized token for the selected Hub.",
-            "hub_repository_unavailable" => "The selected Model Hub repository or revision was unavailable. Check the download source and repository access. Gated repositories may return 404 until access is granted.",
-            "hub_connection_failed" => "Could not connect to the selected Model Hub. Check network and proxy settings.",
-            "hub_download_failed" => "Model Hub download failed after retrying. Check the selected download source, repository access, and the network.",
-            _ => return None,
-        })
+        crate::worker_diagnostics::model_launch_failure_status(code)
     }
 }
 
@@ -412,6 +418,7 @@ pub struct ReplicaSupervisor {
     system_settings: Option<Arc<xf_store::SystemSettingsStore>>,
     generation_counter: AtomicU64,
     cancel_launch_timeout: Duration,
+    model_load_timeouts: ModelLoadTimeouts,
     coordinator: ResourceCoordinator,
     sdapi_requests: SdapiRequests,
     models: RwLock<HashMap<String, Arc<RwLock<ActiveModelRecord>>>>,
@@ -457,6 +464,7 @@ impl ReplicaSupervisor {
                     .and_then(|raw| raw.parse().ok())
                     .unwrap_or(DEFAULT_CANCEL_LAUNCH_TIMEOUT_SECONDS),
             ),
+            model_load_timeouts: ModelLoadTimeouts::from_env(),
             coordinator: ResourceCoordinator::new(),
             sdapi_requests: SdapiRequests::new(),
             models: RwLock::new(HashMap::new()),
@@ -747,7 +755,7 @@ impl ReplicaSupervisor {
             }
             Err(err) => {
                 let cancelled = matches!(&err, SupervisorError::Cancelled(_));
-                let detail = err.hub_launch_diagnostic().unwrap_or(if cancelled {
+                let detail = err.model_launch_diagnostic().unwrap_or(if cancelled {
                     "Model launch cancelled"
                 } else {
                     "Model launch failed"
@@ -788,7 +796,7 @@ impl ReplicaSupervisor {
     ) -> Result<(Vec<ActiveReplica>, Value, ResolvedVenv, String, bool), SupervisorError> {
         let (adapter_mode, require_v420) = self.resolve_adapter_mode(req)?;
         let resolved_venv = self
-            .resolve_or_provision_model_venv(model_uid, req, &adapter_mode, cancel_flag)
+            .resolve_or_provision_model_venv(model_uid, req, &adapter_mode, cancel_flag, false)
             .await?;
 
         let mut replicas: Vec<ActiveReplica> = Vec::with_capacity(gpu_plans.len());
@@ -898,6 +906,24 @@ impl ReplicaSupervisor {
         launch_progress: Option<(usize, usize)>,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<(ActiveReplica, Value), SupervisorError> {
+        let mut merged_kwargs = req.extra_kwargs.clone();
+        for (k, v) in &plan.engine_config {
+            merged_kwargs.insert(k.clone(), v.clone());
+        }
+        let requested_engine = effective_model_engine(&req.model_type, req.model_engine.as_deref());
+        let override_engine = effective_model_engine(&req.model_type, plan.model_engine.as_deref());
+        let eff_engine = override_engine.or(requested_engine);
+        let override_venv = if let Some(engine) = override_engine.filter(|engine| {
+            adapter_mode != "mock" && !requested_engine.is_some_and(|base| base.eq_ignore_ascii_case(engine))
+        }) {
+            let mut replica_request = req.clone();
+            replica_request.model_engine = Some(engine.to_owned());
+            replica_request.extra_kwargs = merged_kwargs.clone();
+            Some(self.resolve_or_provision_model_venv(model_uid, &mut replica_request, adapter_mode, cancel_flag, true).await?)
+        } else {
+            None
+        };
+        let resolved_venv = override_venv.as_ref().unwrap_or(resolved_venv);
         let mut ipc = self.ipc_config.clone();
         if let Some(mif) = req.max_in_flight {
             ipc.max_in_flight = mif.max(1);
@@ -937,14 +963,7 @@ impl ReplicaSupervisor {
             return Err(SupervisorError::Cancelled(model_uid.to_string()));
         }
 
-        let mut merged_kwargs = req.extra_kwargs.clone();
-        for (k, v) in &plan.engine_config {
-            merged_kwargs.insert(k.clone(), v.clone());
-        }
-        let eff_engine = plan
-            .model_engine
-            .clone()
-            .or_else(|| req.model_engine.clone());
+        let eff_engine = eff_engine.map(str::to_owned);
 
         let last_meta = if adapter_mode != "mock" {
             if let Some((progress_idx, total_replicas)) = launch_progress {
@@ -963,11 +982,13 @@ impl ReplicaSupervisor {
                     dto.status = "LOADING".to_string();
                 }
             }
-            let load_params =
-                self.build_load_model_params(model_uid, req, eff_engine.as_deref(), &merged_kwargs);
+            let venv_enabled = req.enable_virtual_env.unwrap_or_else(|| self.model_virtualenv_enabled());
+            let load_params = build_load_model_params(
+                model_uid, req, eff_engine.as_deref(), &merged_kwargs, venv_enabled,
+            );
             let mut download_log = crate::worker_progress::DownloadProgressLog::default();
-            let loaded_with_progress = session.invoke_unary_reporting(
-                "load_model", load_params, Duration::from_secs(300), |chunk| {
+            let loaded_with_progress = session.invoke_model_load_reporting(
+                load_params, self.model_load_timeouts, |chunk| {
                     if launch_progress.is_some() {
                         self.coordinator.report_replica_download(model_uid, plan.replica_id, chunk);
                     }
@@ -1083,36 +1104,6 @@ impl ReplicaSupervisor {
         Ok((active_rep, last_meta))
     }
 
-    fn build_load_model_params(
-        &self,
-        model_uid: &str,
-        req: &LaunchModelRequest,
-        effective_engine: Option<&str>,
-        base_kwargs: &Map<String, Value>,
-    ) -> Value {
-        let mut kwargs = base_kwargs.clone();
-        if let Some(ref n_gpu) = req.n_gpu {
-            kwargs
-                .entry("n_gpu".to_string())
-                .or_insert_with(|| n_gpu.clone());
-        }
-        // Preserve `req.model_path` verbatim (`None` for builtin cached models so v4.2.0
-        // builtin cache trust rules apply via `XINFERENCE_CACHE_DIR` without relaxing
-        // explicit `model_path` security checks such as CosyVoice2's `XINFERENCE_TRUST_REMOTE_CODE`).
-        json!({
-            "model_uid": model_uid,
-            "model_type": req.model_type,
-            "model_name": req.model_name,
-            "model_engine": effective_engine,
-            "model_format": req.model_format,
-            "model_size_in_billions": req.model_size_in_billions,
-            "quantization": req.quantization,
-            "download_hub": req.download_hub,
-            "model_path": req.model_path,
-            "kwargs": Value::Object(kwargs),
-        })
-    }
-
     fn is_allowed_venv_path(&self, candidate: &Path) -> bool {
         let Ok(cand_canon) = std::fs::canonicalize(candidate) else {
             return false;
@@ -1165,7 +1156,7 @@ impl ReplicaSupervisor {
     fn try_resolve_existing_model_venv(
         &self,
         req: &LaunchModelRequest,
-        require_matching_writable_engine: bool,
+        require_matching_engine: bool,
     ) -> Result<Option<ResolvedVenv>, SupervisorError> {
         validate_path_segment("model_name", &req.model_name)?;
         if let Some(ref eng) = req.model_engine {
@@ -1197,7 +1188,6 @@ impl ReplicaSupervisor {
         ];
         for v4_root in search_roots.into_iter().flatten() {
             let model_dir = v4_root.join(&req.model_name);
-            let require_matching_engine = require_matching_writable_engine && v4_root == self.writable_virtualenv_dir;
             for eng in &engine_candidates {
                 if require_matching_engine && eng == "default" {
                     continue;
@@ -1262,7 +1252,10 @@ impl ReplicaSupervisor {
         req: &mut LaunchModelRequest,
         adapter_mode: &str,
         cancel_flag: &Arc<AtomicBool>,
+        exact_engine_override: bool,
     ) -> Result<ResolvedVenv, SupervisorError> {
+        req.model_engine = effective_model_engine(&req.model_type, req.model_engine.as_deref())
+            .map(str::to_owned);
         // Follow the request override or the server default before any per-model venv lookup.
         let enabled = req.enable_virtual_env.unwrap_or_else(|| self.model_virtualenv_enabled());
         if !enabled {
@@ -1277,26 +1270,38 @@ impl ReplicaSupervisor {
             )));
         }
 
-        let automatic_image = adapter_mode != "mock" && req.model_type.eq_ignore_ascii_case("image")
-            && req.model_engine.as_deref().is_none_or(|engine| engine.trim().is_empty());
-        if automatic_image && req.virtual_env_dir.is_none() {
+        let automatic_engine = adapter_mode != "mock" && uses_upstream_engine_default(&req.model_type)
+            && req.model_engine.is_none();
+        if automatic_engine && req.virtual_env_dir.is_none() {
             let selected = tokio::select! {
                 biased;
                 _ = wait_until_cancelled(cancel_flag) => return Err(SupervisorError::Cancelled(model_uid.into())),
-                result = self.venv_provisioner.resolve_image_engine(req, &self.xinference_home) => result?,
+                result = self.venv_provisioner.resolve_model_engine(req, &self.xinference_home) => result?,
             };
             if let Some(engine) = selected {
                 req.model_engine = Some(engine);
             }
         }
 
-        let require_matching_writable_engine = adapter_mode != "mock"
-            && req.model_type.eq_ignore_ascii_case("image")
-            && req.model_engine.as_deref().is_some_and(|engine| !engine.trim().is_empty());
+        let require_matching_engine = adapter_mode != "mock"
+            && (exact_engine_override || uses_upstream_engine_default(&req.model_type))
+            && req.model_engine.is_some();
 
-        if let Some(resolved) = self.try_resolve_existing_model_venv(req, require_matching_writable_engine)? {
-            return Ok(resolved);
-        }
+        let repair_abi = if let Some(resolved) =
+            self.try_resolve_existing_model_venv(req, require_matching_engine)?
+        {
+            let compatible = adapter_mode == "mock" || tokio::select! {
+                biased;
+                _ = wait_until_cancelled(cancel_flag) => return Err(SupervisorError::Cancelled(model_uid.into())),
+                result = self.venv_provisioner.existing_dependencies_compatible(&resolved) => result?,
+            };
+            if compatible {
+                return Ok(resolved);
+            }
+            Some(resolved.python_abi)
+        } else {
+            None
+        };
 
         if adapter_mode != "mock" {
             self.coordinator.update_progress(
@@ -1312,6 +1317,7 @@ impl ReplicaSupervisor {
                     &self.xinference_home,
                     &self.writable_cache_dir,
                     cancel_flag,
+                    repair_abi.as_deref(),
                 )
                 .await?;
             self.validate_resolved_venv(&provisioned)?;
@@ -2198,6 +2204,11 @@ impl ReplicaSupervisor {
                     }
                 } else {
                     let mut rep_req = base_launch_req.clone();
+                    let mut exact_engine_override = false;
+                    if let Some(engine) = effective_model_engine(&rep_req.model_type, snap.model_engine.as_deref()) {
+                        exact_engine_override = !rep_req.model_engine.as_deref().is_some_and(|base| base.eq_ignore_ascii_case(engine));
+                        rep_req.model_engine = Some(engine.to_owned());
+                    }
                     let mut rep_cfg = snap.engine_config.clone();
                     for (k, v) in &patch {
                         rep_cfg.insert(k.clone(), v.clone());
@@ -2213,7 +2224,7 @@ impl ReplicaSupervisor {
                         engine_config: rep_cfg,
                     };
                     match sup
-                        .resolve_or_provision_model_venv(&uid, &mut rep_req, &adapter_mode, &cancel_flag)
+                        .resolve_or_provision_model_venv(&uid, &mut rep_req, &adapter_mode, &cancel_flag, exact_engine_override)
                         .await
                     {
                         Ok(new_venv) => {
@@ -2452,7 +2463,7 @@ fn pick_latest_python_subdir(engine_dir: &Path) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.join("pyvenv.cfg").is_file())
+        .filter(|p| p.is_dir() && is_selectable_venv(p))
         .collect();
     dirs.sort();
     dirs.pop()
@@ -2487,6 +2498,37 @@ async fn wait_until_cancelled(flag: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_media_engine_ignores_a_shared_placeholder_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared_root = tmp.path().join("shared");
+        let writable_root = tmp.path().join("writable");
+        let abi_dir = tmp.path().join("abi");
+        std::fs::create_dir_all(&abi_dir).unwrap();
+        let mut abi = AbiBaseConfig::from_env(tmp.path().join("adapter"))
+            .with_abi_base("3.12", vec![abi_dir]);
+        abi.virtualenv_root = Some(shared_root.clone());
+        let supervisor = ReplicaSupervisor::new(
+            abi, IpcRuntimeConfig::default(), tmp.path().join("home"), None,
+            tmp.path().join("cache"), writable_root.clone(), None,
+        );
+        let make_venv = |root: &Path, engine: &str| {
+            let path = root.join("fixture").join(engine).join("3.12.5");
+            std::fs::create_dir_all(path.join("Scripts")).unwrap();
+            std::fs::write(path.join("pyvenv.cfg"), b"version = 3.12.5\n").unwrap();
+            std::fs::write(path.join("Scripts/python.exe"), b"").unwrap();
+            path
+        };
+        make_venv(&shared_root, "default");
+        let request = LaunchModelRequest::from_json_value(&json!({
+            "model_type": "video", "model_name": "fixture", "model_engine": "diffusers"
+        })).unwrap();
+        assert!(supervisor.try_resolve_existing_model_venv(&request, true).unwrap().is_none());
+        let expected = make_venv(&writable_root, "diffusers");
+        let resolved = supervisor.try_resolve_existing_model_venv(&request, true).unwrap().unwrap();
+        assert_eq!(resolved.venv_root, expected);
+    }
 
     #[test]
     fn resolve_model_venv_rejects_paths_outside_server_roots() {

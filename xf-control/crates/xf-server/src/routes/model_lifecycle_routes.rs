@@ -12,7 +12,11 @@ use crate::auth_guard::{check_model_access, require_auth, MaybePeerAddr};
 use crate::runtime_log::RUNTIME_LOG_TARGET;
 
 pub fn supervisor_error_to_response(err: SupervisorError) -> Response {
-    let status = match &err {
+    let launch_detail = err.model_launch_diagnostic();
+    let launch_status = err
+        .model_launch_failure_status()
+        .and_then(|status| StatusCode::from_u16(status).ok());
+    let status = launch_status.unwrap_or_else(|| match &err {
         SupervisorError::ModelNotFound(_) => StatusCode::NOT_FOUND,
         SupervisorError::BadRequest(_) => StatusCode::BAD_REQUEST,
         SupervisorError::Conflict(_) => StatusCode::CONFLICT,
@@ -33,18 +37,79 @@ pub fn supervisor_error_to_response(err: SupervisorError) -> Response {
             xf_runtime::RuntimeError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         },
-    };
+    });
     let detail = match status {
         StatusCode::INTERNAL_SERVER_ERROR | StatusCode::SERVICE_UNAVAILABLE => {
             tracing::warn!(target: RUNTIME_LOG_TARGET, %status,
                 error_kind = err.diagnostic_kind(), "Model operation failed");
-            err.hub_launch_diagnostic()
+            launch_detail
                 .unwrap_or("Model operation failed; see server logs for details")
                 .into()
         }
-        _ => err.to_string(),
+        _ => launch_detail.map_or_else(|| err.to_string(), str::to_owned),
     };
     (status, Json(json!({ "detail": detail }))).into_response()
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn launch_errors_use_fixed_details_and_contract_statuses() {
+        for (code, status, expected) in [
+            (
+                "launch_engine_mismatch",
+                StatusCode::BAD_REQUEST,
+                "selected engine",
+            ),
+            (
+                "launch_missing_dependency",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "import a dependency",
+            ),
+            (
+                "hub_access_denied",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "denied download access",
+            ),
+            (
+                "launch_dependency_resolution",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not be resolved",
+            ),
+            (
+                "launch_flash_attention_build",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Building flash-attn",
+            ),
+        ] {
+            let response = supervisor_error_to_response(
+                xf_runtime::RuntimeError::RemoteError {
+                    code: code.to_owned(),
+                    message: "unexpected secret token".to_owned(),
+                }
+                .into(),
+            );
+            assert_eq!(response.status(), status);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let detail = body["detail"].as_str().unwrap();
+            assert!(detail.contains(expected), "{detail}");
+            assert!(!detail.contains("secret token"), "{detail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn model_download_stall_informs_the_user_with_504() {
+        let response = supervisor_error_to_response(
+            xf_runtime::RuntimeError::Timeout("model weight download without byte progress").into(),
+        );
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["detail"], "Model weight download timed out without byte progress.");
+    }
 }
 
 pub async fn list_running_models(

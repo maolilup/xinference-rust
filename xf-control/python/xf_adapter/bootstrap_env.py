@@ -100,6 +100,11 @@ def _mount_sitedir_filtered(
 
 def initialize_venv_and_abi() -> Dict[str, object]:
     """Restore venv prefixes and assemble isolated `sys.path` under `python -S`."""
+    # Rust accepts boolean words, while v4.2.0 parses this setting with int().
+    virtualenv_flag = os.environ.get("XINFERENCE_ENABLE_VIRTUAL_ENV")
+    if virtualenv_flag is not None:
+        disabled = virtualenv_flag.strip().lower() in {"0", "false", "no", "off"}
+        os.environ["XINFERENCE_ENABLE_VIRTUAL_ENV"] = "0" if disabled else "1"
     venv_root, cfg = _find_venv_root()
     if venv_root:
         sys.prefix = venv_root

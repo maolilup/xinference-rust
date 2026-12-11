@@ -7,6 +7,7 @@ use bytes::Bytes;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::timeout;
+use xf_config::ModelLoadTimeouts;
 use xf_process::{JobBoundChild, JobShutdownSummary};
 use xf_protocol::{
     CancelAckPayload, CancelRequest, EndPayload, ErrorPayload, FrameEnvelope, FrameType,
@@ -14,6 +15,7 @@ use xf_protocol::{
 };
 
 use crate::dual_channel_session::{DualChannelSession, ReplicaStartOptions, RuntimeError};
+use crate::model_load_deadline::ModelLoadDeadline;
 use crate::worker_progress::InferenceProgress;
 
 /// Stream event demultiplexed from the data channel for a specific `request_seq`.
@@ -644,7 +646,8 @@ impl MultiplexedSession {
         params: Value,
         wait: Duration,
     ) -> Result<Value, RuntimeError> {
-        self.invoke_unary_reporting(method, params, wait, |_| {}).await
+        let stream = self.invoke_stream(method, params).await?;
+        self.drain_unary_stream(stream, wait, None, |_| {}).await
     }
 
     pub async fn invoke_inference_unary(
@@ -655,18 +658,18 @@ impl MultiplexedSession {
         wait: Duration,
     ) -> Result<Value, RuntimeError> {
         let stream = self.invoke_inference_stream(model_uid, method, params).await?;
-        self.drain_unary_stream(stream, wait, |_| {}).await
+        self.drain_unary_stream(stream, wait, None, |_| {}).await
     }
 
-    pub(crate) async fn invoke_unary_reporting(
+    pub(crate) async fn invoke_model_load_reporting(
         &self,
-        method: &str,
         params: Value,
-        wait: Duration,
+        timeouts: ModelLoadTimeouts,
         report: impl FnMut(&Value),
     ) -> Result<Value, RuntimeError> {
-        let stream = self.invoke_stream(method, params).await?;
-        self.drain_unary_stream(stream, wait, report).await
+        let stream = self.invoke_stream("load_model", params).await?;
+        let deadline = ModelLoadDeadline::new(Instant::now(), timeouts);
+        self.drain_unary_stream(stream, timeouts.total, Some(deadline), report).await
     }
 
     pub async fn invoke_unary_with_seq(
@@ -679,23 +682,38 @@ impl MultiplexedSession {
         let stream = self
             .invoke_stream_with_seq(request_seq, method, params)
             .await?;
-        self.drain_unary_stream(stream, wait, |_| {}).await
+        self.drain_unary_stream(stream, wait, None, |_| {}).await
     }
 
     async fn drain_unary_stream(
         &self,
         mut stream: MultiplexedStream,
         wait: Duration,
+        mut model_load: Option<ModelLoadDeadline>,
         mut report: impl FnMut(&Value),
     ) -> Result<Value, RuntimeError> {
         let deadline = Instant::now() + wait;
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(stream.data_timeout());
-            }
-            match stream.next_event_timeout(remaining).await? {
-                Some(StreamEvent::ChunkJson(chunk)) => report(&chunk),
+            let now = Instant::now();
+            let remaining = model_load.as_ref().map_or_else(
+                || deadline.saturating_duration_since(now),
+                |load| load.remaining(now),
+            );
+            let event = if remaining.is_zero() {
+                Err(stream.data_timeout())
+            } else {
+                stream.next_event_timeout(remaining).await
+            }.map_err(|error| match (&model_load, error) {
+                (Some(load), RuntimeError::Timeout(_)) => RuntimeError::Timeout(load.timeout_stage()),
+                (_, error) => error,
+            })?;
+            match event {
+                Some(StreamEvent::ChunkJson(chunk)) => {
+                    if let Some(load) = &mut model_load {
+                        load.report(Instant::now(), &chunk);
+                    }
+                    report(&chunk);
+                }
                 Some(StreamEvent::ChunkBinary(_)) => {}
                 Some(StreamEvent::End(v)) => return Ok(v),
                 Some(StreamEvent::Error { code, message }) => {
@@ -935,6 +953,35 @@ mod tests {
             })),
             invalidation_rx: inv_rx,
         }
+    }
+
+    #[tokio::test]
+    async fn model_load_reporting_survives_healthy_download_past_initialization_timeout() {
+        let (data_tx, mut data_rx) = mpsc::channel(1);
+        let (control_tx, _control_rx) = mpsc::channel(1);
+        let session = test_session(data_tx, control_tx);
+        let timeouts = ModelLoadTimeouts {
+            initialization: Duration::from_millis(100),
+            download_stall: Duration::from_secs(1),
+            total: Duration::from_secs(2),
+        };
+        let adapt = async {
+            let req = data_rx.recv().await.unwrap();
+            let tx = session.demux.lock().unwrap().in_flight[&req.request_seq].tx.clone();
+            tx.send(StreamEvent::ChunkJson(json!({
+                "stage": "downloading", "download_files": [{"name": "weight", "downloaded_bytes": 1}],
+            }))).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            tx.send(StreamEvent::ChunkJson(json!({"stage": "loading", "download_files": []}))).await.unwrap();
+            tx.send(StreamEvent::End(json!({"loaded": true}))).await.unwrap();
+        };
+        let mut reports = 0;
+        let (actual, ()) = tokio::join!(
+            session.invoke_model_load_reporting(json!({}), timeouts, |_| reports += 1),
+            adapt,
+        );
+        assert_eq!(actual.unwrap(), json!({"loaded": true}));
+        assert_eq!(reports, 2);
     }
 
     #[tokio::test]

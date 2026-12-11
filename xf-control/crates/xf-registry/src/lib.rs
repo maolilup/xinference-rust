@@ -6,6 +6,7 @@ mod catalog_validation;
 mod custom_storage;
 mod engine_resolver;
 pub mod model_type;
+mod multimodal_engines;
 pub mod registry_facade;
 mod version_builder;
 pub mod vllm_supported;

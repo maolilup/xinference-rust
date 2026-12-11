@@ -14,6 +14,41 @@ from xf_adapter import download_worker, launch_download_progress
 
 
 class DownloadWorkerProgressTests(unittest.TestCase):
+    def test_worker_failure_sidecar_uses_a_fixed_code_and_upstream_status(self):
+        access_denied = type("GatedRepoError", (Exception,), {})("secret URL")
+        wrapped = RuntimeError("Failed to download model 'private model' after multiple retries")
+        wrapped.__cause__ = access_denied
+        for failure, status, code in (
+            (wrapped, 503, "hub_access_denied"),
+            (ValueError("secret request parameter"), 400, "download_invalid_parameters"),
+            (Exception("secret remote traceback"), 500, "download_failed"),
+        ):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                task = root / "task.json"
+                database = root / "download_tasks.db"
+                task.write_text(json.dumps({"cache_uid": "cache"}), encoding="utf-8")
+                with closing(sqlite3.connect(database)) as conn, conn:
+                    conn.execute("CREATE TABLE download_tasks (cache_uid TEXT, status TEXT, updated_at REAL, error TEXT)")
+                    conn.execute("INSERT INTO download_tasks VALUES ('cache', 'pending', 0, NULL)")
+                with (
+                    patch.dict(os.environ, {
+                        "XF_DOWNLOAD_TASK_JSON": str(task),
+                        "XF_DOWNLOAD_CACHE_ROOT": str(root),
+                        "XF_DOWNLOAD_DB_PATH": str(database),
+                    }, clear=True),
+                    patch.object(download_worker, "initialize_venv_and_abi"),
+                    patch.object(download_worker, "_run_v420_real_download", side_effect=failure),
+                    patch.object(download_worker, "report"),
+                ):
+                    self.assertEqual(download_worker._download(), 1)
+                self.assertEqual(
+                    json.loads(task.with_suffix(".result.json").read_text(encoding="utf-8")),
+                    {"status": status, "code": code},
+                )
+                with closing(sqlite3.connect(database)) as conn:
+                    self.assertIsNone(conn.execute("SELECT error FROM download_tasks").fetchone()[0])
+
     def test_persists_file_progress_before_cache_returns(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -30,6 +65,7 @@ class DownloadWorkerProgressTests(unittest.TestCase):
                     return conn.execute("SELECT status, progress, download_files FROM download_tasks").fetchone()
 
             files = [{"name": "model.gguf", "downloaded_bytes": 12, "total_bytes": 48}]
+            retained = {"name": "config.json", "downloaded_bytes": 1, "total_bytes": 1, "status": "completed"}
 
             class Downloader:
                 def __init__(self, **kwargs):
@@ -42,7 +78,7 @@ class DownloadWorkerProgressTests(unittest.TestCase):
                     return None
 
                 def get_download_progress_details(self):
-                    return files
+                    return [retained, *files]
 
                 def get_progress(self):
                     return 0.25
@@ -64,6 +100,7 @@ class DownloadWorkerProgressTests(unittest.TestCase):
                 patch.dict(os.environ),
                 patch.dict(sys.modules, {"xinference.model.utils": SimpleNamespace(CancellableDownloader=Downloader)}),
                 patch.object(launch_download_progress, "_INTERVAL_SECONDS", 0.01),
+                patch.object(launch_download_progress, "_MAX_REPORTED_FILES", 1),
                 patch.object(download_worker, "resolve_v420_cache_manager", return_value=(manager, family)),
             ):
                 result = download_worker._run_v420_real_download({"cache_uid": "test"}, root, str(db_path))
