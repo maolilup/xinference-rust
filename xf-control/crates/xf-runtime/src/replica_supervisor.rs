@@ -2489,7 +2489,7 @@ fn now_ts() -> f64 {
         .unwrap_or(0.0)
 }
 
-async fn wait_until_cancelled(flag: &AtomicBool) {
+pub(super) async fn wait_until_cancelled(flag: &AtomicBool) {
     while !flag.load(Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
