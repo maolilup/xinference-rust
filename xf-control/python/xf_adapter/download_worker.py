@@ -246,12 +246,21 @@ def resolve_v420_cache_manager(task: Dict[str, Any]):
 
         family = match_rerank(model_name, model_format, quantization, download_hub)
         return RerankCacheManager(family), family
-    if model_type == "image":
-        from xinference.model.image.cache_manager import ImageCacheManager  # type: ignore
-        from xinference.model.image.core import match_diffusion  # type: ignore
+    if model_type in {"image", "video", "world"}:
+        from .multimodal_engine import resolve_visual_family
 
-        family = match_diffusion(model_name, download_hub=download_hub)
-        return ImageCacheManager(family), family
+        family = resolve_visual_family(task, download_hub)
+        if model_type == "image":
+            from xinference.model.image.cache_manager import ImageCacheManager
+
+            return ImageCacheManager(family), family
+        if model_type == "video":
+            from xinference.model.video.cache_manager import VideoCacheManager
+
+            return VideoCacheManager(family), family
+        from xinference.model.cache_manager import CacheManager
+
+        return CacheManager(family), family
     raise ValueError(f"Unsupported download model_type: {model_type}")
 
 
@@ -283,7 +292,12 @@ def _run_v420_real_download(
             pass
 
     with report_model_downloads(threading.Event(), report):
-        model_path = cm.cache()
+        if (task.get("model_type") == "image"
+                and getattr(family, "model_format", None) == "ggufv2"
+                and "ocr" in (family.model_ability or [])):
+            model_path = cm.cache_ocr_gguf()
+        else:
+            model_path = cm.cache()
     info = family.to_version_info()
     # The cache may have been satisfied by the server's read-only cache tier.
     for entry in info if isinstance(info, list) else [info]:
