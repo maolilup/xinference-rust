@@ -14,6 +14,31 @@ from xf_adapter import download_worker, launch_download_progress
 
 
 class DownloadWorkerProgressTests(unittest.TestCase):
+    def test_byte_activity_tracks_individual_bars_even_when_names_collide(self):
+        class Bar:
+            desc = "weights..."
+            unit = "B"
+            n = 0
+
+        slow, fast = Bar(), Bar()
+        fast.n = 900
+        bars = [fast, slow]
+        source = SimpleNamespace(_progress_snapshots=lambda: ([], bars))
+        counter = launch_download_progress._DownloadActivity()
+        self.assertEqual(counter.sample(source), 1)
+        bars.reverse()
+        self.assertEqual(counter.sample(source), 1)
+        slow.n = 10
+        self.assertEqual(counter.sample(source), 2)
+        slow.n = 5
+        self.assertEqual(counter.sample(source), 2)
+        slow.n = 10
+        self.assertEqual(counter.sample(source), 2)
+        bars[0] = Bar()
+        self.assertEqual(counter.sample(source), 2)
+        bars[0].n = 1
+        self.assertEqual(counter.sample(source), 3)
+
     def test_worker_failure_sidecar_uses_a_fixed_code_and_upstream_status(self):
         access_denied = type("GatedRepoError", (Exception,), {})("secret URL")
         wrapped = RuntimeError("Failed to download model 'private model' after multiple retries")

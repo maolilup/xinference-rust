@@ -74,6 +74,9 @@ impl AbiBaseConfig {
         inherited_hf_token_path(|key| env::var_os(key), env::home_dir())
             .map(|path| ("HF_TOKEN_PATH", path))
             .into_iter()
+            // Let Python expand SDK path variables before anchoring relative
+            // login paths. Workers run with a different current directory.
+            .chain(env::current_dir().ok().map(|cwd| ("XF_HF_TOKEN_BASE_DIR", cwd)))
             .chain(
                 self.model_runtime_paths
                     .iter()
@@ -153,6 +156,13 @@ fn inherited_hf_token_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_path_preserves_invoking_directory_for_workers() {
+        let cfg = AbiBaseConfig::from_env(PathBuf::from("python"));
+        let vars: std::collections::HashMap<_, _> = cfg.model_environment().collect();
+        assert_eq!(vars.get("XF_HF_TOKEN_BASE_DIR"), Some(&env::current_dir().unwrap()));
+    }
 
     #[test]
     fn token_path_keeps_hugging_face_precedence_before_model_cache_isolation() {
