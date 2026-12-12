@@ -106,6 +106,7 @@ pub struct DownloadManager {
     system_settings: Option<Arc<xf_store::SystemSettingsStore>>,
     /// Serializes per-task state transitions + `active` reservation + terminal worker commits atomically.
     transition_lock: Arc<Mutex<()>>,
+    stopping: AtomicBool,
     next_worker_token: AtomicU64,
     /// Monotonic operation epoch per `cache_uid` so stale in-flight pause/cancel completions
     /// can never overwrite a newer concurrent state transition (e.g., `cancel` beating `pausing`).
@@ -142,6 +143,7 @@ impl DownloadManager {
             worker_config: DownloadWorkerConfig::default(),
             system_settings: None,
             transition_lock: Arc::new(Mutex::new(())),
+            stopping: AtomicBool::new(false),
             next_worker_token: AtomicU64::new(1),
             next_op_id: AtomicU64::new(1),
             task_op_id: Arc::new(Mutex::new(HashMap::new())),
@@ -183,10 +185,14 @@ impl DownloadManager {
     pub fn shutdown_all(&self) {
         let workers: Vec<_> = {
             let _guard = self.transition_lock.lock().unwrap();
+            self.stopping.store(true, Ordering::SeqCst);
             let workers: Vec<_> = self.active.lock().unwrap().drain().collect();
-            for (uid, worker) in &workers {
+            for (_, worker) in &workers {
                 worker.cancel_requested.store(true, Ordering::SeqCst);
-                notify_completion(&self.completion_waiters, uid, Err(cache_cancelled()));
+            }
+            // Include cache callers whose worker is already draining for pause.
+            for (_, waiter) in self.completion_waiters.lock().unwrap().drain() {
+                let _ = waiter.send(Err(cache_cancelled()));
             }
             workers
         };
@@ -198,6 +204,16 @@ impl DownloadManager {
             let _ = std::fs::remove_file(self.task_file_for(&uid));
             let _ = std::fs::remove_file(self.task_file_for(&uid).with_extension("result.json"));
         }
+    }
+
+    fn ensure_accepting(&self) -> Result<(), DownloadManagerError> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(DownloadManagerError::CacheFailed {
+                status: 503,
+                detail: "Download manager is shutting down".into(),
+            });
+        }
+        Ok(())
     }
 
     fn lock_dir(&self) -> PathBuf {
@@ -306,6 +322,7 @@ impl DownloadManager {
 
         // Atomic check + reservation + SQLite upsert + worker launch under `transition_lock`.
         let _guard = self.transition_lock.lock().unwrap();
+        self.ensure_accepting()?;
         if self.active.lock().unwrap().contains_key(&cache_uid)
             || self.draining.lock().unwrap().contains_key(&cache_uid)
         {
@@ -458,6 +475,7 @@ impl DownloadManager {
         cache_uid: &str,
     ) -> Result<DownloadTaskRecord, DownloadManagerError> {
         let _guard = self.transition_lock.lock().unwrap();
+        self.ensure_accepting()?;
         if self.draining.lock().unwrap().contains_key(cache_uid) {
             return Err(DownloadManagerError::Conflict(format!(
                 "Download `{cache_uid}` is still terminating"
@@ -1218,6 +1236,40 @@ mod tests {
             download_failure_response(Some(&response), "generic failure"),
             (500, "generic failure")
         );
+    }
+
+    #[test]
+    fn shutdown_unblocks_cache_waiters_and_closes_download_admission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::open(tmp.path().join("tasks.db"), tmp.path(), "test").unwrap();
+        let (tx, mut rx) = oneshot::channel();
+        mgr.completion_waiters.lock().unwrap().insert("waiting".into(), tx);
+        let (draining_tx, mut draining_rx) = oneshot::channel();
+        mgr.completion_waiters.lock().unwrap().insert("pausing".into(), draining_tx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        mgr.active.lock().unwrap().insert("waiting".into(), ActiveWorker {
+            token: 1,
+            cancel_requested: cancel.clone(),
+            pause_requested: Arc::new(AtomicBool::new(false)),
+            child: Arc::new(Mutex::new(None)),
+            child_pid: Arc::new(Mutex::new(None)),
+        });
+        std::fs::create_dir_all(mgr.lock_dir()).unwrap();
+        std::fs::write(mgr.task_file_for("waiting"), b"{}").unwrap();
+        mgr.shutdown_all();
+        mgr.shutdown_all();
+        assert!(cancel.load(Ordering::SeqCst));
+        assert!(matches!(rx.try_recv(), Ok(Err(DownloadManagerError::CacheFailed { status: 499, .. }))));
+        assert!(matches!(draining_rx.try_recv(),
+            Ok(Err(DownloadManagerError::CacheFailed { status: 499, .. }))));
+        assert!(!mgr.task_file_for("waiting").exists());
+        let late = mgr.start_download(
+            "late".into(), "model".into(), "video".into(), None, "ver".into(), json!({}),
+        );
+        assert!(matches!(late, Err(DownloadManagerError::CacheFailed { status: 503, .. })));
+        assert!(mgr.store().get("late").unwrap().is_none());
+        assert!(matches!(mgr.resume_download("late"),
+            Err(DownloadManagerError::CacheFailed { status: 503, .. })));
     }
 
     #[test]

@@ -383,16 +383,28 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
         );
     }
 
-    axum::serve(
+    // Synchronous cache and wait_ready requests depend on worker completion.
+    // Start cancellation as soon as shutdown is signalled, before HTTP drains.
+    let (drain_tx, drain_rx) = tokio::sync::oneshot::channel();
+    let stopping = supervisor.clone();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(wait_for_shutdown(shutdown_rx))
-    .await?;
-
+    .with_graceful_shutdown(async move {
+        wait_for_shutdown(shutdown_rx).await;
+        stopping.begin_shutdown();
+        let _ = drain_tx.send(());
+    });
+    let cleanup = async move {
+        let _ = drain_rx.await;
+        tokio::task::spawn_blocking(move || downloads.shutdown_all()).await
+    };
+    let (served, cleaned) = tokio::join!(async { server.await }, cleanup);
     benchmarks.close().await;
-    downloads.shutdown_all();
     supervisor.shutdown_all().await;
+    cleaned?;
+    served?;
     Ok(())
 }
 
