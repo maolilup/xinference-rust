@@ -472,7 +472,9 @@ impl DownloadManager {
 
         if self.worker_config.pausing_hold_ms > 0 {
             let deadline = Instant::now() + Duration::from_millis(self.worker_config.pausing_hold_ms);
-            while !self.stopping.load(Ordering::SeqCst) {
+            while !self.stopping.load(Ordering::SeqCst)
+                && self.task_op_id.lock().unwrap().get(cache_uid).copied() == Some(my_op_id)
+            {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;
@@ -585,7 +587,7 @@ impl DownloadManager {
     /// Immediately claims ownership (`task_op_id`) and persists `cancelled` under `transition_lock`
     /// so any concurrent `pause_download` finishing later cannot revert it to `paused`.
     pub fn cancel_download(&self, cache_uid: &str) -> Result<(), DownloadManagerError> {
-        let (maybe_worker, my_op_id, draining_guard) = {
+        let (maybe_worker, existing_draining, my_op_id, draining_guard) = {
             let _guard = self.transition_lock.lock().unwrap();
             let existing = self.store.get(cache_uid)?.ok_or_else(|| {
                 DownloadManagerError::Conflict(format!("Download task `{cache_uid}` not found"))
@@ -611,7 +613,7 @@ impl DownloadManager {
                 .unwrap()
                 .insert(cache_uid.to_string(), my_op_id);
             let worker = self.active.lock().unwrap().remove(cache_uid);
-            let guard = if let Some(ref w) = worker {
+            let (existing_draining, guard) = if let Some(ref w) = worker {
                 w.cancel_requested.store(true, Ordering::SeqCst);
                 let done = Arc::new((Mutex::new(false), Condvar::new()));
                 self.draining.lock().unwrap().insert(
@@ -622,25 +624,42 @@ impl DownloadManager {
                         done: done.clone(),
                     },
                 );
-                Some(DrainingGuard {
-                    draining: self.draining.clone(),
-                    cache_uid: cache_uid.to_string(),
-                    op_id: my_op_id,
-                    done,
-                })
+                (
+                    None,
+                    Some(DrainingGuard {
+                        draining: self.draining.clone(),
+                        cache_uid: cache_uid.to_string(),
+                        op_id: my_op_id,
+                        done,
+                    }),
+                )
             } else {
-                None
+                let pending = self
+                    .draining
+                    .lock()
+                    .unwrap()
+                    .get(cache_uid)
+                    .map(|entry| (entry.child.clone(), entry.done.clone()));
+                (pending, None)
             };
             if persisted {
                 log_download_status(cache_uid, "cancelled");
             }
             notify_completion(&self.completion_waiters, cache_uid, Err(cache_cancelled()));
-            (worker, my_op_id, guard)
+            (worker, existing_draining, my_op_id, guard)
         };
         if let Some(worker) = maybe_worker {
             if let Some(child) = worker.child.lock().unwrap().take() {
                 let _ = child.shutdown_and_wait_job_empty(100, 3_000);
             }
+        }
+        if let Some((child_slot, done)) = existing_draining {
+            if let Some(child) = child_slot.lock().unwrap().take() {
+                let _ = child.shutdown_and_wait_job_empty(100, 3_000);
+            }
+            let (finished, cvar) = &*done;
+            let guard = finished.lock().unwrap();
+            let _ = cvar.wait_timeout_while(guard, Duration::from_millis(3_500), |flag| !*flag);
         }
         let _guard = self.transition_lock.lock().unwrap();
         {
@@ -778,7 +797,11 @@ impl DownloadManager {
                 "model_engine": r.model_engine,
                 "model_size_in_billions": r.payload.get("model_size_in_billions"),
                 "model_format": r.payload.get("model_format"),
-                "quantization": r.payload.get("quantization"),
+                "quantization": r
+                    .payload
+                    .get("quantization")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| r.payload.get("gguf_quantization")),
                 "status": r.status,
                 "instance_created_ts": r.created_at as i64,
                 "updated_at": r.updated_at,
@@ -845,17 +868,7 @@ impl DownloadManager {
             std::fs::remove_file(&result_path)?;
         }
         std::fs::write(&lock_path, format!("{}\n", rec.cache_uid))?;
-        let task_json = json!({
-            "cache_uid": rec.cache_uid,
-            "model_name": rec.model_name,
-            "model_type": rec.model_type,
-            "model_engine": rec.model_engine,
-            "model_version": rec.model_version,
-            "model_format": rec.payload.get("model_format"),
-            "model_size_in_billions": rec.payload.get("model_size_in_billions"),
-            "quantization": rec.payload.get("quantization"),
-            "download_hub": rec.payload.get("download_hub"),
-        });
+        let task_json = build_download_task_json(&rec);
         std::fs::write(
             &task_path,
             serde_json::to_string_pretty(&task_json).unwrap_or_else(|_| "{}".to_string()),
@@ -1298,6 +1311,21 @@ fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
+fn build_download_task_json(rec: &DownloadTaskRecord) -> Value {
+    json!({
+        "cache_uid": rec.cache_uid,
+        "model_name": rec.model_name,
+        "model_type": rec.model_type,
+        "model_engine": rec.model_engine,
+        "model_version": rec.model_version,
+        "model_format": rec.payload.get("model_format"),
+        "model_size_in_billions": rec.payload.get("model_size_in_billions"),
+        "quantization": rec.payload.get("quantization"),
+        "gguf_quantization": rec.payload.get("gguf_quantization"),
+        "download_hub": rec.payload.get("download_hub"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1448,5 +1476,92 @@ mod tests {
         assert!(*done.0.lock().unwrap());
         assert!(started.elapsed() < Duration::from_secs(2));
         releaser.join().unwrap();
+    }
+
+    #[test]
+    fn task_json_and_list_downloads_preserve_gguf_quantization() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::open(tmp.path().join("tasks.db"), tmp.path(), "test").unwrap();
+        let now = now_ts();
+        let rec = DownloadTaskRecord {
+            cache_uid: "ocr-gguf".into(),
+            model_name: "MiniCPM-OCR-1.0".into(),
+            model_type: "image".into(),
+            model_engine: Some("llama.cpp".into()),
+            model_version: Some("MiniCPM-OCR-1_0".into()),
+            worker_address: Some("test".into()),
+            status: "downloading".into(),
+            progress: 0.1,
+            payload: json!({
+                "quantization": null,
+                "gguf_quantization": "Q4_K_M",
+                "gguf_model_path": "C:/secret/model.gguf",
+                "download_hub": "huggingface",
+            }),
+            download_files: json!([]),
+            error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let task_json = build_download_task_json(&rec);
+        assert_eq!(task_json["gguf_quantization"], "Q4_K_M");
+        assert!(task_json.get("gguf_model_path").is_none());
+
+        mgr.store().upsert(&rec).unwrap();
+        let list = mgr.list_downloads().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["quantization"], "Q4_K_M");
+    }
+
+    #[test]
+    fn cancel_during_pausing_waits_for_draining_so_delete_succeeds_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("tasks.db");
+        let cache_root = tmp.path().join("cache").join("v2");
+        let mut cfg = DownloadWorkerConfig::default();
+        cfg.pausing_hold_ms = 250;
+        let mgr = Arc::new(
+            DownloadManager::open(&db_path, &cache_root, "test")
+                .unwrap()
+                .with_worker_config(cfg),
+        );
+        let now = now_ts();
+        mgr.store()
+            .upsert(&DownloadTaskRecord {
+                cache_uid: "drain-cancel".into(),
+                model_name: "demo".into(),
+                model_type: "image".into(),
+                model_engine: Some("diffusers".into()),
+                model_version: Some("demo-v1".into()),
+                worker_address: Some("test".into()),
+                status: "downloading".into(),
+                progress: 0.2,
+                payload: json!({}),
+                download_files: json!([]),
+                error: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let mgr_pause = mgr.clone();
+        let pause_handle = std::thread::spawn(move || mgr_pause.pause_download("drain-cancel"));
+        for _ in 0..50 {
+            if mgr.store().get("drain-cancel").unwrap().unwrap().status == "pausing" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            mgr.store().get("drain-cancel").unwrap().unwrap().status,
+            "pausing"
+        );
+
+        mgr.cancel_download("drain-cancel").unwrap();
+        assert!(mgr.delete_download("drain-cancel").is_ok());
+        assert!(matches!(
+            pause_handle.join().unwrap(),
+            Err(DownloadManagerError::Conflict(_))
+        ));
     }
 }

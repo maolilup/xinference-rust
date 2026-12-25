@@ -115,13 +115,15 @@ impl MaintenanceService {
 
         let rel = Path::new(model_name).join(model_engine).join(python_version);
         let writable_dir = self.writable_venv_root.join(&rel);
-        let venv_dir = if writable_dir.is_dir() {
+        let venv_dir = if writable_dir.is_dir()
+            && crate::venv_provisioner::is_selectable_venv(&writable_dir)
+        {
             writable_dir
         } else if let Some(ro_dir) = self
             .readonly_venv_root
             .as_ref()
             .map(|r| r.join(&rel))
-            .filter(|p| p.is_dir())
+            .filter(|p| p.is_dir() && crate::venv_provisioner::is_selectable_venv(p))
         {
             ro_dir
         } else {
@@ -672,5 +674,44 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, vec!["m-install", "m-repair"]);
+    }
+
+    #[test]
+    fn list_virtual_env_packages_skips_installing_writable_venv_and_uses_ready_readonly() {
+        let tmp = tempdir().unwrap();
+        let w_venv = tmp.path().join("w_v4");
+        let ro_venv = tmp.path().join("ro_v4");
+        let w_target = w_venv.join("demo").join("default").join("3.12.5");
+        let ro_target = ro_venv.join("demo").join("default").join("3.12.5");
+        fs::create_dir_all(w_target.join("Lib/site-packages/bad_pkg-0.1.dist-info")).unwrap();
+        fs::write(w_target.join("pyvenv.cfg"), "version = 3.12.5\n").unwrap();
+        fs::write(w_target.with_file_name(".3.12.5.xf-installing"), b"").unwrap();
+        fs::write(
+            w_target.join("Lib/site-packages/bad_pkg-0.1.dist-info/METADATA"),
+            "Name: bad-pkg\nVersion: 0.1\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(ro_target.join("Lib/site-packages/good_pkg-1.0.dist-info")).unwrap();
+        fs::write(ro_target.join("pyvenv.cfg"), "version = 3.12.5\n").unwrap();
+        fs::write(
+            ro_target.join("Lib/site-packages/good_pkg-1.0.dist-info/METADATA"),
+            "Name: good-pkg\nVersion: 1.0\n",
+        )
+        .unwrap();
+
+        let svc = MaintenanceService::new(
+            w_venv,
+            Some(ro_venv),
+            tmp.path().join("cache"),
+            None,
+            tmp.path().to_path_buf(),
+            "127.0.0.1:19997".into(),
+        );
+        let pkgs = svc
+            .list_virtual_env_packages("demo", "default", "3.12.5")
+            .unwrap();
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0]["name"], "good-pkg");
     }
 }

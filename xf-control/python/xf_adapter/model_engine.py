@@ -518,11 +518,6 @@ class ModelEngineHost:
         self._batch_loop = None
         return True
 
-    def transcribe(self, params: Dict[str, Any], audio_bytes: bytes) -> Any:
-        with self.using_model() as model:
-            kwargs = dict(params.get("kwargs") or {})
-            return model.transcriptions(audio_bytes, **kwargs)
-
     def get_runtime_context_length(self) -> Optional[int]:
         """Query `model.get_runtime_context_length()` and normalize positive non-bool int."""
         with self.using_model() as model:

@@ -54,6 +54,26 @@ class SyncAudioModel:
         return {"text": audio.decode("utf-8")}
 
 
+class DeferredQueueAudioModel:
+    def __init__(self):
+        self._queue = None
+        self.loops = []
+
+    def load(self):
+        pass
+
+    def transcriptions(self, audio, **kwargs):
+        async def _run():
+            loop = asyncio.get_running_loop()
+            self.loops.append(loop)
+            if self._queue is None:
+                self._queue = asyncio.Queue()
+            loop.call_soon(self._queue.put_nowait, {"text": audio.decode("utf-8")})
+            return await self._queue.get()
+
+        return _run()
+
+
 class ConcurrentModel(QueueModel):
     def __init__(self):
         super().__init__()
@@ -217,6 +237,30 @@ class BatchInferenceLoopTests(unittest.TestCase):
             self.assertIsNone(sync_host.batch_loop._thread)
         finally:
             sync_host.unload_model()
+
+    def test_deferred_queue_sync_audio_wrapper_reuses_loop(self):
+        import base64
+
+        host = ModelEngineHost()
+        model = DeferredQueueAudioModel()
+        self.load_model(host, "audio", model)
+        try:
+            first = self.dispatch(
+                host, "transcribe", {"audio_base64": base64.b64encode(b"first").decode("ascii")}
+            )
+            self.assertEqual(first, {"text": "first"})
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                second = worker.submit(
+                    self.dispatch,
+                    host,
+                    "transcribe",
+                    {"audio_base64": base64.b64encode(b"second").decode("ascii")},
+                )
+                self.assertEqual(second.result(timeout=5), {"text": "second"})
+            self.assertIs(model.loops[0], model.loops[1])
+        finally:
+            host.unload_model()
+        self.assertTrue(model.loops[0].is_closed())
 
 
 if __name__ == "__main__":

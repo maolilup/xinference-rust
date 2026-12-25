@@ -79,7 +79,7 @@ def _resolve_awaitable(res: Any) -> Any:
 
 
 def _uses_batch_loop(model: Any, fn: Any) -> bool:
-    return inspect.iscoroutinefunction(fn) or getattr(model, "_queue", None) is not None
+    return inspect.iscoroutinefunction(fn) or "_queue" in getattr(model, "__dict__", {})
 
 
 def _call_batch_inference(
