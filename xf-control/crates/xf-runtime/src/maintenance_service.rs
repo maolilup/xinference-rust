@@ -321,7 +321,7 @@ impl MaintenanceService {
                 };
                 for pv_entry in py_vers.flatten() {
                     let pv_path = pv_entry.path();
-                    if !pv_path.is_dir() || !pv_path.join("pyvenv.cfg").is_file() {
+                    if !pv_path.is_dir() || !crate::venv_provisioner::is_selectable_venv(&pv_path) {
                         continue;
                     }
                     let python_version = pv_entry.file_name().to_string_lossy().into_owned();
@@ -639,5 +639,38 @@ mod tests {
         assert!(!w_venv.join("test-m").exists());
         assert_eq!(svc.remove_cached_model("test-weights").unwrap(), true);
         assert!(!w_cache.join("test-weights").exists());
+    }
+
+    #[test]
+    fn list_virtualenvs_hides_installing_and_unready_repaired_venvs() {
+        let tmp = tempdir().unwrap();
+        let w_venv = tmp.path().join("w_v4");
+        let installing = w_venv.join("m-install").join("default").join("3.12.5");
+        let repairing = w_venv.join("m-repair").join("default").join("3.12.5+xf-deps1");
+        fs::create_dir_all(&installing).unwrap();
+        fs::write(installing.join("pyvenv.cfg"), "version = 3.12.5\n").unwrap();
+        fs::write(installing.with_file_name(".3.12.5.xf-installing"), b"").unwrap();
+        fs::create_dir_all(&repairing).unwrap();
+        fs::write(repairing.join("pyvenv.cfg"), "version = 3.12.5\n").unwrap();
+
+        let svc = MaintenanceService::new(
+            w_venv,
+            None,
+            tmp.path().join("cache"),
+            None,
+            tmp.path().to_path_buf(),
+            "127.0.0.1:19997".into(),
+        );
+        assert!(svc.list_virtual_envs(None, None).is_empty());
+
+        fs::remove_file(installing.with_file_name(".3.12.5.xf-installing")).unwrap();
+        fs::write(repairing.join(".xf-dependencies-ready"), b"").unwrap();
+        let mut names: Vec<String> = svc
+            .list_virtual_envs(None, None)
+            .into_iter()
+            .filter_map(|row| row["model_name"].as_str().map(String::from))
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["m-install", "m-repair"]);
     }
 }

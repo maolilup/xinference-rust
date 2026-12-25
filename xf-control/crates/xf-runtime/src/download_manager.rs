@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -93,6 +93,33 @@ struct ActiveWorker {
     child_pid: Arc<Mutex<Option<u32>>>,
 }
 
+struct DrainingWorker {
+    op_id: u64,
+    child: Arc<Mutex<Option<JobBoundChild>>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+struct DrainingGuard {
+    draining: Arc<Mutex<HashMap<String, DrainingWorker>>>,
+    cache_uid: String,
+    op_id: u64,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for DrainingGuard {
+    fn drop(&mut self) {
+        {
+            let mut draining = self.draining.lock().unwrap();
+            if draining.get(&self.cache_uid).map(|d| d.op_id) == Some(self.op_id) {
+                draining.remove(&self.cache_uid);
+            }
+        }
+        let (finished, cvar) = &*self.done;
+        *finished.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+}
+
 /// Rust-owned 9-state download coordinator (`pending`, `resuming`, `downloading`, `pausing`,
 /// `paused`, `interrupted`, `failed`, `completed`, `cancelled`) backed by `download_tasks.db`
 /// with server-owned Job-bound ephemeral `python -S -B -u -m xf_adapter.download_worker`
@@ -113,7 +140,7 @@ pub struct DownloadManager {
     next_op_id: AtomicU64,
     task_op_id: Arc<Mutex<HashMap<String, u64>>>,
     /// Tracks tasks whose subprocess is currently being terminated outside `transition_lock`.
-    draining: Arc<Mutex<HashMap<String, u64>>>,
+    draining: Arc<Mutex<HashMap<String, DrainingWorker>>>,
     active: Arc<Mutex<HashMap<String, ActiveWorker>>>,
     /// Entries are inserted and taken under `transition_lock` by the operation that owns the task.
     completion_waiters: CompletionWaiters,
@@ -183,18 +210,25 @@ impl DownloadManager {
     }
 
     pub fn shutdown_all(&self) {
-        let workers: Vec<_> = {
+        let (workers, draining): (Vec<_>, Vec<_>) = {
             let _guard = self.transition_lock.lock().unwrap();
             self.stopping.store(true, Ordering::SeqCst);
             let workers: Vec<_> = self.active.lock().unwrap().drain().collect();
             for (_, worker) in &workers {
                 worker.cancel_requested.store(true, Ordering::SeqCst);
             }
+            let draining: Vec<_> = self
+                .draining
+                .lock()
+                .unwrap()
+                .values()
+                .map(|entry| (entry.child.clone(), entry.done.clone()))
+                .collect();
             // Include cache callers whose worker is already draining for pause.
             for (_, waiter) in self.completion_waiters.lock().unwrap().drain() {
                 let _ = waiter.send(Err(cache_cancelled()));
             }
-            workers
+            (workers, draining)
         };
         for (uid, worker) in workers {
             if let Some(child) = worker.child.lock().unwrap().take() {
@@ -203,6 +237,14 @@ impl DownloadManager {
             let _ = std::fs::remove_file(self.lock_file_for(&uid));
             let _ = std::fs::remove_file(self.task_file_for(&uid));
             let _ = std::fs::remove_file(self.task_file_for(&uid).with_extension("result.json"));
+        }
+        for (child_slot, done) in draining {
+            if let Some(child) = child_slot.lock().unwrap().take() {
+                let _ = child.shutdown_and_wait_job_empty(100, 3_000);
+            }
+            let (finished, cvar) = &*done;
+            let guard = finished.lock().unwrap();
+            let _ = cvar.wait_timeout_while(guard, Duration::from_millis(3_500), |flag| !*flag);
         }
     }
 
@@ -372,7 +414,7 @@ impl DownloadManager {
         &self,
         cache_uid: &str,
     ) -> Result<DownloadTaskRecord, DownloadManagerError> {
-        let (existing, maybe_worker, my_op_id) = {
+        let (existing, maybe_worker, my_op_id, draining_guard) = {
             let _guard = self.transition_lock.lock().unwrap();
             let existing = self.store.get(cache_uid)?.ok_or_else(|| {
                 DownloadManagerError::Conflict(format!("Download task `{cache_uid}` not found"))
@@ -402,19 +444,41 @@ impl DownloadManager {
                 .lock()
                 .unwrap()
                 .insert(cache_uid.to_string(), my_op_id);
-            self.draining
-                .lock()
-                .unwrap()
-                .insert(cache_uid.to_string(), my_op_id);
-            if let Some(worker) = self.active.lock().unwrap().get(cache_uid) {
-                worker.pause_requested.store(true, Ordering::SeqCst);
-            }
             let worker = self.active.lock().unwrap().remove(cache_uid);
-            (existing, worker, my_op_id)
+            if let Some(ref w) = worker {
+                w.pause_requested.store(true, Ordering::SeqCst);
+            }
+            let child_slot = worker
+                .as_ref()
+                .map(|w| w.child.clone())
+                .unwrap_or_else(|| Arc::new(Mutex::new(None)));
+            let done = Arc::new((Mutex::new(false), Condvar::new()));
+            self.draining.lock().unwrap().insert(
+                cache_uid.to_string(),
+                DrainingWorker {
+                    op_id: my_op_id,
+                    child: child_slot,
+                    done: done.clone(),
+                },
+            );
+            let guard = DrainingGuard {
+                draining: self.draining.clone(),
+                cache_uid: cache_uid.to_string(),
+                op_id: my_op_id,
+                done,
+            };
+            (existing, worker, my_op_id, guard)
         };
 
         if self.worker_config.pausing_hold_ms > 0 {
-            std::thread::sleep(Duration::from_millis(self.worker_config.pausing_hold_ms));
+            let deadline = Instant::now() + Duration::from_millis(self.worker_config.pausing_hold_ms);
+            while !self.stopping.load(Ordering::SeqCst) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
         }
 
         if let Some(worker) = maybe_worker {
@@ -427,7 +491,7 @@ impl DownloadManager {
         let _guard = self.transition_lock.lock().unwrap();
         {
             let mut draining = self.draining.lock().unwrap();
-            if draining.get(cache_uid).copied() == Some(my_op_id) {
+            if draining.get(cache_uid).map(|d| d.op_id) == Some(my_op_id) {
                 draining.remove(cache_uid);
             }
         }
@@ -466,7 +530,9 @@ impl DownloadManager {
             })),
         );
         result?;
-        Ok(self.store.get(cache_uid)?.unwrap_or(existing))
+        let final_rec = self.store.get(cache_uid)?.unwrap_or(existing);
+        drop(draining_guard);
+        Ok(final_rec)
     }
 
     /// Transition a resumable download (`paused`/`interrupted`/`failed`) -> `resuming` -> `downloading`.
@@ -519,7 +585,7 @@ impl DownloadManager {
     /// Immediately claims ownership (`task_op_id`) and persists `cancelled` under `transition_lock`
     /// so any concurrent `pause_download` finishing later cannot revert it to `paused`.
     pub fn cancel_download(&self, cache_uid: &str) -> Result<(), DownloadManagerError> {
-        let (maybe_worker, my_op_id) = {
+        let (maybe_worker, my_op_id, draining_guard) = {
             let _guard = self.transition_lock.lock().unwrap();
             let existing = self.store.get(cache_uid)?.ok_or_else(|| {
                 DownloadManagerError::Conflict(format!("Download task `{cache_uid}` not found"))
@@ -545,18 +611,31 @@ impl DownloadManager {
                 .unwrap()
                 .insert(cache_uid.to_string(), my_op_id);
             let worker = self.active.lock().unwrap().remove(cache_uid);
-            if let Some(ref w) = worker {
+            let guard = if let Some(ref w) = worker {
                 w.cancel_requested.store(true, Ordering::SeqCst);
-                self.draining
-                    .lock()
-                    .unwrap()
-                    .insert(cache_uid.to_string(), my_op_id);
-            }
+                let done = Arc::new((Mutex::new(false), Condvar::new()));
+                self.draining.lock().unwrap().insert(
+                    cache_uid.to_string(),
+                    DrainingWorker {
+                        op_id: my_op_id,
+                        child: w.child.clone(),
+                        done: done.clone(),
+                    },
+                );
+                Some(DrainingGuard {
+                    draining: self.draining.clone(),
+                    cache_uid: cache_uid.to_string(),
+                    op_id: my_op_id,
+                    done,
+                })
+            } else {
+                None
+            };
             if persisted {
                 log_download_status(cache_uid, "cancelled");
             }
             notify_completion(&self.completion_waiters, cache_uid, Err(cache_cancelled()));
-            (worker, my_op_id)
+            (worker, my_op_id, guard)
         };
         if let Some(worker) = maybe_worker {
             if let Some(child) = worker.child.lock().unwrap().take() {
@@ -566,7 +645,7 @@ impl DownloadManager {
         let _guard = self.transition_lock.lock().unwrap();
         {
             let mut draining = self.draining.lock().unwrap();
-            if draining.get(cache_uid).copied() == Some(my_op_id) {
+            if draining.get(cache_uid).map(|d| d.op_id) == Some(my_op_id) {
                 draining.remove(cache_uid);
             }
         }
@@ -576,6 +655,7 @@ impl DownloadManager {
             let _ =
                 std::fs::remove_file(self.task_file_for(cache_uid).with_extension("result.json"));
         }
+        drop(draining_guard);
         Ok(())
     }
 
@@ -1336,5 +1416,37 @@ mod tests {
             mgr.store().get("race-uid").unwrap().unwrap().status,
             "cancelled"
         );
+    }
+
+    #[test]
+    fn shutdown_waits_for_draining_workers_before_returning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(
+            DownloadManager::open(tmp.path().join("tasks.db"), tmp.path(), "test").unwrap(),
+        );
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        mgr.draining.lock().unwrap().insert(
+            "draining-uid".into(),
+            DrainingWorker {
+                op_id: 1,
+                child: Arc::new(Mutex::new(None)),
+                done: done.clone(),
+            },
+        );
+        let guard = DrainingGuard {
+            draining: mgr.draining.clone(),
+            cache_uid: "draining-uid".into(),
+            op_id: 1,
+            done: done.clone(),
+        };
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(guard);
+        });
+        let started = Instant::now();
+        mgr.shutdown_all();
+        assert!(*done.0.lock().unwrap());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        releaser.join().unwrap();
     }
 }
