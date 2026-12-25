@@ -31,6 +31,29 @@ class QueueModel:
         return await self.create_embedding(documents)
 
 
+class QueueAudioModel:
+    def __init__(self):
+        self.queue = asyncio.Queue()
+        self.loops = []
+
+    def load(self):
+        pass
+
+    async def transcriptions(self, audio, **kwargs):
+        loop = asyncio.get_running_loop()
+        self.loops.append(loop)
+        loop.call_soon(self.queue.put_nowait, {"text": audio.decode("utf-8")})
+        return await self.queue.get()
+
+
+class SyncAudioModel:
+    def load(self):
+        pass
+
+    def transcriptions(self, audio, **kwargs):
+        return {"text": audio.decode("utf-8")}
+
+
 class ConcurrentModel(QueueModel):
     def __init__(self):
         super().__init__()
@@ -156,6 +179,44 @@ class BatchInferenceLoopTests(unittest.TestCase):
             allow_cleanup.set()
             self.assertTrue(batch_loop.close())
         self.assertTrue(loop.is_closed())
+
+    def test_audio_batch_model_reuses_loop_and_sync_audio_skips_thread(self):
+        import base64
+
+        host = ModelEngineHost()
+        model = QueueAudioModel()
+        self.load_model(host, "audio", model)
+        try:
+            first = self.dispatch(
+                host, "transcribe", {"audio_base64": base64.b64encode(b"one").decode("ascii")}
+            )
+            self.assertEqual(first, {"text": "one"})
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                second = worker.submit(
+                    self.dispatch,
+                    host,
+                    "transcribe",
+                    {"audio_base64": base64.b64encode(b"two").decode("ascii")},
+                )
+                self.assertEqual(second.result(timeout=5), {"text": "two"})
+            self.assertIs(model.loops[0], model.loops[1])
+        finally:
+            host.unload_model()
+        self.assertTrue(model.loops[0].is_closed())
+
+        sync_host = ModelEngineHost()
+        self.load_model(sync_host, "audio", SyncAudioModel())
+        try:
+            res = self.dispatch(
+                sync_host,
+                "transcribe",
+                {"audio_base64": base64.b64encode(b"sync").decode("ascii")},
+            )
+            self.assertEqual(res, {"text": "sync"})
+            self.assertIsNotNone(sync_host.batch_loop)
+            self.assertIsNone(sync_host.batch_loop._thread)
+        finally:
+            sync_host.unload_model()
 
 
 if __name__ == "__main__":

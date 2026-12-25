@@ -1,8 +1,60 @@
 """Convert upstream model-load exceptions into credential-free public error codes."""
 
 import re
+from importlib import import_module
 from typing import Iterator, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
+
+
+class LlamaCppDependencyError(ImportError):
+    """The selected Python environment cannot load xllamacpp."""
+
+
+def check_gguf_engine_dependency(params: dict, mismatch: ValueError) -> None:
+    """Explain a llama.cpp selection error after the upstream factory resolves the spec."""
+    model_name = params["model_name"]
+    model_type = params["model_type"]
+    model_format = params.get("model_format")
+    if model_type not in ("LLM", "embedding", "rerank") or model_format not in (None, "ggufv2"):
+        return
+
+    prefix = f"Model {model_name} cannot be run on engine "
+    message = str(mismatch)
+    if not message.startswith(prefix):
+        return
+    engine = message[len(prefix):].split(",", 1)[0].removesuffix(".")
+    if engine.casefold().replace("_", ".") != "llama.cpp":
+        return
+
+    from xinference.model.utils import resolve_download_hub
+
+    model_path = params.get("model_path")
+    hub = resolve_download_hub(params.get("download_hub"), model_path)
+    quantization = params.get("quantization")
+    try:
+        if model_type == "LLM":
+            from xinference.model.llm.llm_family import match_llm
+
+            family = match_llm(
+                model_name, model_format, params.get("model_size_in_billions"), quantization, hub, model_path
+            )
+        elif model_type == "embedding":
+            from xinference.model.embedding.embed_family import match_embedding
+
+            family = match_embedding(model_name, model_format, quantization, hub)
+        else:
+            from xinference.model.rerank.rerank_family import match_rerank
+
+            family = match_rerank(model_name, model_format, quantization, hub)
+    except ValueError:
+        return
+
+    if family is None or not family.model_specs or family.model_specs[0].model_format != "ggufv2":
+        return
+    try:
+        import_module("xllamacpp")
+    except Exception as exc:
+        raise LlamaCppDependencyError("xllamacpp could not be loaded") from exc
 
 _REPO_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}\Z")
 _REVISION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,79}\Z")
@@ -77,6 +129,8 @@ def hub_launch_error(exc: Exception) -> Optional[str]:
 
 
 def model_launch_error(exc: Exception) -> str:
+    if isinstance(exc, LlamaCppDependencyError):
+        return "launch_llamacpp_dependency"
     reason = hub_launch_error(exc)
     if reason is not None:
         return reason

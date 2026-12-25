@@ -78,6 +78,10 @@ def _resolve_awaitable(res: Any) -> Any:
     return res
 
 
+def _uses_batch_loop(model: Any, fn: Any) -> bool:
+    return inspect.iscoroutinefunction(fn) or getattr(model, "_queue", None) is not None
+
+
 def _call_batch_inference(
     model: Any, call: Callable[[], Any], cancel_event: threading.Event,
     batch_loop: BatchInferenceLoop | None,
@@ -257,22 +261,43 @@ def dispatch_real_inference(
     if method == "transcribe":
         audio_bytes = base64.b64decode(params.get("audio_base64", ""))
         kwargs = dict(params.get("kwargs") or {})
+        if batch_loop is not None and _uses_batch_loop(model, model.transcriptions):
+            return _call_batch_inference(
+                model,
+                lambda: model.transcriptions(audio_bytes, **kwargs),
+                cancel_event,
+                batch_loop,
+            )
         with TorchCancelGuard(model, cancel_event):
             return _resolve_awaitable(model.transcriptions(audio_bytes, **kwargs))
 
     if method == "audio_translations":
         audio_bytes = base64.b64decode(params.get("audio_base64", ""))
         kwargs = dict(params.get("kwargs") or {})
+        if batch_loop is not None and _uses_batch_loop(model, model.translations):
+            return _call_batch_inference(
+                model,
+                lambda: model.translations(audio_bytes, **kwargs),
+                cancel_event,
+                batch_loop,
+            )
         with TorchCancelGuard(model, cancel_event):
             return _resolve_awaitable(model.translations(audio_bytes, **kwargs))
 
     if method == "audio_embeddings":
         audio_bytes = base64.b64decode(params.get("audio_base64", ""))
         kwargs = dict(params.get("kwargs") or {})
-        with TorchCancelGuard(model, cancel_event):
-            embed_fn = getattr(model, "create_embedding", None) or getattr(
-                model, "create_audio_embedding"
+        embed_fn = getattr(model, "create_embedding", None) or getattr(
+            model, "create_audio_embedding"
+        )
+        if batch_loop is not None and _uses_batch_loop(model, embed_fn):
+            return _call_batch_inference(
+                model,
+                lambda: embed_fn(audio_bytes, **kwargs),
+                cancel_event,
+                batch_loop,
             )
+        with TorchCancelGuard(model, cancel_event):
             return _resolve_awaitable(embed_fn(audio_bytes, **kwargs))
 
     if method == "audio_capabilities":
@@ -315,28 +340,57 @@ def dispatch_real_inference(
         t0 = time.perf_counter()
         total_bytes = 0
         chunk_count = 0
-        with TorchCancelGuard(model, cancel_event):
-            res = model.speech(
-                input=text_input,
-                voice=voice,
-                response_format=response_format,
-                speed=speed,
-                stream=stream,
-                **kwargs,
+        if batch_loop is not None and inspect.iscoroutinefunction(model.speech):
+            res = _call_batch_inference(
+                model,
+                lambda: model.speech(
+                    input=text_input,
+                    voice=voice,
+                    response_format=response_format,
+                    speed=speed,
+                    stream=stream,
+                    **kwargs,
+                ),
+                cancel_event,
+                batch_loop,
             )
-            if isinstance(res, (bytes, bytearray)):
-                total_bytes = _emit_bytes_in_chunks(
-                    bytes(res), cancel_event, emit_binary
+            with TorchCancelGuard(model, cancel_event):
+                if isinstance(res, (bytes, bytearray)):
+                    total_bytes = _emit_bytes_in_chunks(
+                        bytes(res), cancel_event, emit_binary
+                    )
+                    chunk_count = (total_bytes + HARD_MAX_DATA_CHUNK_BYTES - 1) // HARD_MAX_DATA_CHUNK_BYTES
+                else:
+                    for raw_chunk in iter_cancellable(res, cancel_event):
+                        if isinstance(raw_chunk, (bytes, bytearray)) and raw_chunk:
+                            n = _emit_bytes_in_chunks(
+                                bytes(raw_chunk), cancel_event, emit_binary
+                            )
+                            total_bytes += n
+                            chunk_count += 1
+        else:
+            with TorchCancelGuard(model, cancel_event):
+                res = model.speech(
+                    input=text_input,
+                    voice=voice,
+                    response_format=response_format,
+                    speed=speed,
+                    stream=stream,
+                    **kwargs,
                 )
-                chunk_count = (total_bytes + HARD_MAX_DATA_CHUNK_BYTES - 1) // HARD_MAX_DATA_CHUNK_BYTES
-            else:
-                for raw_chunk in iter_cancellable(res, cancel_event):
-                    if isinstance(raw_chunk, (bytes, bytearray)) and raw_chunk:
-                        n = _emit_bytes_in_chunks(
-                            bytes(raw_chunk), cancel_event, emit_binary
-                        )
-                        total_bytes += n
-                        chunk_count += 1
+                if isinstance(res, (bytes, bytearray)):
+                    total_bytes = _emit_bytes_in_chunks(
+                        bytes(res), cancel_event, emit_binary
+                    )
+                    chunk_count = (total_bytes + HARD_MAX_DATA_CHUNK_BYTES - 1) // HARD_MAX_DATA_CHUNK_BYTES
+                else:
+                    for raw_chunk in iter_cancellable(res, cancel_event):
+                        if isinstance(raw_chunk, (bytes, bytearray)) and raw_chunk:
+                            n = _emit_bytes_in_chunks(
+                                bytes(raw_chunk), cancel_event, emit_binary
+                            )
+                            total_bytes += n
+                            chunk_count += 1
         return {
             "streamed_binary": True,
             "response_format": response_format,
