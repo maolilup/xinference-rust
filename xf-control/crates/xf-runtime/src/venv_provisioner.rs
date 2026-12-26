@@ -20,6 +20,14 @@ const DEPENDENCY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const REPAIRED_VENV_SUFFIX: &str = "+xf-deps1";
 const REPAIRED_VENV_READY: &str = ".xf-dependencies-ready";
 
+fn writable_cache_parent(writable_cache_dir: &Path) -> &Path {
+    if writable_cache_dir.file_name().and_then(|n| n.to_str()) == Some("v2") {
+        writable_cache_dir.parent().unwrap_or(writable_cache_dir)
+    } else {
+        writable_cache_dir
+    }
+}
+
 // uv creates pyvenv.cfg before installing packages. A sibling survives uv
 // recreating the directory and keeps interrupted installations undiscoverable.
 fn installing_marker(path: &Path) -> PathBuf {
@@ -223,10 +231,40 @@ impl VenvProvisioner {
             .join(python_version))
     }
 
+    fn engine_resolution_env(
+        &self,
+        xinference_home: &Path,
+        writable_cache_dir: &Path,
+        abi_base_paths: &[PathBuf],
+    ) -> std::collections::BTreeMap<&'static str, std::ffi::OsString> {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "PYTHONPATH",
+            self.abi_config.adapter_python_dir.as_os_str().to_owned(),
+        );
+        if let Ok(paths) = AbiBaseConfig::join_abi_paths(abi_base_paths) {
+            env.insert("XF_ABI_SITE_PACKAGES", paths.into());
+        }
+        env.insert("XINFERENCE_HOME", xinference_home.as_os_str().to_owned());
+        for (key, path) in self.abi_config.model_environment() {
+            env.insert(key, path.into_os_string());
+        }
+        // Upstream registration instantiates CacheManager(XINFERENCE_CACHE_DIR + "/v2").
+        // Keep the probe pointing at the writable cache parent instead of read-only cache/v2.
+        env.insert(
+            "XINFERENCE_CACHE_DIR",
+            writable_cache_parent(writable_cache_dir).as_os_str().to_owned(),
+        );
+        env.insert("XINFERENCE_ENABLE_VIRTUAL_ENV", "1".into());
+        env.insert("PYTHONDONTWRITEBYTECODE", "1".into());
+        env
+    }
+
     pub(super) async fn resolve_model_engine(
         &self,
         request: &LaunchModelRequest,
         xinference_home: &Path,
+        writable_cache_dir: &Path,
     ) -> Result<Option<String>, SupervisorError> {
         let Ok(base) = self.resolve_base_python(None) else {
             return Ok(None);
@@ -240,13 +278,7 @@ impl VenvProvisioner {
         }).to_string();
         let mut cmd = tokio::process::Command::new(&base.python_exe);
         cmd.args(["-P", "-S", "-B", "-m", "xf_adapter.venv_provisioner", "--resolve-model-engine", "--payload-json", &payload]);
-        cmd.env("PYTHONPATH", &self.abi_config.adapter_python_dir);
-        if let Ok(paths) = AbiBaseConfig::join_abi_paths(&base.abi_base_paths) {
-            cmd.env("XF_ABI_SITE_PACKAGES", paths);
-        }
-        cmd.env("XINFERENCE_HOME", xinference_home)
-            .envs(self.abi_config.model_environment())
-            .env("XINFERENCE_ENABLE_VIRTUAL_ENV", "1")
+        cmd.envs(self.engine_resolution_env(xinference_home, writable_cache_dir, &base.abi_base_paths))
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
@@ -337,15 +369,7 @@ impl VenvProvisioner {
             std::fs::remove_dir_all(&target_dir).map_err(setup_error)?;
         }
 
-        let cache_parent = if writable_cache_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            == Some("v2")
-        {
-            writable_cache_dir.parent().unwrap_or(writable_cache_dir)
-        } else {
-            writable_cache_dir
-        };
+        let cache_parent = writable_cache_parent(writable_cache_dir);
 
         let uv_bin = self
             .abi_config
@@ -676,5 +700,24 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SupervisorError::Cancelled(_)));
+    }
+
+    #[test]
+    fn engine_resolution_overrides_readonly_cache_dir_with_writable_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let readonly_cache = tmp.path().join("readonly").join("cache").join("v2");
+        let writable_cache = tmp.path().join("home").join("cache").join("v2");
+        let home = tmp.path().join("home");
+        let mut abi = AbiBaseConfig::from_env(tmp.path().join("py"));
+        abi.xinference_cache_dir = Some(readonly_cache);
+        let prov = VenvProvisioner::new(tmp.path().join("v4"), abi, None);
+
+        let env = prov.engine_resolution_env(&home, &writable_cache, &[]);
+        assert_eq!(
+            env.get("XINFERENCE_CACHE_DIR").map(|v| v.as_os_str()),
+            Some(home.join("cache").as_os_str())
+        );
+        assert_eq!(env.get("XINFERENCE_ENABLE_VIRTUAL_ENV").map(|v| v.as_os_str()), Some("1".as_ref()));
+        assert_eq!(env.get("PYTHONDONTWRITEBYTECODE").map(|v| v.as_os_str()), Some("1".as_ref()));
     }
 }

@@ -1285,7 +1285,7 @@ impl ReplicaSupervisor {
             let selected = tokio::select! {
                 biased;
                 _ = wait_until_cancelled(cancel_flag) => return Err(SupervisorError::Cancelled(model_uid.into())),
-                result = self.venv_provisioner.resolve_model_engine(req, &self.xinference_home) => result?,
+                result = self.venv_provisioner.resolve_model_engine(req, &self.xinference_home, &self.writable_cache_dir) => result?,
             };
             if let Some(engine) = selected {
                 req.model_engine = Some(engine);
