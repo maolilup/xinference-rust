@@ -389,6 +389,7 @@ struct ReloadTask {
 
 struct LaunchCancellation {
     cancel: Arc<AtomicBool>,
+    finishing: bool,
     finished: watch::Receiver<Option<bool>>,
 }
 
@@ -423,6 +424,7 @@ pub struct ReplicaSupervisor {
     sdapi_requests: SdapiRequests,
     models: RwLock<HashMap<String, Arc<RwLock<ActiveModelRecord>>>>,
     pending_launches: RwLock<HashMap<String, ModelInstanceDto>>,
+    stopping: Arc<AtomicBool>,
     launch_cancels: Mutex<HashMap<String, LaunchCancellation>>,
     model_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     reload_tasks: Mutex<HashMap<String, ReloadTask>>,
@@ -469,6 +471,7 @@ impl ReplicaSupervisor {
             sdapi_requests: SdapiRequests::new(),
             models: RwLock::new(HashMap::new()),
             pending_launches: RwLock::new(HashMap::new()),
+            stopping: Arc::new(AtomicBool::new(false)),
             launch_cancels: Mutex::new(HashMap::new()),
             model_locks: Mutex::new(HashMap::new()),
             reload_tasks: Mutex::new(HashMap::new()),
@@ -605,6 +608,8 @@ impl ReplicaSupervisor {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
+        let mut launches = self.launch_cancels.lock().unwrap();
+        self.ensure_accepting_launches()?;
         let guard = self
             .coordinator
             .try_reserve(ResourceReservationRequest {
@@ -617,13 +622,12 @@ impl ReplicaSupervisor {
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let (finished_tx, finished_rx) = watch::channel(None);
-        self.launch_cancels
-            .lock()
-            .unwrap()
-            .insert(model_uid.clone(), LaunchCancellation {
-                cancel: cancel_flag.clone(),
-                finished: finished_rx,
-            });
+        launches.insert(model_uid.clone(), LaunchCancellation {
+            cancel: cancel_flag.clone(),
+            finishing: false,
+            finished: finished_rx,
+        });
+        drop(launches);
         self.pending_launches.write().unwrap().insert(
             model_uid.clone(),
             ModelInstanceDto {
@@ -694,9 +698,12 @@ impl ReplicaSupervisor {
             .await;
 
         let cancelled = {
-            let mut cancels = self.launch_cancels.lock().unwrap();
-            cancels.remove(&model_uid);
-            cancel_flag.load(Ordering::SeqCst)
+            let mut launches = self.launch_cancels.lock().unwrap();
+            let cancelled = cancel_flag.load(Ordering::SeqCst);
+            if let Some(launch) = launches.get_mut(&model_uid) {
+                launch.finishing = true;
+            }
+            cancelled
         };
         let result = match result {
             Ok((replicas, ..)) if cancelled => {
@@ -751,6 +758,7 @@ impl ReplicaSupervisor {
                     "INFO",
                     format!("Model {model_uid} is ready with {replica_count} replica(s)"),
                 );
+                self.launch_cancels.lock().unwrap().remove(&model_uid);
                 Ok(model_uid)
             }
             Err(err) => {
@@ -769,6 +777,7 @@ impl ReplicaSupervisor {
                 } else {
                     self.pending_launches.write().unwrap().remove(&model_uid);
                 }
+                self.launch_cancels.lock().unwrap().remove(&model_uid);
                 guard.rollback(
                     if cancelled { "CANCELLED" } else { "ERROR" },
                     detail,
@@ -1276,7 +1285,7 @@ impl ReplicaSupervisor {
             let selected = tokio::select! {
                 biased;
                 _ = wait_until_cancelled(cancel_flag) => return Err(SupervisorError::Cancelled(model_uid.into())),
-                result = self.venv_provisioner.resolve_model_engine(req, &self.xinference_home) => result?,
+                result = self.venv_provisioner.resolve_model_engine(req, &self.xinference_home, &self.writable_cache_dir) => result?,
             };
             if let Some(engine) = selected {
                 req.model_engine = Some(engine);
@@ -1412,7 +1421,7 @@ impl ReplicaSupervisor {
     pub async fn cancel_launch(&self, model_uid: &str) -> Result<(), SupervisorError> {
         let mut finished = {
             let launches = self.launch_cancels.lock().unwrap();
-            let launch = launches.get(model_uid).ok_or_else(|| {
+            let launch = launches.get(model_uid).filter(|l| !l.finishing).ok_or_else(|| {
                 SupervisorError::BadRequest(format!("No initial launch in progress for model {model_uid}"))
             })?;
             launch.cancel.store(true, Ordering::SeqCst);
@@ -1443,7 +1452,7 @@ impl ReplicaSupervisor {
             .lock()
             .unwrap()
             .get(model_uid)
-            .is_some_and(|launch| !launch.cancel.load(Ordering::SeqCst))
+            .is_some_and(|launch| !launch.finishing && !launch.cancel.load(Ordering::SeqCst))
     }
 
     pub fn instance_status(&self, model_uid: &str) -> Option<String> {
@@ -1723,6 +1732,7 @@ impl ReplicaSupervisor {
             ));
         }
 
+        self.ensure_accepting_launches()?;
         let (
             mut base_launch_req,
             resolved_venv,
@@ -1810,7 +1820,7 @@ impl ReplicaSupervisor {
             .map_err(SupervisorError::Conflict)?;
         self.record_planned_replicas(model_uid, &plans);
 
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = self.stopping.clone();
         let mut added: Vec<ActiveReplica> = Vec::with_capacity(plans.len());
         for (idx, plan) in plans.iter().enumerate() {
             match self
@@ -2077,13 +2087,14 @@ impl ReplicaSupervisor {
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let (finished_tx, finished_rx) = oneshot::channel();
-        self.reload_tasks
-            .lock()
-            .unwrap()
-            .insert(model_uid.to_string(), ReloadTask {
+        {
+            let mut reloads = self.reload_tasks.lock().unwrap();
+            self.ensure_accepting_launches()?;
+            reloads.insert(model_uid.to_string(), ReloadTask {
                 cancel: cancel_flag.clone(),
                 finished: finished_rx,
             });
+        }
         self.reload_status
             .lock()
             .unwrap()
@@ -2449,8 +2460,37 @@ impl ReplicaSupervisor {
         )))
     }
 
+    fn ensure_accepting_launches(&self) -> Result<(), SupervisorError> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(SupervisorError::ServiceUnavailable("Server is shutting down".into()));
+        }
+        Ok(())
+    }
+
+    /// Signal model downloads before HTTP drains wait_ready requests.
+    pub fn begin_shutdown(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        for launch in self.launch_cancels.lock().unwrap().values() {
+            launch.cancel.store(true, Ordering::SeqCst);
+        }
+        for reload in self.reload_tasks.lock().unwrap().values() {
+            reload.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Graceful whole-Job shutdown of all active replicas on server exit.
     pub async fn shutdown_all(&self) {
+        self.begin_shutdown();
+        let pending: Vec<_> = self.launch_cancels.lock().unwrap().values()
+            .map(|launch| launch.finished.clone()).collect();
+        let drained = tokio::time::timeout(self.cancel_launch_timeout, async {
+            for mut finished in pending {
+                let _ = finished.wait_for(Option::is_some).await;
+            }
+        }).await;
+        if drained.is_err() {
+            tracing::warn!("Timed out draining model launches during shutdown");
+        }
         let uids: Vec<String> = self.models.read().unwrap().keys().cloned().collect();
         for uid in uids {
             let _ = self.terminate_model(&uid).await;
@@ -2489,7 +2529,7 @@ fn now_ts() -> f64 {
         .unwrap_or(0.0)
 }
 
-async fn wait_until_cancelled(flag: &AtomicBool) {
+pub(super) async fn wait_until_cancelled(flag: &AtomicBool) {
     while !flag.load(Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -2498,6 +2538,34 @@ async fn wait_until_cancelled(flag: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_cancels_launch_and_reload_and_rejects_new_reservations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let supervisor = ReplicaSupervisor::new(
+            AbiBaseConfig::from_env(tmp.path().join("adapter")), IpcRuntimeConfig::default(),
+            tmp.path().join("home"), None, tmp.path().join("cache"), tmp.path().join("v4"), None,
+        ).with_host_gpus(vec![]);
+        let request = LaunchModelRequest::from_json_value(&json!({
+            "model_type": "video", "model_name": "fixture", "model_engine": "diffusers"
+        })).unwrap();
+        let (_, _, _guard, cancel, finished) =
+            supervisor.validate_and_reserve_launch(&request).unwrap();
+        let reload = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = oneshot::channel();
+        supervisor.reload_tasks.lock().unwrap().insert("reload".into(), ReloadTask {
+            cancel: reload.clone(), finished: rx,
+        });
+        drop(finished);
+        supervisor.shutdown_all().await;
+        assert!(cancel.load(Ordering::SeqCst));
+        assert!(reload.load(Ordering::SeqCst));
+        let late = LaunchModelRequest::from_json_value(&json!({
+            "model_type": "video", "model_name": "late", "model_engine": "diffusers"
+        })).unwrap();
+        assert!(matches!(supervisor.validate_and_reserve_launch(&late),
+            Err(SupervisorError::ServiceUnavailable(_))));
+    }
 
     #[test]
     fn explicit_media_engine_ignores_a_shared_placeholder_environment() {

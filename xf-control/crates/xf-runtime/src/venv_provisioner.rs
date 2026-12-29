@@ -20,8 +20,26 @@ const DEPENDENCY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const REPAIRED_VENV_SUFFIX: &str = "+xf-deps1";
 const REPAIRED_VENV_READY: &str = ".xf-dependencies-ready";
 
+fn writable_cache_parent(writable_cache_dir: &Path) -> &Path {
+    if writable_cache_dir.file_name().and_then(|n| n.to_str()) == Some("v2") {
+        writable_cache_dir.parent().unwrap_or(writable_cache_dir)
+    } else {
+        writable_cache_dir
+    }
+}
+
+// uv creates pyvenv.cfg before installing packages. A sibling survives uv
+// recreating the directory and keeps interrupted installations undiscoverable.
+fn installing_marker(path: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(".xf-installing");
+    path.with_file_name(name)
+}
+
 pub(crate) fn is_selectable_venv(path: &Path) -> bool {
     path.join("pyvenv.cfg").is_file()
+        && matches!(installing_marker(path).try_exists(), Ok(false))
         && (!path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(REPAIRED_VENV_SUFFIX))
             || path.join(REPAIRED_VENV_READY).is_file())
 }
@@ -34,6 +52,16 @@ fn dependency_setup_failed(code: &str) -> SupervisorError {
 }
 
 pub(crate) fn resolve_configured_venv(
+    path: &Path,
+    config: &AbiBaseConfig,
+) -> Result<ResolvedVenv, SupervisorError> {
+    if !is_selectable_venv(path) {
+        return Err(dependency_setup_failed("launch_environment_setup"));
+    }
+    resolve_for_validation(path, config)
+}
+
+fn resolve_for_validation(
     path: &Path,
     config: &AbiBaseConfig,
 ) -> Result<ResolvedVenv, SupervisorError> {
@@ -203,10 +231,40 @@ impl VenvProvisioner {
             .join(python_version))
     }
 
+    fn engine_resolution_env(
+        &self,
+        xinference_home: &Path,
+        writable_cache_dir: &Path,
+        abi_base_paths: &[PathBuf],
+    ) -> std::collections::BTreeMap<&'static str, std::ffi::OsString> {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "PYTHONPATH",
+            self.abi_config.adapter_python_dir.as_os_str().to_owned(),
+        );
+        if let Ok(paths) = AbiBaseConfig::join_abi_paths(abi_base_paths) {
+            env.insert("XF_ABI_SITE_PACKAGES", paths.into());
+        }
+        env.insert("XINFERENCE_HOME", xinference_home.as_os_str().to_owned());
+        for (key, path) in self.abi_config.model_environment() {
+            env.insert(key, path.into_os_string());
+        }
+        // Upstream registration instantiates CacheManager(XINFERENCE_CACHE_DIR + "/v2").
+        // Keep the probe pointing at the writable cache parent instead of read-only cache/v2.
+        env.insert(
+            "XINFERENCE_CACHE_DIR",
+            writable_cache_parent(writable_cache_dir).as_os_str().to_owned(),
+        );
+        env.insert("XINFERENCE_ENABLE_VIRTUAL_ENV", "1".into());
+        env.insert("PYTHONDONTWRITEBYTECODE", "1".into());
+        env
+    }
+
     pub(super) async fn resolve_model_engine(
         &self,
         request: &LaunchModelRequest,
         xinference_home: &Path,
+        writable_cache_dir: &Path,
     ) -> Result<Option<String>, SupervisorError> {
         let Ok(base) = self.resolve_base_python(None) else {
             return Ok(None);
@@ -220,13 +278,7 @@ impl VenvProvisioner {
         }).to_string();
         let mut cmd = tokio::process::Command::new(&base.python_exe);
         cmd.args(["-P", "-S", "-B", "-m", "xf_adapter.venv_provisioner", "--resolve-model-engine", "--payload-json", &payload]);
-        cmd.env("PYTHONPATH", &self.abi_config.adapter_python_dir);
-        if let Ok(paths) = AbiBaseConfig::join_abi_paths(&base.abi_base_paths) {
-            cmd.env("XF_ABI_SITE_PACKAGES", paths);
-        }
-        cmd.env("XINFERENCE_HOME", xinference_home)
-            .envs(self.abi_config.model_environment())
-            .env("XINFERENCE_ENABLE_VIRTUAL_ENV", "1")
+        cmd.envs(self.engine_resolution_env(xinference_home, writable_cache_dir, &base.abi_base_paths))
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
@@ -278,7 +330,13 @@ impl VenvProvisioner {
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                 .clone()
         };
-        let _permit = lock.lock().await;
+        let _permit = tokio::select! {
+            biased;
+            _ = crate::replica_supervisor::wait_until_cancelled(cancel_flag) => {
+                return Err(SupervisorError::Cancelled(req.model_name.clone()));
+            }
+            permit = lock.lock() => permit,
+        };
 
         if cancel_flag.load(Ordering::SeqCst) {
             return Err(SupervisorError::Cancelled(req.model_name.clone()));
@@ -296,19 +354,22 @@ impl VenvProvisioner {
             return Err(dependency_setup_failed("launch_dependency_resolution"));
         }
 
-        if target_dir.exists() {
-            let _ = std::fs::remove_dir_all(&target_dir);
+        let marker = installing_marker(&target_dir);
+        let setup_error = |_| dependency_setup_failed("launch_environment_setup");
+        std::fs::create_dir_all(target_dir.parent().unwrap()).map_err(setup_error)?;
+        std::fs::write(&marker, b"").map_err(setup_error)?;
+        let discard = || {
+            if !target_dir.try_exists()? {
+                return std::fs::remove_file(&marker);
+            }
+            std::fs::remove_dir_all(&target_dir)?;
+            std::fs::remove_file(&marker)
+        };
+        if target_dir.try_exists().map_err(setup_error)? {
+            std::fs::remove_dir_all(&target_dir).map_err(setup_error)?;
         }
 
-        let cache_parent = if writable_cache_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            == Some("v2")
-        {
-            writable_cache_dir.parent().unwrap_or(writable_cache_dir)
-        } else {
-            writable_cache_dir
-        };
+        let cache_parent = writable_cache_parent(writable_cache_dir);
 
         let uv_bin = self
             .abi_config
@@ -358,12 +419,14 @@ impl VenvProvisioner {
         };
         let diagnostics = WorkerDiagnostics::new("venv_provisioner", &req.model_name, None);
         let child = diagnostics.spawn(&spec).map_err(|_| {
+            let _ = discard();
             SupervisorError::BadRequest("Could not start the server's virtualenv provisioner".into())
         })?;
 
         let reap = || {
-            let _ = child.shutdown_and_wait_job_empty(0, PROVISION_JOB_REAP_TIMEOUT_MS);
-            let _ = std::fs::remove_dir_all(&target_dir);
+            if child.shutdown_and_wait_job_empty(0, PROVISION_JOB_REAP_TIMEOUT_MS).is_ok() {
+                let _ = discard();
+            }
         };
         let started = Instant::now();
         let exit_code = loop {
@@ -402,7 +465,7 @@ impl VenvProvisioner {
             ));
         }
 
-        let resolved = resolve_configured_venv(&target_dir, &self.abi_config).inspect_err(|_| reap())?;
+        let resolved = resolve_for_validation(&target_dir, &self.abi_config).inspect_err(|_| reap())?;
         let compatible = self.existing_dependencies_compatible(&resolved).await.inspect_err(|_| reap())?;
         if cancel_flag.load(Ordering::SeqCst) {
             reap();
@@ -418,6 +481,8 @@ impl VenvProvisioner {
                 dependency_setup_failed("launch_environment_setup")
             })?;
         }
+        // Publish only after the interpreter and dependency probe both passed.
+        std::fs::remove_file(&marker).map_err(setup_error)?;
         Ok(resolved)
     }
 
@@ -511,6 +576,20 @@ mod tests {
     }
 
     #[test]
+    fn installing_environment_is_hidden_until_published() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("3.12.5");
+        let marker = tmp.path().join(".3.12.5.xf-installing");
+        std::fs::write(&marker, b"").unwrap();
+        std::fs::create_dir_all(target.join("Scripts")).unwrap();
+        std::fs::write(target.join("pyvenv.cfg"), "version = 3.12.5\n").unwrap();
+        std::fs::write(target.join("Scripts/python.exe"), b"").unwrap();
+        assert!(!is_selectable_venv(&target));
+        std::fs::remove_file(marker).unwrap();
+        assert!(is_selectable_venv(&target));
+    }
+
+    #[test]
     fn repaired_environment_is_not_selectable_until_marked_ready() {
         let tmp = tempfile::tempdir().unwrap();
         let original = tmp.path().join("3.12.5");
@@ -573,7 +652,33 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SupervisorError::BadRequest(_)));
+        assert!(!installing_marker(&partial).exists());
         assert!(!partial.exists(), "stale/partial target dir must be removed on failure");
+    }
+
+    #[tokio::test]
+    async fn queued_provision_cancel_does_not_wait_for_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        std::fs::create_dir_all(base.join("Scripts")).unwrap();
+        std::fs::write(base.join("pyvenv.cfg"), "version = 3.12.5\n").unwrap();
+        std::fs::write(base.join("Scripts/python.exe"), b"").unwrap();
+        let abi = AbiBaseConfig::from_env(tmp.path().join("py"))
+            .with_abi_base("3.12", vec![tmp.path().to_owned()]);
+        let prov = VenvProvisioner::new(tmp.path().join("v4"), abi, Some(base));
+        let target = prov.target_venv_dir("test", "default", "3.12.5").unwrap();
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        prov.provision_locks.lock().unwrap().insert(target.clone(), lock.clone());
+        let _owner = lock.lock().await;
+        let flag = Arc::new(AtomicBool::new(false));
+        let request = sample_req("test", Some("default"));
+        let waiting = prov.provision_model_venv(&request, tmp.path(), tmp.path(), &flag, None);
+        let (result, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(1), waiting), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        assert!(matches!(result, Ok(Err(SupervisorError::Cancelled(_)))));
+        assert!(!target.exists());
     }
 
     #[tokio::test]
@@ -595,5 +700,24 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SupervisorError::Cancelled(_)));
+    }
+
+    #[test]
+    fn engine_resolution_overrides_readonly_cache_dir_with_writable_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let readonly_cache = tmp.path().join("readonly").join("cache").join("v2");
+        let writable_cache = tmp.path().join("home").join("cache").join("v2");
+        let home = tmp.path().join("home");
+        let mut abi = AbiBaseConfig::from_env(tmp.path().join("py"));
+        abi.xinference_cache_dir = Some(readonly_cache);
+        let prov = VenvProvisioner::new(tmp.path().join("v4"), abi, None);
+
+        let env = prov.engine_resolution_env(&home, &writable_cache, &[]);
+        assert_eq!(
+            env.get("XINFERENCE_CACHE_DIR").map(|v| v.as_os_str()),
+            Some(home.join("cache").as_os_str())
+        );
+        assert_eq!(env.get("XINFERENCE_ENABLE_VIRTUAL_ENV").map(|v| v.as_os_str()), Some("1".as_ref()));
+        assert_eq!(env.get("PYTHONDONTWRITEBYTECODE").map(|v| v.as_os_str()), Some("1".as_ref()));
     }
 }

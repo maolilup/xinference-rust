@@ -49,7 +49,11 @@ pub async fn abort_cluster(
     ) {
         return resp;
     }
-    state.downloads.shutdown_all();
+    state.supervisor.begin_shutdown();
+    let downloads = state.downloads.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || downloads.shutdown_all()).await {
+        tracing::warn!(%error, "Download shutdown task failed");
+    }
     state.supervisor.shutdown_all().await;
     state.shutdown_tx.send_replace(true);
     Json(json!({ "result": true })).into_response()

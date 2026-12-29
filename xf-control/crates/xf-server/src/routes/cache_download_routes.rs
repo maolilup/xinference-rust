@@ -31,6 +31,7 @@ const ALLOWED_CACHE_KEYS: &[&str] = &[
     "model_size_in_billions",
     "model_format",
     "quantization",
+    "gguf_quantization",
     "download_hub",
     "model_path",
     "enable_virtual_env",
@@ -495,5 +496,19 @@ pub async fn delete_download(
     match state.downloads.delete_download(&cache_uid) {
         Ok(res) => Json(res).into_response(),
         Err(e) => download_err_to_response(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_cache_keys_accept_gguf_quantization_without_local_paths() {
+        assert!(ALLOWED_CACHE_KEYS.contains(&"gguf_quantization"));
+        assert!(!ALLOWED_CACHE_KEYS.contains(&"gguf_model_path"));
+        for forbidden in FORBIDDEN_CLIENT_KEYS {
+            assert!(!ALLOWED_CACHE_KEYS.contains(forbidden), "{forbidden}");
+        }
     }
 }

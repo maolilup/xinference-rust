@@ -73,20 +73,10 @@ def _resolve_model_family(payload: Dict[str, Any]) -> Any:
             model_engine=resolve_multimodal_engine(payload),
             quantization=quantization,
         )
-    if model_type == "image":
-        from xinference.model.image.core import match_diffusion  # type: ignore
+    if model_type in {"image", "video", "world"}:
+        from .multimodal_engine import resolve_visual_family
 
-        return match_diffusion(model_name, download_hub=download_hub)
-    if model_type == "video":
-        from xinference.model.video.core import match_diffusion  # type: ignore
-
-        return match_diffusion(
-            model_name, download_hub=download_hub, model_engine=resolve_multimodal_engine(payload)
-        )
-    if model_type == "world":
-        from xinference.model.world.core import match_world_model  # type: ignore
-
-        return match_world_model(model_name, download_hub=download_hub)
+        return resolve_visual_family(payload, download_hub)
     if model_type == "flexible":
         from xinference.model.flexible.core import match_flexible_model  # type: ignore
 

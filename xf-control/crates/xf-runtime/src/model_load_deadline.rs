@@ -14,6 +14,7 @@ pub(crate) struct ModelLoadDeadline {
     timeouts: ModelLoadTimeouts,
     total: Instant,
     phase: Instant,
+    activity: u64,
     downloads: Option<HashMap<String, u64>>,
 }
 
@@ -23,6 +24,7 @@ impl ModelLoadDeadline {
             timeouts,
             total: now + timeouts.total,
             phase: now + timeouts.initialization,
+            activity: 0,
             downloads: None,
         }
     }
@@ -57,6 +59,16 @@ impl ModelLoadDeadline {
                 }
                 let first_sample = self.downloads.is_none();
                 let seen = self.downloads.get_or_insert_with(HashMap::new);
+                // v4.2.0 may truncate multiple names to the same label. New
+                // adapters count byte advances per live bar before truncation.
+                if let Some(sequence) = chunk["download_activity"].as_u64() {
+                    if first_sample || sequence > self.activity {
+                        self.activity = sequence;
+                        self.phase = now + self.timeouts.download_stall;
+                    }
+                    return;
+                }
+                // Compatibility with adapters that only send display fields.
                 let mut advanced = false;
                 for file in files {
                     let (Some(name), Some(bytes)) =
@@ -95,6 +107,27 @@ mod tests {
 
     fn downloading(file: &str, bytes: u64) -> Value {
         json!({"stage": "downloading", "download_files": [{"name": file, "downloaded_bytes": bytes}]})
+    }
+
+    #[test]
+    fn distinct_bars_with_the_same_display_name_extend_only_on_byte_activity() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut deadline = ModelLoadDeadline::new(start, ModelLoadTimeouts {
+            initialization: Duration::from_secs(30),
+            download_stall: Duration::from_secs(10),
+            total: Duration::from_secs(90),
+        });
+        let sample = |seq, bytes| json!({
+            "stage": "downloading", "download_activity": seq, "download_files": [
+                {"name": "weights...", "downloaded_bytes": 900},
+                {"name": "weights...", "downloaded_bytes": bytes},
+            ]
+        });
+        deadline.report(at(0), &sample(1, 0));
+        deadline.report(at(8), &sample(2, 10));
+        deadline.report(at(14), &sample(2, 10));
+        assert_eq!(deadline.remaining(at(15)), Duration::from_secs(3));
     }
 
     #[test]

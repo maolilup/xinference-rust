@@ -98,8 +98,18 @@ def _mount_sitedir_filtered(
             _process_pth_file(abs_dir, name, known, skipped_pth)
 
 
+def _resolve_hf_login_path() -> None:
+    """Apply huggingface_hub expansion rules before importing any site packages."""
+    base = os.environ.pop("XF_HF_TOKEN_BASE_DIR", None)
+    path = os.environ.get("HF_TOKEN_PATH")
+    if base and path:
+        expanded = os.path.expandvars(os.path.expanduser(path))
+        os.environ["HF_TOKEN_PATH"] = os.path.join(base, expanded)
+
+
 def initialize_venv_and_abi() -> Dict[str, object]:
     """Restore venv prefixes and assemble isolated `sys.path` under `python -S`."""
+    _resolve_hf_login_path()
     # Rust accepts boolean words, while v4.2.0 parses this setting with int().
     virtualenv_flag = os.environ.get("XINFERENCE_ENABLE_VIRTUAL_ENV")
     if virtualenv_flag is not None:

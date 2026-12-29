@@ -37,3 +37,38 @@ def resolve_multimodal_engine(payload: dict[str, Any]) -> str | None:
 
         return resolve_world_model_engine(model_name, requested)
     return requested
+
+
+def resolve_visual_family(payload: dict[str, Any], download_hub: str | None) -> Any:
+    """Use the launch selector for both dependency planning and cache-only jobs."""
+    model_type = payload["model_type"]
+    model_name = payload["model_name"]
+    if model_type == "image":
+        from xinference.model.image.core import match_diffusion
+
+        family = match_diffusion(model_name, download_hub=download_hub)
+        if "ocr" not in (family.model_ability or []):
+            return family
+
+        from xinference.model.image.core import _is_ocr_gguf, _select_ocr_model_family
+
+        model_format = payload.get("model_format")
+        gguf_quant = payload.get("gguf_quantization")
+        gguf = _is_ocr_gguf(model_format, gguf_quant, payload.get("gguf_model_path"))
+        engine = normalize_model_engine(model_type, payload.get("model_engine"))
+        return _select_ocr_model_family(
+            model_name, engine or ("llama.cpp" if gguf else "transformers"), download_hub,
+            model_format=model_format or ("ggufv2" if gguf else None),
+            quantization=payload.get("quantization") or gguf_quant,
+        )
+    if model_type == "video":
+        from xinference.model.video.core import match_diffusion  # type: ignore
+
+        return match_diffusion(
+            model_name, download_hub=download_hub, model_engine=resolve_multimodal_engine(payload)
+        )
+    if model_type == "world":
+        from xinference.model.world.core import match_world_model  # type: ignore
+
+        return match_world_model(model_name, download_hub=download_hub)
+    raise ValueError(f"Unsupported visual model type: {model_type}")

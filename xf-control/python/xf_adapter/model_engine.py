@@ -371,7 +371,13 @@ class ModelEngineHost:
 
                 progress_context = report_model_downloads(cancel_event, emit_progress)
             with progress_context:
-                created = _create_single_modality_instance(params)
+                try:
+                    created = _create_single_modality_instance(params)
+                except ValueError as error:
+                    from .launch_diagnostic import check_gguf_engine_dependency
+
+                    check_gguf_engine_dependency(params, error)
+                    raise
                 t2 = time.perf_counter()
                 model = created[0] if isinstance(created, tuple) else created
                 model.load()
@@ -398,7 +404,7 @@ class ModelEngineHost:
                 ctx_len = getattr(spec, "context_length", None)
 
             self._model = model
-            if params["model_type"] in ("embedding", "rerank"):
+            if params["model_type"] in ("embedding", "rerank", "audio"):
                 self._batch_loop = BatchInferenceLoop()
             self._meta = {
                 "model_uid": params["model_uid"],
@@ -511,11 +517,6 @@ class ModelEngineHost:
             return False
         self._batch_loop = None
         return True
-
-    def transcribe(self, params: Dict[str, Any], audio_bytes: bytes) -> Any:
-        with self.using_model() as model:
-            kwargs = dict(params.get("kwargs") or {})
-            return model.transcriptions(audio_bytes, **kwargs)
 
     def get_runtime_context_length(self) -> Optional[int]:
         """Query `model.get_runtime_context_length()` and normalize positive non-bool int."""

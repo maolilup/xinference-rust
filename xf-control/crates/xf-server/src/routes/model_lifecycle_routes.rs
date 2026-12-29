@@ -69,6 +69,11 @@ mod error_tests {
                 "import a dependency",
             ),
             (
+                "launch_llamacpp_dependency",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "xllamacpp",
+            ),
+            (
                 "hub_access_denied",
                 StatusCode::SERVICE_UNAVAILABLE,
                 "denied download access",
