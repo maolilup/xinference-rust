@@ -20,6 +20,18 @@ const DEPENDENCY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const REPAIRED_VENV_SUFFIX: &str = "+xf-deps1";
 const REPAIRED_VENV_READY: &str = ".xf-dependencies-ready";
 
+// The worker owns the pin format. Only expose aggregate installation facts.
+pub(crate) fn plan_summary(dir: &Path) -> Option<(&'static str, u64)> {
+    let file = dir.join(".xf-dependency-plan.json");
+    let meta = file.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 512 * 1024 {
+        return None;
+    }
+    let data: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let kind = if data["reused"].as_bool()? { "reused" } else { "resolved" };
+    Some((kind, data["linked_package_bytes"].as_u64()?))
+}
+
 fn writable_cache_parent(writable_cache_dir: &Path) -> &Path {
     if writable_cache_dir.file_name().and_then(|n| n.to_str()) == Some("v2") {
         writable_cache_dir.parent().unwrap_or(writable_cache_dir)
@@ -389,6 +401,7 @@ impl VenvProvisioner {
             "download_hub": req.download_hub,
             "model_path": req.model_path,
             "target_dir": target_dir.to_string_lossy(),
+            "plan_root": self.writable_virtualenv_dir,
             "base_python": base.python_exe.to_string_lossy(),
             "uv_bin": uv_bin,
             "extra_packages": req.extra_kwargs.get("virtual_env_packages").cloned().unwrap_or(Value::Null),
@@ -408,7 +421,7 @@ impl VenvProvisioner {
         }));
         env.insert("XINFERENCE_CACHE_DIR".into(), cache_parent.to_string_lossy().into_owned());
         env.insert("PYTHONUNBUFFERED".into(), "1".into());
-        let spec = RawProcessSpawn {
+        let mut spec = RawProcessSpawn {
             executable: base.python_exe,
             args: vec![
                 "-P".into(), "-S".into(), "-B".into(), "-m".into(), "xf_adapter.venv_provisioner".into(),
@@ -417,70 +430,88 @@ impl VenvProvisioner {
             current_dir: None,
             env,
         };
-        let diagnostics = WorkerDiagnostics::new("venv_provisioner", &req.model_name, None);
-        let child = diagnostics.spawn(&spec).map_err(|_| {
-            let _ = discard();
-            SupervisorError::BadRequest("Could not start the server's virtualenv provisioner".into())
-        })?;
-
-        let reap = || {
-            if child.shutdown_and_wait_job_empty(0, PROVISION_JOB_REAP_TIMEOUT_MS).is_ok() {
-                let _ = discard();
-            }
-        };
         let started = Instant::now();
-        let exit_code = loop {
+        let mut retried = false;
+        let resolved = loop {
             if cancel_flag.load(Ordering::SeqCst) {
-                diagnostics.event("venv_provision", "cancelled", "none", None);
+                let _ = discard();
+                return Err(SupervisorError::Cancelled(req.model_name.clone()));
+            }
+            let diagnostics = WorkerDiagnostics::new("venv_provisioner", &req.model_name, None);
+            let child = diagnostics.spawn(&spec).map_err(|_| {
+                let _ = discard();
+                SupervisorError::BadRequest("Could not start the server's virtualenv provisioner".into())
+            })?;
+
+            let reap = || {
+                if child.shutdown_and_wait_job_empty(0, PROVISION_JOB_REAP_TIMEOUT_MS).is_ok() {
+                    let _ = discard();
+                }
+            };
+            let exit_code = loop {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    diagnostics.event("venv_provision", "cancelled", "none", None);
+                    reap();
+                    return Err(SupervisorError::Cancelled(req.model_name.clone()));
+                }
+                if started.elapsed() > PROVISION_TIMEOUT {
+                    diagnostics.event("venv_provision", "failed", "timeout", None);
+                    reap();
+                    return Err(SupervisorError::BadRequest(format!(
+                        "Timed out auto-creating virtualenv for `{}` after {}s",
+                        req.model_name,
+                        PROVISION_TIMEOUT.as_secs()
+                    )));
+                }
+                match child.try_exit_code() {
+                    Ok(Some(st)) => break st,
+                    Ok(None) => tokio::time::sleep(Duration::from_millis(100)).await,
+                    Err(e) => {
+                        diagnostics.event("venv_provision", "failed", "process_wait", None);
+                        reap();
+                        return Err(SupervisorError::BadRequest(format!(
+                            "Error waiting for venv provisioner for `{}`: {e}",
+                            req.model_name
+                        )));
+                    }
+                }
+            };
+
+            if exit_code != 0 {
+                reap();
+                return Err(dependency_setup_failed(
+                    diagnostics.provision_failure().unwrap_or("launch_environment_setup"),
+                ));
+            }
+
+            let resolved = resolve_for_validation(&target_dir, &self.abi_config).inspect_err(|_| reap())?;
+            let compatible = self.existing_dependencies_compatible(&resolved).await.inspect_err(|_| reap())?;
+            if cancel_flag.load(Ordering::SeqCst) {
                 reap();
                 return Err(SupervisorError::Cancelled(req.model_name.clone()));
             }
-            if started.elapsed() > PROVISION_TIMEOUT {
-                diagnostics.event("venv_provision", "failed", "timeout", None);
-                reap();
-                return Err(SupervisorError::BadRequest(format!(
-                    "Timed out auto-creating virtualenv for `{}` after {}s",
-                    req.model_name,
-                    PROVISION_TIMEOUT.as_secs()
-                )));
+            if !compatible && !retried && matches!(plan_summary(&target_dir), Some(("reused", _))) {
+                // The model-specific probe is authoritative even with identical
+                // wheel versions. Keep the marker, lock and original deadline.
+                child.shutdown_and_wait_job_empty(0, PROVISION_JOB_REAP_TIMEOUT_MS)
+                    .map_err(|_| dependency_setup_failed("launch_environment_setup"))?;
+                std::fs::remove_dir_all(&target_dir).map_err(setup_error)?;
+                spec.env.insert("XF_SKIP_PLAN_REPLAY".into(), "1".into());
+                retried = true;
+                continue;
             }
-            match child.try_exit_code() {
-                Ok(Some(st)) => break st,
-                Ok(None) => tokio::time::sleep(Duration::from_millis(100)).await,
-                Err(e) => {
-                    diagnostics.event("venv_provision", "failed", "process_wait", None);
+            if !compatible {
+                reap();
+                return Err(dependency_setup_failed("launch_dependency_resolution"));
+            }
+            if repair_dependencies {
+                std::fs::write(target_dir.join(REPAIRED_VENV_READY), b"").map_err(|_| {
                     reap();
-                    return Err(SupervisorError::BadRequest(format!(
-                        "Error waiting for venv provisioner for `{}`: {e}",
-                        req.model_name
-                    )));
-                }
+                    dependency_setup_failed("launch_environment_setup")
+                })?;
             }
+            break resolved;
         };
-
-        if exit_code != 0 {
-            reap();
-            return Err(dependency_setup_failed(
-                diagnostics.provision_failure().unwrap_or("launch_environment_setup"),
-            ));
-        }
-
-        let resolved = resolve_for_validation(&target_dir, &self.abi_config).inspect_err(|_| reap())?;
-        let compatible = self.existing_dependencies_compatible(&resolved).await.inspect_err(|_| reap())?;
-        if cancel_flag.load(Ordering::SeqCst) {
-            reap();
-            return Err(SupervisorError::Cancelled(req.model_name.clone()));
-        }
-        if !compatible {
-            reap();
-            return Err(dependency_setup_failed("launch_dependency_resolution"));
-        }
-        if repair_dependencies {
-            std::fs::write(target_dir.join(REPAIRED_VENV_READY), b"").map_err(|_| {
-                reap();
-                dependency_setup_failed("launch_environment_setup")
-            })?;
-        }
         // Publish only after the interpreter and dependency probe both passed.
         std::fs::remove_file(&marker).map_err(setup_error)?;
         Ok(resolved)
@@ -526,6 +557,17 @@ impl VenvProvisioner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_summary_handles_old_and_malformed_environments() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".xf-dependency-plan.json");
+        assert_eq!(plan_summary(dir.path()), None);
+        std::fs::write(&file, b"{").unwrap();
+        assert_eq!(plan_summary(dir.path()), None);
+        std::fs::write(file, br#"{"reused":true,"linked_package_bytes":123}"#).unwrap();
+        assert_eq!(plan_summary(dir.path()), Some(("reused", 123)));
+    }
 
     fn sample_req(name: &str, engine: Option<&str>) -> LaunchModelRequest {
         LaunchModelRequest {
@@ -654,6 +696,49 @@ mod tests {
         assert!(matches!(err, SupervisorError::BadRequest(_)));
         assert!(!installing_marker(&partial).exists());
         assert!(!partial.exists(), "stale/partial target dir must be removed on failure");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires XF_TEST_PLAN_VENV pointing to an existing Python 3.12 venv"]
+    async fn rejected_replay_retries_once_before_publication() {
+        let base = PathBuf::from(std::env::var_os("XF_TEST_PLAN_VENV").unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let pkg = root.join("xf_adapter");
+        std::fs::create_dir(&pkg).unwrap();
+        std::fs::write(pkg.join("__init__.py"), "").unwrap();
+        std::fs::write(pkg.join("venv_provisioner.py"), r#"
+import json, os, sys, venv
+from pathlib import Path
+p = json.loads(sys.argv[-1])
+target = Path(p["target_dir"])
+assert not target.exists()
+assert target.with_name("." + target.name + ".xf-installing").is_file()
+venv.EnvBuilder(with_pip=False, symlinks=False).create(target)
+# Mainline runs the dependency probe for dedicated Diffusers installations.
+(target / "Lib" / "site-packages" / "diffusers-1.0.dist-info").mkdir()
+reused = os.environ.get("XF_SKIP_PLAN_REPLAY") != "1"
+(target / ".xf-dependency-plan.json").write_text(json.dumps(dict(reused=reused, linked_package_bytes=0)))
+with (Path(p["plan_root"]) / "attempts").open("a") as f:
+    f.write("R" if reused else "F")
+"#).unwrap();
+        std::fs::write(pkg.join("venv_dependency_probe.py"), r#"
+import json, sys
+from pathlib import Path
+receipt = Path(sys.executable).parent.parent / ".xf-dependency-plan.json"
+print(json.dumps(dict(compatible=not json.loads(receipt.read_text())["reused"])))
+"#).unwrap();
+        let abi = AbiBaseConfig::from_env(root.to_owned())
+            .with_abi_base("3.12", vec![root.to_owned()]);
+        let prov = VenvProvisioner::new(root.join("models"), abi, Some(base));
+        let mut req = sample_req("demo", Some("diffusers"));
+        req.model_type = "image".into();
+        let flag = Arc::new(AtomicBool::new(false));
+        let ready = prov.provision_model_venv(&req, root, root, &flag, None).await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("models/attempts")).unwrap(), "RF");
+        let dir = ready.python_executable.parent().unwrap().parent().unwrap();
+        assert!(is_selectable_venv(dir));
+        assert_eq!(plan_summary(dir), Some(("resolved", 0)));
     }
 
     #[tokio::test]

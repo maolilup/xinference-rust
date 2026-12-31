@@ -19,10 +19,12 @@ import {
   MODEL_ABILITY_OPTIONS_MAP,
   MODEL_FAMILY_OPTIONS_MAP,
 } from '@/constants/register';
+import { isRemoteHubSpec } from './hf-spec';
 import type { ModelPrompts, ModelFamily } from '@/types/services';
 import Languages from './languages';
 import ChatTepmlate, { ChatTemplateMethod } from './chat-tepmlate';
 import ModelSpecs from './model-specs';
+import StopPresets from './stop-presets';
 import ModelControlnet from './model-controlnet';
 import { Textarea } from '@/components/ui/textarea';
 
@@ -48,6 +50,9 @@ const FormContent: FC<FormContentProps> = ({
   const { t } = useI18n();
   const chatTemplateRef = useRef<ChatTemplateMethod>(null);
   const modelAbilityValue = useWatch('model_ability', form);
+  const specs = useWatch('model_specs', form);
+  const hasRemoteGguf = Array.isArray(specs) &&
+    specs.some((item) => isRemoteHubSpec(item) && item.model_format === 'ggufv2');
 
   const isLLM = modelType === ModelType.LLM;
   const renderModelAbilityField = () => {
@@ -264,12 +269,13 @@ const FormContent: FC<FormContentProps> = ({
       <FormField
         label={t('registerModel.chatTemplate')}
         name="chat_template"
-        rules={[{ required: true }]}
+        rules={hasRemoteGguf ? [] : [{ required: true }]}
         normalize={(value) => (value ? value.replace(/\\n/g, '\n') : '')}
       >
         <ChatTepmlate ref={chatTemplateRef} />
       </FormField>
     ),
+    stopPreset: <StopPresets form={form} prompts={modelPromptsMap} />,
     stopTokenIds: (
       <FormList
         name="stop_token_ids"
@@ -447,7 +453,7 @@ const FormContent: FC<FormContentProps> = ({
       'modelAbility',
       'modelFamily',
       ...(isLLM && (modelAbilityValue || []).includes(ModelAbility.Chat)
-        ? (['chatTemplate', 'stopTokenIds', 'stop'] as (keyof typeof fields)[])
+        ? (['chatTemplate', 'stopPreset', 'stopTokenIds', 'stop'] as (keyof typeof fields)[])
         : []),
       ...((modelAbilityValue || []).includes(ModelAbility.Reasoning)
         ? (['reasoningStartTag', 'reasoningEndTag'] as (keyof typeof fields)[])

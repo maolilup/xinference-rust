@@ -13,6 +13,8 @@ import { useForm } from '@/hooks/use-form';
 import { cn } from '@/lib/utils';
 import { ModelType, CUSTOM_MODEL_OPTIONS } from '@/constants';
 import { ModelFormat, REGISTER_MODEL_INIT_DATA } from '@/constants/register';
+import { getRemoteHubSpec, isRemoteHubSpec, peekDraft, clearDraft } from './hf-spec';
+import { setPendingLaunchModelTarget } from '../launch-model/navigation-utils.mjs';
 import type { ModelPrompts, ModelFamily } from '@/types/services';
 import type { RegisterModelType } from '@/types/common';
 import AutoFill from './auto-fill';
@@ -34,6 +36,13 @@ const RegisterModel: FC<RegisterModelProps> = ({ modelType, modelName }) => {
   const isEdit = !!modelName;
   const isLLM = modelType === ModelType.LLM;
   const [form] = useForm();
+  const [pending] = useState(peekDraft);
+  const draft = !isEdit && pending?.model_type === modelType ? pending : undefined;
+  useEffect(() => {
+    // FormList initializes only mounted fields. Preserve the remote spec and revision too.
+    if (draft) form.setFieldsValue(draft.model);
+    if (pending) clearDraft(pending);
+  }, [pending, draft, form]);
   const { t } = useI18n();
   const router = useRouter();
   const tabs = useMemo(
@@ -72,13 +81,18 @@ const RegisterModel: FC<RegisterModelProps> = ({ modelType, modelName }) => {
             : Number(modelSizeInBillions);
         }
         // model_file_name_template is the part after the last '/', while model_uri is the part before it.
-        if (item.model_format === ModelFormat.GGUFV2) {
+        if (item.model_format === ModelFormat.GGUFV2 && !isRemoteHubSpec(item)) {
           const { baseDir, filename } = getPath(item.model_uri);
           newItem.model_uri = baseDir;
           newItem.model_file_name_template = filename;
         }
         return newItem;
       });
+    }
+    if (isLLM && getRemoteHubSpec(newValues)?.model_format === ModelFormat.GGUFV2
+      && newValues.chat_template == null && Array.isArray(newValues.model_ability)
+      && newValues.model_ability.includes('chat')) {
+      newValues.chat_template = '';
     }
     if (modelType === ModelType.Audio && typeof newValues.model_ability === 'string') {
       newValues.model_ability = [newValues.model_ability];
@@ -91,12 +105,13 @@ const RegisterModel: FC<RegisterModelProps> = ({ modelType, modelName }) => {
     try {
       // Edit the registration model logic to first delete and then create
       if (isEdit) {
-        await request.delete(`/v1/model_registrations/${modelType}/${modelName}`);
+        await request.delete(`/v1/model_registrations/${modelType}/${encodeURIComponent(modelName!)}`);
       }
       await request.post(`/v1/model_registrations/${modelType}`, {
         model: JSON.stringify(data),
         persist: true,
       });
+      if (draft) setPendingLaunchModelTarget(modelType, data.model_name);
       router.push(`/launch-model/custom?activeType=${modelType}`);
     } finally {
       setLoading(false);
@@ -167,7 +182,8 @@ const RegisterModel: FC<RegisterModelProps> = ({ modelType, modelName }) => {
         </div>
       }
     >
-      <Form form={form} onFinish={handleSubmit} initialValues={REGISTER_MODEL_INIT_DATA[modelType]}>
+      {draft && <p className="text-sm text-muted-foreground">{t('launchModel.hfReview')}</p>}
+      <Form form={form} onFinish={handleSubmit} initialValues={draft?.model ?? REGISTER_MODEL_INIT_DATA[modelType]}>
         <Tabs
           value={modelType}
           onValueChange={handleTabChange}
@@ -185,7 +201,7 @@ const RegisterModel: FC<RegisterModelProps> = ({ modelType, modelName }) => {
                 </TabsTrigger>
               ))}
             </div>
-            {isLLM && <AutoFill modelFamilyMap={modelFamilyMap} autoFillBack={onAutoFillBack} />}
+            {isLLM && !draft && <AutoFill modelFamilyMap={modelFamilyMap} autoFillBack={onAutoFillBack} />}
           </TabsList>
           <TabsContent value={modelType} className="flex px-1 pb-1">
             <div className="flex-1 min-w-0">

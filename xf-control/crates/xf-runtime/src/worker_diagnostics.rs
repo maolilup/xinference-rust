@@ -32,6 +32,13 @@ struct ProvisionDiagnostics {
 impl ProvisionDiagnostics {
     fn record(&mut self, record: &Record) {
         match (record.stage, record.status, record.error_class) {
+            // An offline miss is recoverable. Classify a subsequent normal
+            // installation solely from its own output.
+            ("uv_replay", "failed", _) => {
+                self.solver_failed = false;
+                self.build_failed = false;
+                self.flash_attention_build_failed = false;
+            }
             ("native", "failed", "uv_dependency_resolution") => self.solver_failed = true,
             ("native", "failed", "uv_package_build") => self.build_failed = true,
             ("native", "failed", "uv_flash_attention_build") => self.flash_attention_build_failed = true,
@@ -262,6 +269,7 @@ fn parse_record(line: &[u8]) -> Option<Record> {
             "download",
             "venv_provision",
             "uv_venv",
+            "uv_replay",
             "uv_install",
             "uv_build_dependencies",
         ],
@@ -355,6 +363,15 @@ fn read_diagnostics(mut input: impl Read, mut report: impl FnMut(Record)) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_miss_does_not_mask_normal_install_failure() {
+        let mut outcome = ProvisionDiagnostics::default();
+        outcome.record(&parse_record(b"No solution found when resolving dependencies: offline").unwrap());
+        outcome.record(&parse_record(b"XF_DIAGNOSTIC_V1 uv_replay failed uv_exit 1").unwrap());
+        assert_eq!(outcome.failure(), None);
+        assert!(!outcome.solver_failed);
+    }
 
     #[test]
     fn provision_failure_needs_a_failed_uv_install_and_prefers_solver_evidence() {

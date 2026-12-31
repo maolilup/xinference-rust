@@ -144,6 +144,9 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
     let install_root = installed_layout::discover(exe_dir.as_deref())?;
     let uv = install_root.as_deref().and_then(installed_layout::find_uv);
     let explicit_venv = args.fallback_venv.filter(|p| !p.as_os_str().is_empty());
+    let managed = startup_defaults::managed_bases(
+        &AbiBaseConfig::managed_runtime_root(&xinference_home), CONTRACT_VERSION,
+    );
     let legacy_install = install_root
         .as_deref()
         .is_some_and(installed_layout::is_legacy_install);
@@ -152,12 +155,13 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
             installed_layout::validate_runtime_venv(&venv, CONTRACT_VERSION)?;
             Some(venv)
         }
+        (Some(_), None) if !legacy_install && !managed.is_empty() => managed.first().cloned(),
         (Some(root), None) => {
             Some(installed_layout::runtime_venv(root, uv.as_deref(), CONTRACT_VERSION)?)
         }
         (None, explicit) => explicit.or_else(|| {
             startup_defaults::discover_fallback_venv(None, exe_dir.as_deref(), cwd.as_deref())
-        }),
+        }).or_else(|| managed.first().cloned()),
     };
     let cargo_install = install_root.is_some() && !legacy_install;
     let resource_exe_dir = if cargo_install { None } else { exe_dir.as_deref() };
@@ -238,6 +242,9 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
     };
     let mut abi_config = AbiBaseConfig::from_env(adapter_parent);
     startup_defaults::enrich_abi_config_from_venv(&mut abi_config, fallback_venv.as_deref());
+    for base in &managed {
+        startup_defaults::enrich_abi_config_from_venv(&mut abi_config, Some(base));
+    }
     if install_root.is_some() {
         if let Some(tools) = uv.as_deref().and_then(Path::parent) {
             abi_config.extra_path_entries.insert(0, tools.to_path_buf());

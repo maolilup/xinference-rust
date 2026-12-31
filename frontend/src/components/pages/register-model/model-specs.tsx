@@ -16,6 +16,7 @@ import {
 import { useI18n } from '@/contexts/i18n-context';
 import { useWatch } from '@/hooks/use-form';
 import { FormInstance } from '@/types/form';
+import { isRemoteHubSpec } from './hf-spec';
 
 interface ModelSpecsProps {
   modelType: ModelType;
@@ -44,6 +45,8 @@ const ModelSpecs: FC<ModelSpecsProps> = ({ modelType, form }) => {
         <>
           {fields.map((field, index) => {
             const modelFormat = modelSpecsValue?.[index]?.model_format;
+            const spec = modelSpecsValue?.[index];
+            const remote = isRemoteHubSpec(spec);
             return (
               <div
                 className="border border-border rounded-md p-4 flex items-center gap-2"
@@ -55,9 +58,14 @@ const ModelSpecs: FC<ModelSpecsProps> = ({ modelType, form }) => {
                     name={['model_specs', field.name, 'model_format']}
                     rules={[{ required: true }]}
                   >
-                    <RadioGroup options={options} />
+                    <RadioGroup options={options} disabled={remote} />
                   </FormField>
-                  <FormField
+                  {remote ? (
+                    <p className="break-all text-sm text-muted-foreground">
+                      Hugging Face · {spec.model_id} · {spec.model_revision}
+                      {spec.model_file_name_template && ` · ${spec.model_file_name_template}`}
+                    </p>
+                  ) : <FormField
                     name={['model_specs', field.name, 'model_uri']}
                     label={t('registerModel.modelPath')}
                     rules={[
@@ -75,7 +83,7 @@ const ModelSpecs: FC<ModelSpecsProps> = ({ modelType, form }) => {
                     extra={t('registerModel.provideModelDirectoryOrFilePath')}
                   >
                     <Input />
-                  </FormField>
+                  </FormField>}
                   {isLLM && (
                     <FormField
                       name={['model_specs', field.name, 'model_size_in_billions']}

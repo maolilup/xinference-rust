@@ -193,6 +193,10 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route("/v1/models/families", get(model_routes::get_model_families))
         .route(
+            "/v1/models/huggingface/preview",
+            post(model_routes::preview_hf_card),
+        )
+        .route(
             "/v1/models/llm/auto-register",
             post(model_routes::auto_register_llm),
         )

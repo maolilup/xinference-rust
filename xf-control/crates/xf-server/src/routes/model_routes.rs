@@ -97,6 +97,25 @@ pub struct RegisterModelPayload {
     pub persist: bool,
 }
 
+pub async fn preview_hf_card(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    Json(query): Json<xf_registry::hf_card::Preview>,
+) -> Response {
+    if let Err(resp) = require_auth(
+        &state,
+        "POST",
+        "/v1/models/huggingface/preview",
+        &headers,
+        peer.0,
+        &["models:register"],
+    ) {
+        return resp;
+    }
+    registry_response(xf_registry::hf_card::preview(&state.registry, query).await)
+}
+
 pub async fn register_model(
     State(state): State<SharedState>,
     peer: MaybePeerAddr,

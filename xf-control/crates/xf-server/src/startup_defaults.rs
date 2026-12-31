@@ -95,6 +95,19 @@ pub fn enrich_abi_config_from_venv(abi_config: &mut AbiBaseConfig, fallback_venv
     }
 }
 
+/// Only explicitly named, ABI-matching bases with a complete v4.2.0 catalog.
+pub fn managed_bases(root: &Path, contract: &str) -> Vec<PathBuf> {
+    ["3.12", "3.11", "3.10", "3.13"].into_iter().filter_map(|abi| {
+        let path = root.join(format!("py{}", abi.replace('.', "")));
+        if crate::installed_layout::validate_runtime_venv(&path, contract).is_err() {
+            return None;
+        }
+        let cfg = AbiBaseConfig::from_env(PathBuf::new());
+        let resolved = ResolvedVenv::resolve(&path, &cfg, false).ok()?;
+        (resolved.python_abi == abi).then_some(path)
+    }).collect()
+}
+
 /// Locate built-in `xinference/model` catalog via explicit arg, workspace/exe relative paths, or venv.
 pub fn resolve_model_dir(
     explicit: Option<PathBuf>,
@@ -270,6 +283,20 @@ mod tests {
             fs::create_dir_all(&dist).unwrap();
             fs::write(dist.join("index.html"), b"<html></html>").unwrap();
         }
+    }
+
+    #[test]
+    fn managed_bases_require_matching_abi_and_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("py312");
+        make_mock_venv(&path, "3.12", true);
+        let metadata = venv_site_packages(&path).join("xinference-4.2.0.dist-info");
+        fs::create_dir_all(&metadata).unwrap();
+        fs::write(metadata.join("METADATA"), "Version: 4.2.0\n").unwrap();
+        assert_eq!(managed_bases(dir.path(), "4.2.0"), vec![path.clone()]);
+        assert!(managed_bases(dir.path(), "4.2.1").is_empty());
+        fs::rename(&path, dir.path().join("py311")).unwrap();
+        assert!(managed_bases(dir.path(), "4.2.0").is_empty());
     }
 
     #[test]

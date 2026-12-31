@@ -80,6 +80,8 @@ export interface ModelCachedItem {
 }
 
 export interface ModelEnvItem {
+  dependency_plan?: 'resolved' | 'reused' | null;
+  linked_package_bytes?: number;
   model_name: string;
   model_engine: string;
   path: string;

@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
 
 from .bootstrap_env import initialize_venv_and_abi
+from . import dependency_plan
 from .model_engine import _ensure_builtin_registered, _install_lazy_model_pkg_shim
 from .multimodal_engine import normalize_model_engine, resolve_multimodal_engine
 from .worker_diagnostics import classify_failure, report
@@ -184,6 +185,11 @@ def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], Lis
     explicit_names = {name for _, name in packages if name is not None}
     excludes: List[str] = sorted(_PROTECTED_ABI_PKGS)
     constraints: List[str] = []
+    # v4.2.0 imports estimate_gpu_layers at launch, absent in 2026.12.13499.
+    if sys.platform == "win32" and "xllamacpp" in explicit_names and not any(
+        active_name(spec) == "xllamacpp" for spec in extra_packages
+    ):
+        constraints.append("xllamacpp==2026.10.11549")
     install_specs: List[str] = []
 
     for pkg, name in packages:
@@ -261,10 +267,8 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     created = False
     try:
-        _run_uv(
-            [uv_bin, "venv", "--python", base_python, target_dir],
-            "uv_venv",
-        )
+        create = [uv_bin, "venv", "--python", base_python, target_dir]
+        _run_uv(create, "uv_venv")
         created = True
         venv_python = os.path.join(target_dir, "Scripts", "python.exe")
         if install_specs:
@@ -304,8 +308,17 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
                             f.write(f"{item}\n")
                     cmd.extend(["--constraints", c_file])
                 cmd.extend(source_options)
-                cmd.extend(install_specs)
-                _run_uv(cmd, "uv_install", env=install_env)
+                key = dependency_plan.fingerprint(
+                    payload, install_specs, excludes, constraints, source_options
+                )
+                pins = dependency_plan.find_plan(payload.get("plan_root"), target_dir, key)
+                if not dependency_plan.replay(target_dir, cmd, key, pins, _run_uv):
+                    if pins:
+                        # Never mix a partial offline install with a fresh solve.
+                        shutil.rmtree(target_dir)
+                        _run_uv(create, "uv_venv")
+                    _run_uv([*cmd, *install_specs], "uv_install", env=install_env)
+                    dependency_plan.save_plan(target_dir, key, False)
 
         sp = os.path.join(target_dir, "Lib", "site-packages")
         if os.path.isdir(sp):

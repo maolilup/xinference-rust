@@ -23,6 +23,8 @@ import CacheManagementDialog from './cache-management.dialog';
 import EnvManagementDialog from './env-management-dialog';
 import CustomEditDialog from './custom-edit-dialog';
 import CatalogRefresh from './catalog-refresh';
+import HfImport from './hf-import';
+import { isRemoteHubSpec } from '../register-model/hf-spec';
 import type { VirtualEnv } from '@/types/services';
 import type { CatalogModel, RouteModelType, RequestModelType } from './types';
 import {
@@ -35,6 +37,8 @@ import {
 } from './utils';
 import {
   clearPendingLaunchModelTarget,
+  getLaunchModelHref,
+  setPendingLaunchModelTarget,
   peekPendingLaunchModelTarget,
   prioritizeModelByName,
 } from './navigation-utils.mjs';
@@ -448,12 +452,33 @@ const LaunchModel = ({ routeType, initialCustomType }: LaunchModelProps) => {
               ))}
             </div>
           </TabsList>
+          <div className="flex gap-2 items-center">
+          <HfImport onCard={card => {
+            const target = models.find(item => item.model_name === card.model_name);
+            if (target && requestType === card.model_type && isCustomRoute !== card.is_builtin) {
+              setSelectedLaunch({ scope: catalogScope, model: target });
+              return;
+            }
+            const href = getLaunchModelHref(card.model_type, card.model_name, card.is_builtin);
+            if (!href) return;
+            if (isCustomRoute && !card.is_builtin) {
+              launchTargetRef.current = { modelType: card.model_type, modelName: card.model_name };
+              handledLaunchTargetRef.current = '';
+              setCustomType(getInitialCustomType(card.model_type));
+              return;
+            }
+            setPendingLaunchModelTarget(card.model_type, card.model_name);
+            launchTargetRef.current = peekPendingLaunchModelTarget();
+            handledLaunchTargetRef.current = '';
+            router.push(href);
+          }} />
           <CatalogRefresh
             key={routeType}
             modelType={refreshType}
             onModelTypeChange={setRefreshType}
             onRefreshed={onCatalogRefreshed}
           />
+          </div>
         </div>
 
         <TabsContent value={routeType} className="space-y-5">
@@ -562,7 +587,9 @@ const LaunchModel = ({ routeType, initialCustomType }: LaunchModelProps) => {
         model={selectedModel}
         modelType={requestType}
         gpuAvailable={gpuAvailable}
-        allowDownloadOnly={!isCustomRoute}
+        allowDownloadOnly={!isCustomRoute || Boolean(
+          selectedModel?.modelSpecs?.length && selectedModel.modelSpecs.every(isRemoteHubSpec)
+        )}
         onCacheCompleted={() => fetchModels(requestType)}
         onOpenChange={(open) => {
           if (!open) {

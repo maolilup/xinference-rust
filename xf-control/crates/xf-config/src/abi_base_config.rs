@@ -26,6 +26,14 @@ pub struct AbiBaseConfig {
 }
 
 impl AbiBaseConfig {
+    /// Managed bases are optional. Never discover an arbitrary sibling venv.
+    pub fn managed_runtime_root(home: &std::path::Path) -> PathBuf {
+        env::var_os("XF_RUNTIME_ROOT")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("runtime"))
+    }
+
     pub fn virtualenv_root_from_env() -> Option<PathBuf> {
         env::var_os("XINFERENCE_VIRTUAL_ENV_DIR")
             .filter(|v| !v.is_empty())

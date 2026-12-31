@@ -30,6 +30,34 @@ from .realtime_host import (
 from .request_ledger import RequestRejectedError
 
 
+@contextlib.contextmanager
+def _windows_checkpoint_links(model):
+    """Resolve HF symlinks only at the native reader boundary during worker load."""
+    directory = getattr(model, "_model_path", None) or getattr(model, "model_path", None)
+    if os.name != "nt" or not directory or not os.path.isdir(directory):
+        yield
+        return
+    with os.scandir(directory) as entries:
+        linked = any(e.name.endswith(".safetensors") and e.is_symlink() for e in entries)
+    if not linked:
+        yield
+        return
+    from transformers import modeling_utils
+
+    original = modeling_utils.safe_open
+
+    def open_checkpoint(filename, *args, **kwargs):
+        if os.path.islink(filename):
+            filename = os.path.realpath(filename)
+        return original(filename, *args, **kwargs)
+
+    modeling_utils.safe_open = open_checkpoint
+    try:
+        yield
+    finally:
+        modeling_utils.safe_open = original
+
+
 def _wrap_cache_method_two_tier(cls: Any) -> None:
     """Wrap `CacheManager.cache` (or any subclass overriding `cache`, such as
     `LLMCacheManager`, `EmbeddingCacheManager`, `RerankCacheManager`) with two-tier lookup:
@@ -380,7 +408,12 @@ class ModelEngineHost:
                     raise
                 t2 = time.perf_counter()
                 model = created[0] if isinstance(created, tuple) else created
-                model.load()
+                needs_checkpoint_reader = (
+                    os.name == "nt" and params["model_type"] in ("embedding", "rerank", "LLM")
+                    and params.get("model_format") != "ggufv2"
+                )
+                with _windows_checkpoint_links(model) if needs_checkpoint_reader else contextlib.nullcontext():
+                    model.load()
                 t3 = time.perf_counter()
 
             cuda_allocated_mib = None

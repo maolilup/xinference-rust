@@ -5,6 +5,7 @@ pub mod catalog_updater;
 mod catalog_validation;
 mod custom_storage;
 mod engine_resolver;
+pub mod hf_card;
 pub mod model_type;
 mod multimodal_engines;
 pub mod registry_facade;

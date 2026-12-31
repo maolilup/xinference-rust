@@ -990,6 +990,18 @@ export default function CacheManagement() {
                         <TableCell>{item.python_version}</TableCell>
                         <TableCell className="tabular-nums">
                           {formatDiskUsage(item.size_bytes)}
+                          {item.dependency_plan && (
+                            <div className="text-xs text-muted-foreground">
+                              {item.dependency_plan === 'reused'
+                                ? t('cacheManagement.planReused')
+                                : t('cacheManagement.planResolved')}
+                            </div>
+                          )}
+                          {typeof item.linked_package_bytes === 'number' && (
+                            <div className="text-xs text-muted-foreground">
+                              {t('cacheManagement.linkedAtInstall')} {formatDiskUsage(item.linked_package_bytes)}
+                            </div>
+                          )}
                         </TableCell>
                         <TableCell>
                           <PathCell path={item.path} copyLabel={t('cacheManagement.copyPath')} />

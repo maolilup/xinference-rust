@@ -223,6 +223,15 @@ impl RegistryFacade {
         &self.stats
     }
 
+    pub(crate) fn match_hf_card(
+        &self,
+        reference: &crate::hf_card::HubReference,
+    ) -> Vec<crate::hf_card::CatalogMatch> {
+        let builtins = self.builtin_catalog.entries();
+        let custom = self.custom_entries.read().unwrap();
+        crate::hf_card::catalog_match::find_matches(builtins.iter().chain(custom.iter()), reference)
+    }
+
     pub fn list_model_registrations(
         &self,
         model_type_str: &str,

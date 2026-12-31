@@ -332,6 +332,7 @@ impl MaintenanceService {
                         continue;
                     }
                     let real_path = fs::canonicalize(&pv_path).unwrap_or_else(|_| pv_path.clone());
+                    let plan = crate::venv_provisioner::plan_summary(&pv_path);
                     items.push(json!({
                         "model_name": model_name,
                         "model_engine": model_engine,
@@ -340,6 +341,8 @@ impl MaintenanceService {
                         "python_version": python_version,
                         "actor_ip_address": self.bind_addr,
                         "size_bytes": dir_size_bytes(&pv_path),
+                        "dependency_plan": plan.map(|(kind, _)| kind),
+                        "linked_package_bytes": plan.map(|(_, bytes)| bytes),
                         "read_only": read_only,
                     }));
                 }
@@ -667,6 +670,13 @@ mod tests {
 
         fs::remove_file(installing.with_file_name(".3.12.5.xf-installing")).unwrap();
         fs::write(repairing.join(".xf-dependencies-ready"), b"").unwrap();
+        fs::write(installing.join(".xf-dependency-plan.json"),
+            br#"{"reused":true,"linked_package_bytes":140000,"pins":{"private":"hidden"}}"#).unwrap();
+        let published = svc.list_virtual_envs(None, None);
+        assert_eq!(published[0]["dependency_plan"], "reused");
+        assert_eq!(published[0]["linked_package_bytes"], 140000);
+        assert!(published[0].get("pins").is_none());
+        assert!(published[1]["dependency_plan"].is_null());
         let mut names: Vec<String> = svc
             .list_virtual_envs(None, None)
             .into_iter()

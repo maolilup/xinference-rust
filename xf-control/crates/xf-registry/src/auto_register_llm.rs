@@ -215,7 +215,7 @@ fn extract_numeric_size(val: Option<&Value>) -> Option<f64> {
     None
 }
 
-fn format_size_in_billions(size: f64) -> String {
+pub(crate) fn format_size_in_billions(size: f64) -> String {
     let rounded = (size * 10.0).round() / 10.0;
     if (rounded - rounded.round()).abs() < 0.05 {
         format!("{}", rounded.round() as i64)
@@ -225,7 +225,7 @@ fn format_size_in_billions(size: f64) -> String {
     }
 }
 
-fn infer_model_size_in_billions(cfg: &Map<String, Value>) -> Option<String> {
+pub(crate) fn infer_model_size_in_billions(cfg: &Map<String, Value>) -> Option<String> {
     if let Some(b) = extract_numeric_size(get_first_value(
         cfg,
         &["model_size_in_billions", "num_parameters_in_billions"],
@@ -277,7 +277,7 @@ fn infer_model_size_in_billions(cfg: &Map<String, Value>) -> Option<String> {
     Some(format_size_in_billions(billions))
 }
 
-fn infer_model_format(cfg: &Map<String, Value>) -> &'static str {
+pub(crate) fn infer_model_format(cfg: &Map<String, Value>) -> &'static str {
     let quant_cfg = cfg.get("quantization_config").and_then(Value::as_object);
     let method = quant_cfg.and_then(|q| {
         q.get("quant_method")
@@ -302,7 +302,7 @@ fn infer_model_format(cfg: &Map<String, Value>) -> &'static str {
     "pytorch"
 }
 
-fn infer_quantization(cfg: &Map<String, Value>, model_format: &str) -> String {
+pub(crate) fn infer_quantization(cfg: &Map<String, Value>, model_format: &str) -> String {
     if model_format == "pytorch" {
         return "none".to_string();
     }

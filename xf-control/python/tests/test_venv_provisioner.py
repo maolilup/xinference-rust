@@ -69,6 +69,14 @@ class VenvProvisionerTests(unittest.TestCase):
                 del venv_provisioner.os.environ[name]
         self.payload = {"model_type": "embedding", "model_engine": "sentence_transformers"}
 
+    @unittest.skipUnless(venv_provisioner.sys.platform == "win32", "Windows wheels")
+    def test_llama_cpp_defaults_to_v420_compatible_wheel(self):
+        request = dict(model_type="LLM", model_engine="llama.cpp", model_format="ggufv2")
+        resolve = venv_provisioner._resolve_packages_from_v420
+        self.assertIn("xllamacpp==2026.10.11549", resolve(request)[2])
+        request["extra_packages"] = ["xllamacpp==2026.12.13499"]
+        self.assertNotIn("xllamacpp==2026.10.11549", resolve(request)[2])
+
     def test_cuda_backend_keeps_other_packages_on_normal_index(self):
         _, excludes, constraints, options = venv_provisioner._resolve_packages_from_v420(self.payload)
         self.assertEqual(excludes, ["torch", "torchvision"])
