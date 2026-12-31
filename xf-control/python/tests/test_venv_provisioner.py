@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from xf_adapter import venv_provisioner
+from xf_adapter import llama_cuda, venv_provisioner
 
 
 class VenvDependencyProbeTests(unittest.TestCase):
@@ -73,9 +73,71 @@ class VenvProvisionerTests(unittest.TestCase):
     def test_llama_cpp_defaults_to_v420_compatible_wheel(self):
         request = dict(model_type="LLM", model_engine="llama.cpp", model_format="ggufv2")
         resolve = venv_provisioner._resolve_packages_from_v420
-        self.assertIn("xllamacpp==2026.10.11549", resolve(request)[2])
+        with patch("xinference.__version__", "4.2.0"):
+            self.assertIn("xllamacpp==2026.10.11549", resolve(request)[2])
+        with patch("xinference.__version__", "4.3.0"):
+            self.assertNotIn("xllamacpp==2026.10.11549", resolve(request)[2])
         request["extra_packages"] = ["xllamacpp==2026.12.13499"]
         self.assertNotIn("xllamacpp==2026.10.11549", resolve(request)[2])
+
+    def test_llama_cuda_provision_separates_wheel_for_all_gguf_engines(self):
+        from unittest.mock import Mock
+
+        for kind in ("LLM", "embedding", "rerank"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                run = Mock()
+                payload = dict(model_type=kind, model_engine="llama.cpp", model_format="ggufv2",
+                               target_dir=str(Path(tmp, "model")), base_python=sys.executable,
+                               extra_packages=["typing-extensions"], llama_cuda_devices="0")
+                with patch.object(venv_provisioner, "_run_uv", run), patch.object(
+                    llama_cuda, "cuda_available", return_value=True
+                ):
+                    venv_provisioner._provision(payload)
+                commands = [call.args[0] for call in run.call_args_list if call.args[1] == "uv_install"]
+                self.assertEqual(len(commands), 2)
+                normal, cuda = commands
+                self.assertFalse(any(spec.startswith("xllamacpp") for spec in normal))
+                self.assertIn("typing-extensions", normal)
+                self.assertNotIn("typing-extensions", cuda)
+                self.assertTrue(any(spec.startswith("xllamacpp>=") for spec in cuda))
+                self.assertTrue(cuda[cuda.index("--index-url") + 1].endswith("/cu132"))
+
+    def test_llama_cuda_index_and_overrides(self):
+        payload = {"llama_cuda_devices": "0"}
+        with patch.object(llama_cuda, "cuda_available", return_value=True):
+            for version, channel in (("12.8", "cu128"), ("13.0", "cu132"), ("13.2", "cu132")):
+                self.assertEqual(llama_cuda.exclusive_index(payload, version),
+                                 "https://xorbitsai.github.io/xllamacpp/whl/" + channel)
+            for version in (None, "12.7", "11.8"):
+                self.assertIsNone(llama_cuda.exclusive_index(payload, version))
+            for override in ({}, dict(payload, index_url="private"), dict(payload, extra_index_urls=["private"])):
+                self.assertIsNone(llama_cuda.exclusive_index(override, "13.0"))
+            with patch.dict(llama_cuda.os.environ, XINFERENCE_VIRTUAL_ENV_OFFLINE_INSTALL="1"):
+                self.assertIsNone(llama_cuda.exclusive_index(payload, "13.0"))
+        with patch.object(llama_cuda, "cuda_available", return_value=False):
+            self.assertIsNone(llama_cuda.exclusive_index(payload, "13.0"))
+
+    def test_llama_cuda_index_excludes_inherited_sources(self):
+        from unittest.mock import Mock
+        env = {"UV_INDEX": "mirror", "PIP_EXTRA_INDEX_URL": "cpu", "UV_FIND_LINKS": "links",
+               "UV_CONFIG_FILE": "conf", "UV_CACHE_DIR": "cache"}
+        run = Mock()
+        with patch.dict(llama_cuda.os.environ, env, clear=True):
+            llama_cuda.install_gpu_wheel("uv", "py", "cuda", ["xllamacpp>=0.2.6"], run)
+        command = run.call_args.args[0]
+        self.assertIn("--no-config", command)
+        self.assertEqual(command[command.index("--index-url") + 1], "cuda")
+        self.assertIn("--reinstall-package", command)
+        self.assertEqual(run.call_args.kwargs["env"], {"UV_CACHE_DIR": "cache"})
+
+    def test_llama_cuda_checks_actual_backend(self):
+        stub = SimpleNamespace(ggml_backend_dev_type=SimpleNamespace(GGML_BACKEND_DEVICE_TYPE_GPU=1))
+        with patch.dict(sys.modules, xllamacpp=stub):
+            for name, kind, expected in (("CPU", 0, False), ("Vulkan0", 1, False), ("CUDA0", 1, True)):
+                stub.get_device_info = lambda: [{"type": kind, "name": name}]
+                self.assertEqual(llama_cuda.has_cuda_backend(), expected)
+            stub.get_device_info = None
+            self.assertFalse(llama_cuda.has_cuda_backend())
 
     def test_cuda_backend_keeps_other_packages_on_normal_index(self):
         _, excludes, constraints, options = venv_provisioner._resolve_packages_from_v420(self.payload)

@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
 
 from .bootstrap_env import initialize_venv_and_abi
-from . import dependency_plan
+from . import dependency_plan, llama_cuda
 from .model_engine import _ensure_builtin_registered, _install_lazy_model_pkg_shim
 from .multimodal_engine import normalize_model_engine, resolve_multimodal_engine
 from .worker_diagnostics import classify_failure, report
@@ -186,7 +186,8 @@ def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], Lis
     excludes: List[str] = sorted(_PROTECTED_ABI_PKGS)
     constraints: List[str] = []
     # v4.2.0 imports estimate_gpu_layers at launch, absent in 2026.12.13499.
-    if sys.platform == "win32" and "xllamacpp" in explicit_names and not any(
+    from xinference import __version__ as xf_version
+    if xf_version == "4.2.0" and sys.platform == "win32" and "xllamacpp" in explicit_names and not any(
         active_name(spec) == "xllamacpp" for spec in extra_packages
     ):
         constraints.append("xllamacpp==2026.10.11549")
@@ -263,6 +264,20 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
         raise RuntimeError(f"Target virtualenv directory already exists and is non-empty: {target_dir}")
 
     install_specs, excludes, constraints, source_options = _resolve_packages_from_v420(payload)
+    gpu_index = llama_cuda.exclusive_index(payload, _detect_cuda_version())
+    gpu_specs = []
+    if gpu_index:
+        from packaging.requirements import InvalidRequirement, Requirement
+        from packaging.utils import canonicalize_name
+
+        for spec in install_specs.copy():
+            try:
+                requirement = Requirement(spec)
+            except InvalidRequirement:
+                continue
+            if canonicalize_name(requirement.name) == "xllamacpp":
+                gpu_specs.append(spec)
+                install_specs.remove(spec)
     os.makedirs(os.path.dirname(target_dir), exist_ok=True)
 
     created = False
@@ -311,6 +326,10 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
                 key = dependency_plan.fingerprint(
                     payload, install_specs, excludes, constraints, source_options
                 )
+                # Never replay a CPU lock into a CUDA environment. uv can reuse
+                # the wheel from its own index-scoped cache.
+                if payload.get("llama_cuda_devices"):
+                    key = None
                 pins = dependency_plan.find_plan(payload.get("plan_root"), target_dir, key)
                 if not dependency_plan.replay(target_dir, cmd, key, pins, _run_uv):
                     if pins:
@@ -319,6 +338,9 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
                         _run_uv(create, "uv_venv")
                     _run_uv([*cmd, *install_specs], "uv_install", env=install_env)
                     dependency_plan.save_plan(target_dir, key, False)
+
+        if gpu_specs:
+            llama_cuda.install_gpu_wheel(uv_bin, venv_python, gpu_index, gpu_specs, _run_uv)
 
         sp = os.path.join(target_dir, "Lib", "site-packages")
         if os.path.isdir(sp):

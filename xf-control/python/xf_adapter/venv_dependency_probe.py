@@ -1,4 +1,4 @@
-"""Check the effective Diffusers dependency graph of an existing model venv."""
+"""Verify native CUDA execution and effective model dependency overlays."""
 
 from __future__ import annotations
 
@@ -73,6 +73,11 @@ def main() -> None:
             "distribution": conflict[0],
             "dependency": conflict[1],
         }
+    if "--llama-cuda" in sys.argv:
+        from .llama_cuda import has_cuda_backend
+
+        if not has_cuda_backend():
+            result = {"compatible": False, "distribution": "xllamacpp", "dependency": "CUDA"}
     print(json.dumps(result), flush=True)
 
 

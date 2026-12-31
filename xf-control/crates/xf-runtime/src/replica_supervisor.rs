@@ -805,7 +805,8 @@ impl ReplicaSupervisor {
     ) -> Result<(Vec<ActiveReplica>, Value, ResolvedVenv, String, bool), SupervisorError> {
         let (adapter_mode, require_v420) = self.resolve_adapter_mode(req)?;
         let resolved_venv = self
-            .resolve_or_provision_model_venv(model_uid, req, &adapter_mode, cancel_flag, false)
+            .resolve_or_provision_model_venv(model_uid, req, &adapter_mode, cancel_flag, false,
+                assigned_cuda_devices(gpu_plans))
             .await?;
 
         let mut replicas: Vec<ActiveReplica> = Vec::with_capacity(gpu_plans.len());
@@ -922,13 +923,18 @@ impl ReplicaSupervisor {
         let requested_engine = effective_model_engine(&req.model_type, req.model_engine.as_deref());
         let override_engine = effective_model_engine(&req.model_type, plan.model_engine.as_deref());
         let eff_engine = override_engine.or(requested_engine);
+        if adapter_mode != "mock" && is_llama_backend(eff_engine, req.model_format.as_deref()) {
+            // Windows upstream does not set a layer default. Keep explicit user values.
+            merged_kwargs.entry("n_gpu_layers".to_string())
+                .or_insert_with(|| json!(if plan.gpu_indices.is_empty() { 0 } else { -1 }));
+        }
         let override_venv = if let Some(engine) = override_engine.filter(|engine| {
             adapter_mode != "mock" && !requested_engine.is_some_and(|base| base.eq_ignore_ascii_case(engine))
         }) {
             let mut replica_request = req.clone();
             replica_request.model_engine = Some(engine.to_owned());
             replica_request.extra_kwargs = merged_kwargs.clone();
-            Some(self.resolve_or_provision_model_venv(model_uid, &mut replica_request, adapter_mode, cancel_flag, true).await?)
+            Some(self.resolve_or_provision_model_venv(model_uid, &mut replica_request, adapter_mode, cancel_flag, true, plan.cuda_visible_devices.as_deref()).await?)
         } else {
             None
         };
@@ -1263,15 +1269,26 @@ impl ReplicaSupervisor {
         adapter_mode: &str,
         cancel_flag: &Arc<AtomicBool>,
         exact_engine_override: bool,
+        cuda_devices: Option<&str>,
     ) -> Result<ResolvedVenv, SupervisorError> {
         req.model_engine = effective_model_engine(&req.model_type, req.model_engine.as_deref())
             .map(str::to_owned);
+        let llama_gpu = cuda_devices.filter(|devices| {
+            adapter_mode != "mock" && !devices.is_empty() && *devices != "-1"
+                && is_llama_backend(req.model_engine.as_deref(), req.model_format.as_deref())
+                && req.extra_kwargs.get("n_gpu_layers").and_then(Value::as_i64) != Some(0)
+        });
         // Follow the request override or the server default before any per-model venv lookup.
         let enabled = req.enable_virtual_env.unwrap_or_else(|| self.model_virtualenv_enabled());
         if !enabled {
             if let Some(ref fallback) = self.fallback_python_venv {
                 let resolved = resolve_configured_venv(fallback, &self.abi_config)?;
                 self.validate_resolved_venv(&resolved)?;
+                if llama_gpu.is_some() && !self.venv_provisioner
+                    .existing_dependencies_compatible(&resolved, llama_gpu).await? {
+                    return Err(SupervisorError::BadRequest(
+                        "Selected Python environment has no CUDA-capable xllamacpp. Enable the model virtualenv or install a compatible GPU wheel.".into()));
+                }
                 return Ok(resolved);
             }
             return Err(SupervisorError::BadRequest(format!(
@@ -1303,7 +1320,7 @@ impl ReplicaSupervisor {
             let compatible = adapter_mode == "mock" || tokio::select! {
                 biased;
                 _ = wait_until_cancelled(cancel_flag) => return Err(SupervisorError::Cancelled(model_uid.into())),
-                result = self.venv_provisioner.existing_dependencies_compatible(&resolved) => result?,
+                result = self.venv_provisioner.existing_dependencies_compatible(&resolved, llama_gpu) => result?,
             };
             if compatible {
                 return Ok(resolved);
@@ -1328,6 +1345,7 @@ impl ReplicaSupervisor {
                     &self.writable_cache_dir,
                     cancel_flag,
                     repair_abi.as_deref(),
+                    llama_gpu,
                 )
                 .await?;
             self.validate_resolved_venv(&provisioned)?;
@@ -1811,6 +1829,16 @@ impl ReplicaSupervisor {
             &existing_uids,
             &self.coordinator,
         )?;
+        // Scaling a CPU-only deployment onto CUDA cannot reuse its CPU wheel.
+        let resolved_venv = if adapter_mode != "mock"
+            && is_llama_backend(base_launch_req.model_engine.as_deref(), base_launch_req.model_format.as_deref())
+            && plans.iter().any(|p| !p.gpu_indices.is_empty())
+        {
+            self.resolve_or_provision_model_venv(model_uid, &mut base_launch_req, &adapter_mode,
+                &self.stopping, false, assigned_cuda_devices(&plans)).await?
+        } else {
+            resolved_venv
+        };
         let new_gpus: Vec<String> = plans
             .iter()
             .flat_map(|p| p.gpu_indices.iter().cloned())
@@ -2236,7 +2264,7 @@ impl ReplicaSupervisor {
                         engine_config: rep_cfg,
                     };
                     match sup
-                        .resolve_or_provision_model_venv(&uid, &mut rep_req, &adapter_mode, &cancel_flag, exact_engine_override)
+                        .resolve_or_provision_model_venv(&uid, &mut rep_req, &adapter_mode, &cancel_flag, exact_engine_override, plan.cuda_visible_devices.as_deref())
                         .await
                     {
                         Ok(new_venv) => {
@@ -2512,6 +2540,19 @@ impl ReplicaSupervisor {
     }
 }
 
+fn assigned_cuda_devices(plans: &[ReplicaGpuPlan]) -> Option<&str> {
+    plans.iter().filter(|plan| !plan.gpu_indices.is_empty())
+        .find_map(|plan| plan.cuda_visible_devices.as_deref())
+}
+
+fn is_llama_backend(engine: Option<&str>, format: Option<&str>) -> bool {
+    match engine {
+        Some(name) if !name.is_empty() => name.eq_ignore_ascii_case("llama.cpp")
+            || name.eq_ignore_ascii_case("llama_cpp"),
+        _ => format.is_some_and(|f| f.eq_ignore_ascii_case("ggufv2")),
+    }
+}
+
 fn pick_latest_python_subdir(engine_dir: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(engine_dir).ok()?;
     let mut dirs: Vec<PathBuf> = entries
@@ -2552,6 +2593,27 @@ pub(super) async fn wait_until_cancelled(flag: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llama_gpu_backend_selection_honors_explicit_engine_and_mixed_plans() {
+        assert!(is_llama_backend(Some("LLAMA.CPP"), None));
+        assert!(is_llama_backend(Some("llama_cpp"), Some("ggufv2")));
+        assert!(is_llama_backend(None, Some("ggufv2")));
+        assert!(!is_llama_backend(Some("vLLM"), Some("ggufv2")));
+        assert!(!is_llama_backend(None, Some("pytorch")));
+
+        let plan = |gpu: bool| ReplicaGpuPlan {
+            replica_id: 0,
+            replica_model_uid: "demo-rep0".into(),
+            replica_uid: Default::default(),
+            gpu_indices: if gpu { vec!["0".into()] } else { vec![] },
+            cuda_visible_devices: Some(if gpu { "0" } else { "-1" }.into()),
+            model_engine: None,
+            engine_config: Default::default(),
+        };
+        assert_eq!(assigned_cuda_devices(&[plan(false)]), None);
+        assert_eq!(assigned_cuda_devices(&[plan(false), plan(true)]), Some("0"));
+    }
 
     #[tokio::test]
     async fn shutdown_cancels_launch_and_reload_and_rejects_new_reservations() {

@@ -294,6 +294,7 @@ fn parse_record(line: &[u8]) -> Option<Record> {
             "launch_engine_arguments",
             "launch_missing_dependency",
             "launch_llamacpp_dependency",
+            "launch_llamacpp_cuda",
             "launch_io_error",
             "launch_out_of_memory",
             "launch_runtime_error",

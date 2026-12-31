@@ -319,6 +319,7 @@ impl VenvProvisioner {
         writable_cache_dir: &Path,
         cancel_flag: &Arc<AtomicBool>,
         repair_abi: Option<&str>,
+        llama_gpu: Option<&str>,
     ) -> Result<ResolvedVenv, SupervisorError> {
         let base = self.resolve_base_python(repair_abi)?;
         let repair_dependencies = repair_abi.is_some();
@@ -359,11 +360,11 @@ impl VenvProvisioner {
             && target_dir.join("Scripts").join("python.exe").is_file()
         {
             let resolved = resolve_configured_venv(&target_dir, &self.abi_config)?;
-            if !repair_dependencies || self.existing_dependencies_compatible(&resolved).await? {
+            if (!repair_dependencies && llama_gpu.is_none()) || self.existing_dependencies_compatible(&resolved, llama_gpu).await? {
                 return Ok(resolved);
             }
             // The completed replacement may still be in use. Keep it intact.
-            return Err(dependency_setup_failed("launch_dependency_resolution"));
+            return Err(dependency_setup_failed(if llama_gpu.is_some() { "launch_llamacpp_cuda" } else { "launch_dependency_resolution" }));
         }
 
         let marker = installing_marker(&target_dir);
@@ -402,6 +403,7 @@ impl VenvProvisioner {
             "model_path": req.model_path,
             "target_dir": target_dir.to_string_lossy(),
             "plan_root": self.writable_virtualenv_dir,
+            "llama_cuda_devices": llama_gpu,
             "base_python": base.python_exe.to_string_lossy(),
             "uv_bin": uv_bin,
             "extra_packages": req.extra_kwargs.get("virtual_env_packages").cloned().unwrap_or(Value::Null),
@@ -485,7 +487,7 @@ impl VenvProvisioner {
             }
 
             let resolved = resolve_for_validation(&target_dir, &self.abi_config).inspect_err(|_| reap())?;
-            let compatible = self.existing_dependencies_compatible(&resolved).await.inspect_err(|_| reap())?;
+            let compatible = self.existing_dependencies_compatible(&resolved, llama_gpu).await.inspect_err(|_| reap())?;
             if cancel_flag.load(Ordering::SeqCst) {
                 reap();
                 return Err(SupervisorError::Cancelled(req.model_name.clone()));
@@ -502,7 +504,7 @@ impl VenvProvisioner {
             }
             if !compatible {
                 reap();
-                return Err(dependency_setup_failed("launch_dependency_resolution"));
+                return Err(dependency_setup_failed(if llama_gpu.is_some() { "launch_llamacpp_cuda" } else { "launch_dependency_resolution" }));
             }
             if repair_dependencies {
                 std::fs::write(target_dir.join(REPAIRED_VENV_READY), b"").map_err(|_| {
@@ -520,6 +522,7 @@ impl VenvProvisioner {
     pub(crate) async fn existing_dependencies_compatible(
         &self,
         venv: &ResolvedVenv,
+        llama_gpu: Option<&str>,
     ) -> Result<bool, SupervisorError> {
         let site_packages = venv.venv_root.join("Lib").join("site-packages");
         let has_dedicated_diffusers = std::fs::read_dir(site_packages).is_ok_and(|entries| {
@@ -527,7 +530,7 @@ impl VenvProvisioner {
                 entry.file_name().to_str().is_some_and(|name| name.starts_with("diffusers-") && name.ends_with(".dist-info"))
             })
         });
-        if !has_dedicated_diffusers {
+        if !has_dedicated_diffusers && llama_gpu.is_none() {
             return Ok(true);
         }
 
@@ -537,6 +540,9 @@ impl VenvProvisioner {
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if let Some(devices) = llama_gpu {
+            cmd.arg("--llama-cuda").env("CUDA_VISIBLE_DEVICES", devices);
+        }
         if let Ok(paths) = AbiBaseConfig::join_abi_paths(&venv.abi_base_paths) {
             cmd.env("XF_ABI_SITE_PACKAGES", paths);
         }
@@ -690,7 +696,7 @@ mod tests {
 
         let flag = Arc::new(AtomicBool::new(false));
         let err = prov
-            .provision_model_venv(&sample_req("new-model", Some("default")), tmp.path(), tmp.path(), &flag, None)
+            .provision_model_venv(&sample_req("new-model", Some("default")), tmp.path(), tmp.path(), &flag, None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, SupervisorError::BadRequest(_)));
@@ -734,7 +740,7 @@ print(json.dumps(dict(compatible=not json.loads(receipt.read_text())["reused"]))
         let mut req = sample_req("demo", Some("diffusers"));
         req.model_type = "image".into();
         let flag = Arc::new(AtomicBool::new(false));
-        let ready = prov.provision_model_venv(&req, root, root, &flag, None).await.unwrap();
+        let ready = prov.provision_model_venv(&req, root, root, &flag, None, None).await.unwrap();
         assert_eq!(std::fs::read_to_string(root.join("models/attempts")).unwrap(), "RF");
         let dir = ready.python_executable.parent().unwrap().parent().unwrap();
         assert!(is_selectable_venv(dir));
@@ -757,7 +763,7 @@ print(json.dumps(dict(compatible=not json.loads(receipt.read_text())["reused"]))
         let _owner = lock.lock().await;
         let flag = Arc::new(AtomicBool::new(false));
         let request = sample_req("test", Some("default"));
-        let waiting = prov.provision_model_venv(&request, tmp.path(), tmp.path(), &flag, None);
+        let waiting = prov.provision_model_venv(&request, tmp.path(), tmp.path(), &flag, None, None);
         let (result, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(1), waiting), async {
             tokio::time::sleep(Duration::from_millis(20)).await;
             flag.store(true, Ordering::SeqCst);
@@ -781,7 +787,7 @@ print(json.dumps(dict(compatible=not json.loads(receipt.read_text())["reused"]))
 
         let flag = Arc::new(AtomicBool::new(true));
         let err = prov
-            .provision_model_venv(&sample_req("new-model", Some("default")), tmp.path(), tmp.path(), &flag, None)
+            .provision_model_venv(&sample_req("new-model", Some("default")), tmp.path(), tmp.path(), &flag, None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, SupervisorError::Cancelled(_)));

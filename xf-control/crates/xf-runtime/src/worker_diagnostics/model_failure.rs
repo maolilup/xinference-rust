@@ -24,6 +24,7 @@ fn launch_diagnostic(code: &str) -> Option<(u16, &'static str)> {
         "launch_invalid_parameters" => (400, "The model runtime rejected a launch setting. Check the engine, model format, and advanced settings."),
         "launch_engine_arguments" => (500, "The engine could not accept the supplied launch arguments. Check the advanced settings and engine version."),
         "launch_missing_dependency" => (500, "The model engine could not import a dependency. Check the model's Python virtualenv and package versions."),
+        "launch_llamacpp_cuda" => (503, "xllamacpp cannot see the assigned CUDA device. Check the driver and GPU wheel source or explicitly select CPU."),
         "launch_llamacpp_dependency" => (500, "llama.cpp cannot load xllamacpp in the selected Python environment. Enable the model virtual environment, or provide a Python environment with a compatible xllamacpp installation."),
         "launch_io_error" => (500, "The model runtime could not access a required file. Check the model location, cache, and file permissions."),
         "launch_out_of_memory" => (503, "The model engine ran out of memory while loading the model."),
