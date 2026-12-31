@@ -15,7 +15,6 @@ import concurrent.futures
 import glob
 import logging
 import os
-import pprint
 import queue
 import time
 import uuid
@@ -32,12 +31,43 @@ from ....types import (
     CompletionChoice,
     CompletionChunk,
 )
-from ...utils import check_dependency_available
+from ....utils import dependency_import_guard
+from ..._llamacpp import configure_gpu_layers
+from ...utils import check_dependency_available, virtual_env_allows_missing_engine
 from ..core import LLM, chat_context_var, get_model_speculative_tokens_default
 from ..llm_family import LLMFamilyV2, LLMSpecV1
 from ..utils import ChatModelMixin, normalize_response_format
 
 logger = logging.getLogger(__name__)
+
+MINICPMV47_MIN_XLLAMACPP_VERSION = "2026.10.11870"
+
+
+def _minicpmv47_runtime_error(
+    model_family: LLMFamilyV2, *, allow_virtual_env: bool = False
+) -> Optional[str]:
+    if "MiniCPMV4_7ForConditionalGeneration" not in (
+        getattr(model_family, "architectures", None) or []
+    ):
+        return None
+    if allow_virtual_env and virtual_env_allows_missing_engine():
+        return None
+    try:
+        from xllamacpp import __version__ as installed
+    except (ImportError, OSError):
+        installed = None
+    if installed is not None:
+        try:
+            if version.parse(installed) >= version.parse(
+                MINICPMV47_MIN_XLLAMACPP_VERSION
+            ):
+                return None
+        except (version.InvalidVersion, TypeError):
+            pass
+    return (
+        f"MiniCPM-V-4.7 requires xllamacpp >= {MINICPMV47_MIN_XLLAMACPP_VERSION}; "
+        f"found {installed or 'not installed'}"
+    )
 
 
 def _owned_native_stream(
@@ -300,11 +330,12 @@ class XllamaCppModel(LLM, ChatModelMixin):
 
         try:
             from xllamacpp import common_speculative_type
-        except ImportError:
+        except ImportError as exc:
             raise ImportError(
                 "Speculative decoding needs a xllamacpp that knows the "
-                "`gemma4-assistant` architecture, xllamacpp>=2026.6.9713"
-            )
+                "`gemma4-assistant` architecture (xllamacpp>=2026.6.9713). "
+                f"Import failed: {type(exc).__name__}: {exc}"
+            ) from exc
         mtp = getattr(
             common_speculative_type, "COMMON_SPECULATIVE_TYPE_DRAFT_MTP", None
         )
@@ -366,6 +397,9 @@ class XllamaCppModel(LLM, ChatModelMixin):
     def match_json(
         cls, llm_family: LLMFamilyV2, llm_spec: LLMSpecV1, quantization: str
     ) -> Union[bool, Tuple[bool, str]]:
+        runtime_error = _minicpmv47_runtime_error(llm_family, allow_virtual_env=True)
+        if runtime_error:
+            return False, runtime_error
         if llm_spec.model_format not in ["ggufv2"]:
             return False, "llama.cpp engine only supports ggufv2 format"
         if (
@@ -375,17 +409,21 @@ class XllamaCppModel(LLM, ChatModelMixin):
             return False, "llama.cpp engine requires chat or generate ability"
         return True
 
-    def load(self):
-        try:
-            from xllamacpp import (
-                CommonParams,
-                Server,
-                __version__,
-                estimate_gpu_layers,
-                get_device_info,
-                ggml_backend_dev_type,
-            )
+    @classmethod
+    def validate_launch(cls, model_family: LLMFamilyV2) -> None:
+        """Reject incompatible runtimes before downloading checkpoints."""
+        runtime_error = _minicpmv47_runtime_error(model_family, allow_virtual_env=True)
+        if runtime_error:
+            raise ValueError(runtime_error)
 
+    def load(self):
+        with dependency_import_guard("xllamacpp"):
+            from xllamacpp import CommonParams, Server, __version__
+
+            # Loading must validate the installed runtime even in virtualenv mode.
+            runtime_error = _minicpmv47_runtime_error(self.model_family)
+            if runtime_error:
+                raise RuntimeError(runtime_error)
             try:
                 if version.parse(__version__) < version.parse("0.2.0"):
                     raise RuntimeError(
@@ -393,11 +431,6 @@ class XllamaCppModel(LLM, ChatModelMixin):
                     )
             except version.InvalidVersion:
                 pass  # If the version parse failed, we just skip the version check.
-        except ImportError:
-            error_message = "Failed to import module 'xllamacpp'"
-            installation_guide = ["Please make sure 'xllamacpp' is installed. "]
-
-            raise ImportError(f"{error_message}\n\n{''.join(installation_guide)}")
 
         reasoning_content = self._llamacpp_model_config.pop("reasoning_content")
         enable_thinking = self._llamacpp_model_config.pop("enable_thinking", True)
@@ -470,45 +503,7 @@ class XllamaCppModel(LLM, ChatModelMixin):
             n_threads = self._llamacpp_model_config.get("n_threads", os.cpu_count())
             params.cpuparams.n_threads = n_threads
             params.cpuparams_batch.n_threads = n_threads
-            if params.n_gpu_layers == -1:
-                # Number of layers to offload to GPU (-ngl). If -1, all layers are offloaded.
-                # 0x7FFFFFFF is INT32 max, will be auto set to all layers
-                params.n_gpu_layers = 0x7FFFFFFF
-                try:
-                    device_info = get_device_info()
-                    gpus = [
-                        info
-                        for info in device_info
-                        if info["type"]
-                        == ggml_backend_dev_type.GGML_BACKEND_DEVICE_TYPE_GPU
-                    ]
-                    if gpus:
-                        logger.info(
-                            "Try to estimate num gpu layers, n_ctx: %s, n_batch: %s, n_parallel: %s, gpus:\n%s",
-                            params.n_ctx,
-                            params.n_batch,
-                            params.n_parallel,
-                            pprint.pformat(gpus),
-                        )
-                        estimate = estimate_gpu_layers(
-                            gpus=gpus,
-                            model_path=model_path,
-                            projectors=[mmproj] if mmproj else [],
-                            context_length=params.n_ctx,
-                            batch_size=params.n_batch,
-                            num_parallel=params.n_parallel,
-                            kv_cache_type="",
-                        )
-                        logger.info("Estimate num gpu layers: %s", estimate)
-                        if estimate.tensor_split:
-                            for i in range(len(estimate.tensor_split)):
-                                params.tensor_split[i] = estimate.tensor_split[i]
-                        else:
-                            params.n_gpu_layers = estimate.layers
-                except Exception as e:
-                    logger.exception(
-                        "Estimate num gpu layers for llama.cpp backend failed: %s", e
-                    )
+            configure_gpu_layers(params, model_path, [mmproj] if mmproj else [])
 
             self._llm = Server(params)
             callback_workers = max(10, n_threads)

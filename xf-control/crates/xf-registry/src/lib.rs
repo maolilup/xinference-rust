@@ -1,6 +1,7 @@
 mod asset_specs;
 pub mod auto_register_llm;
 mod builtin_catalog;
+mod github_catalog;
 pub mod catalog_updater;
 mod catalog_validation;
 mod custom_storage;

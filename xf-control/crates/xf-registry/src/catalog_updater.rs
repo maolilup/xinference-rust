@@ -13,7 +13,6 @@ use crate::registry_facade::RegistryError;
 
 pub use crate::catalog_validation::validate_catalog_model_name;
 
-const DEFAULT_CATALOG_DOWNLOAD_URL: &str = "https://model.xinference.io/api/models/download";
 const CATALOG_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const CATALOG_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(windows)]
@@ -23,7 +22,7 @@ const CATALOG_REPLACE_MAX_RETRIES: u8 = 4;
 #[cfg(windows)]
 const ERROR_SHARING_VIOLATION: i32 = 32;
 
-pub fn resolve_catalog_download_url(override_url: Option<&str>) -> String {
+pub fn resolve_catalog_download_url(override_url: Option<&str>) -> Option<String> {
     override_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -34,7 +33,6 @@ pub fn resolve_catalog_download_url(override_url: Option<&str>) -> String {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or_else(|| DEFAULT_CATALOG_DOWNLOAD_URL.to_string())
 }
 
 pub async fn fetch_remote_catalog(
@@ -49,19 +47,18 @@ pub async fn fetch_remote_catalog(
         pairs.push(("model_name", name));
         pairs.push(("include_readme", "true"));
     }
-    let parsed_url = reqwest::Url::parse_with_params(base_url, &pairs)
-        .map_err(|e| RegistryError::UpstreamFetch(format!("Invalid catalog URL `{base_url}`: {e}")))?;
+    let parsed_url = reqwest::Url::parse_with_params(base_url, &pairs).map_err(|e| {
+        RegistryError::UpstreamFetch(format!("Invalid catalog URL `{base_url}`: {e}"))
+    })?;
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| RegistryError::UpstreamFetch(format!("Failed to build HTTP client: {e}")))?;
 
-    let resp = client
-        .get(parsed_url)
-        .send()
-        .await
-        .map_err(|e| RegistryError::UpstreamFetch(format!("Failed to update model catalog: {e}")))?;
+    let resp = client.get(parsed_url).send().await.map_err(|e| {
+        RegistryError::UpstreamFetch(format!("Failed to update model catalog: {e}"))
+    })?;
     if !resp.status().is_success() {
         return Err(RegistryError::UpstreamFetch(format!(
             "Model catalog server returned HTTP {}",
@@ -140,17 +137,7 @@ pub(crate) fn prepare_downloaded_catalog(
                 "Invalid stored model catalog".into(),
             ));
         }
-        let mut replacements = records.into_iter();
-        let mut merged = Vec::new();
-        for record in existing {
-            if record_name(&record) == Some(target_name) {
-                merged.extend(replacements.by_ref());
-            } else {
-                merged.push(record);
-            }
-        }
-        merged.extend(replacements);
-        merged
+        merge_records(existing, records, target_name)
     } else {
         records
     };
@@ -160,7 +147,7 @@ pub(crate) fn prepare_downloaded_catalog(
 
 pub(crate) fn stage_downloaded_catalog(
     target_path: &Path,
-    records: &[Value],
+    records: &impl serde::Serialize,
 ) -> Result<TempPath, RegistryError> {
     let mut builder = Builder::new();
     builder.prefix(".catalog-").suffix(".json");
@@ -172,7 +159,9 @@ pub(crate) fn stage_downloaded_catalog(
     let mut temporary = builder.tempfile_in(catalog_parent(target_path))?;
     serde_json::to_writer_pretty(temporary.as_file_mut(), records)?;
     match fs::metadata(target_path) {
-        Ok(metadata) => temporary.as_file().set_permissions(metadata.permissions())?,
+        Ok(metadata) => temporary
+            .as_file()
+            .set_permissions(metadata.permissions())?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
@@ -203,7 +192,9 @@ pub(crate) fn replace_downloaded_catalog(
         }
         temporary
     };
-    temporary.persist(target_path).map_err(|error| error.error.into())
+    temporary
+        .persist(target_path)
+        .map_err(|error| error.error.into())
 }
 
 fn catalog_parent(target_path: &Path) -> &Path {
@@ -211,4 +202,22 @@ fn catalog_parent(target_path: &Path) -> &Path {
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
+}
+
+pub(crate) fn merge_records(
+    existing: Vec<Value>,
+    records: Vec<Value>,
+    target_name: &str,
+) -> Vec<Value> {
+    let mut replacements = records.into_iter();
+    let mut merged = Vec::new();
+    for record in existing {
+        if record_name(&record) == Some(target_name) {
+            merged.extend(replacements.by_ref());
+        } else {
+            merged.push(record);
+        }
+    }
+    merged.extend(replacements);
+    merged
 }

@@ -128,6 +128,27 @@ async def test_common_session(runtime, task):
     assert runtime.describe()["pid"] == os.getpid()
 
 
+@pytest.mark.parametrize("extra_bytes", [0, 1])
+async def test_media_frame_size_boundary(runtime, extra_bytes):
+    size = runtime.limits.max_frame_bytes + extra_bytes
+    async with aiohttp.ClientSession() as client:
+        ws = await connect(client, runtime)
+        assert (await ws.receive_json(timeout=2))["event"] == "session.started"
+        await ws.send_bytes(b"\x00" * size)
+        message = await ws.receive(timeout=2)
+        if extra_bytes == 0:
+            assert message.type == aiohttp.WSMsgType.TEXT
+            assert message.json()["data"] == {"received_bytes": size}
+            await ws.send_json({"event": "input.end"})
+            assert (await ws.receive_json(timeout=2))["data"]["done"]
+            assert (await ws.receive_json(timeout=2))["reason"] == "completed"
+        else:
+            assert message.type == aiohttp.WSMsgType.CLOSE
+            assert ws.close_code == 1009
+        await ws.close()
+    await wait_empty(runtime)
+
+
 async def test_internal_auth_replay_and_generation(runtime):
     async with aiohttp.ClientSession() as client:
         for headers in ({}, {"Authorization": "Bearer invalid"}):
@@ -184,6 +205,22 @@ async def test_capacity_cancel_disconnect_and_draining(runtime):
         with pytest.raises(RealtimeError):
             runtime.issue_ticket("u", "binary.echo")
     assert all(session._closed for session in runtime.model.sessions)
+
+
+async def test_reserved_realtime_ticket_owns_capacity_until_connected(runtime):
+    ticket = runtime.issue_ticket("u", "binary.echo", reserve=True)
+    assert runtime.pending_admissions == 1
+    with pytest.raises(RealtimeError) as error:
+        runtime.issue_ticket("u", "binary.echo", reserve=True)
+    assert error.value.code == "capacity_exceeded"
+    async with aiohttp.ClientSession() as client:
+        ws = await connect(client, runtime, descriptor=ticket)
+        assert (await ws.receive_json())["event"] == "session.started"
+        assert runtime.pending_admissions == 0
+        assert runtime.active_count == 1
+        await ws.close()
+        await wait_empty(runtime)
+    assert runtime.issue_ticket("u", "binary.echo", reserve=True)
 
 
 @pytest.mark.parametrize(

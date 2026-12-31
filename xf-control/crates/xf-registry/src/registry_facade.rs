@@ -51,6 +51,7 @@ pub struct CatalogStats {
 pub struct RegistryFacade {
     register_roots: Vec<PathBuf>,
     catalog_download_url: RwLock<Option<String>>,
+    catalog_refresh: tokio::sync::Mutex<()>,
     builtin_catalog: Arc<BuiltinCatalog>,
     custom_entries: RwLock<Vec<CatalogEntry>>,
     custom_storage: CustomModelStorage,
@@ -104,6 +105,7 @@ impl RegistryFacade {
         Ok(Self {
             register_roots,
             catalog_download_url: RwLock::new(None),
+            catalog_refresh: tokio::sync::Mutex::new(()),
             builtin_catalog: Arc::new(builtin_catalog),
             custom_entries: RwLock::new(custom_entries),
             custom_storage,
@@ -144,13 +146,24 @@ impl RegistryFacade {
         mt: ModelType,
         model_name: Option<&str>,
     ) -> Result<(), RegistryError> {
+        // Serialize revision selection and publication, including the network fetch.
+        // Otherwise a slow older snapshot can replace a more recent one.
+        let _refresh = self.catalog_refresh.lock().await;
         let base_url = resolve_catalog_download_url(
             self.catalog_download_url.read().unwrap().as_deref(),
         );
-        let data = fetch_remote_catalog(&base_url, mt, model_name).await?;
         let builtin_catalog = Arc::clone(&self.builtin_catalog);
         let model_name = model_name.map(str::to_owned);
-        tokio::task::spawn_blocking(move || builtin_catalog.publish(mt, data, model_name.as_deref()))
+        if let Some(url) = base_url {
+            let data = fetch_remote_catalog(&url, mt, model_name.as_deref()).await?;
+            return tokio::task::spawn_blocking(move || {
+                builtin_catalog.publish(mt, data, model_name.as_deref())
+            })
+            .await
+            .map_err(std::io::Error::other)?;
+        }
+        let snapshot = crate::github_catalog::fetch(mt, model_name).await?;
+        tokio::task::spawn_blocking(move || builtin_catalog.publish_github(mt, snapshot))
             .await
             .map_err(std::io::Error::other)?
     }

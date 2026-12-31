@@ -58,6 +58,7 @@ from ..constants import (
     XINFERENCE_HUB_DETECT_TIMEOUT,
 )
 from ..device_utils import get_available_device, is_device_available
+from ..utils import dependency_import_guard
 from .core import CacheableModelSpec
 from .oci_utils import SCHEME as OCI_SCHEME
 from .oci_utils import resolve_oci_model
@@ -105,9 +106,8 @@ def _normalize_match_result(
     return False, str(result), default_type, None
 
 
-# Effective virtualenv flag for the current engine-discovery call. The
-# discovery entry point (get_engine_params_by_name_with_virtual_env) sets this
-# to the *request-level* flag so that match_json can honor an explicit
+# Effective virtualenv flag for engine discovery and launch preflight. Entry
+# points publish the request-level flag so match_json can honor an explicit
 # enable_virtual_env=False even when the process-global default is true. When
 # unset (e.g. direct match_json calls outside discovery) it is None and callers
 # fall back to the global constant.
@@ -123,8 +123,8 @@ def virtual_env_allows_missing_engine() -> bool:
     demand, so engine listing must not depend on the library (or a specific
     already-installed version) being present locally.
 
-    Uses the effective request-level flag published by the discovery path
-    (virtualenv_discovery_var) when available, so an explicit
+    Uses the effective request-level flag published by discovery or launch
+    preflight (virtualenv_discovery_var) when available, so an explicit
     enable_virtual_env=False stays strict; otherwise falls back to the
     process-global default. Read lazily so the flag can be toggled at runtime.
     """
@@ -308,13 +308,14 @@ def _build_engine_params_from_specs_by_quantization(
     return engine_param_list
 
 
-def _annotate_draft_support(
+def _annotate_engine_capabilities(
     params: List[Dict[str, Any]],
     engine_classes: List[Type[Any]],
     family: Optional[Any] = None,
     specs: Optional[List[Any]] = None,
+    class_field: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Publish whether an engine can run a drafter, for rebuilt param lists.
+    """Publish adapter capabilities for rebuilt engine parameter lists.
 
     The virtualenv-aware discovery path rebuilds entries from specs rather than
     from the engine registry, so the model class is not attached to them the way
@@ -337,6 +338,11 @@ def _annotate_draft_support(
             if getattr(spec, "model_format", None) == param.get("model_format")
             and getattr(spec, "model_size_in_billions", None)
             == param.get("model_size_in_billions")
+            and (
+                class_field != "rerank_class"
+                or (getattr(spec, "quantization", None) or "none")
+                == param.get("quantization")
+            )
         ]
         claimed: List[Type[Any]] = []
         for spec in matching_specs:
@@ -357,6 +363,12 @@ def _annotate_draft_support(
         param["support_draft_model"] = any(
             bool(getattr(cls, "support_draft_model", False)) for cls in considered
         )
+        if (
+            class_field == "rerank_class"
+            and claimed
+            and _adapter_supports_replica_autoscaling(claimed[0])
+        ):
+            param["replica_autoscaling"] = True
     return params
 
 
@@ -368,6 +380,7 @@ def _force_virtualenv_engine_params(
     available_params: Dict[str, List[Dict[str, Any]]],
     enable_virtual_env: bool,
     param_builder: Optional[Callable[[Any, List[Any]], List[Dict[str, Any]]]] = None,
+    class_field: Optional[str] = None,
 ) -> Dict[str, bool]:
     """
     Populate engine params for models with virtualenv markers.
@@ -464,11 +477,12 @@ def _force_virtualenv_engine_params(
                 continue
 
             selected_specs = matched_specs
-            engine_param_list = _annotate_draft_support(
+            engine_param_list = _annotate_engine_capabilities(
                 param_builder(family, selected_specs),
                 engine_classes,
                 family,
                 selected_specs,
+                class_field,
             )
             engine_params[engine_name] = engine_param_list
             available_params[engine_name] = engine_param_list
@@ -477,6 +491,7 @@ def _force_virtualenv_engine_params(
 
         has_match = False
         matched_specs = []
+        mismatch_reason: Optional[str] = None
         for spec in specs:
             quantization = getattr(spec, "quantization", None) or "none"
             for cls in engine_classes:
@@ -487,7 +502,7 @@ def _force_virtualenv_engine_params(
                     match_res = match_func(family, spec, quantization)
                 except Exception:
                     match_res = False
-                is_match, _, _, _ = _normalize_match_result(
+                is_match, reason, _, _ = _normalize_match_result(
                     match_res,
                     f"Engine {engine_name} is not compatible with current model or environment",
                     "model_compatibility",
@@ -496,20 +511,28 @@ def _force_virtualenv_engine_params(
                     has_match = True
                     matched_specs.append(spec)
                     break
+                if match_res is not False and match_res is not None:
+                    mismatch_reason = reason or mismatch_reason
             if has_match:
                 continue
 
         match_status[engine_name] = has_match
+        if not has_match and mismatch_reason:
+            # Keep explicit compatibility errors instead of a generic override.
+            engine_params[engine_name] = mismatch_reason
+            available_params.pop(engine_name, None)
+            continue
         if engine_name in available_params and isinstance(
             engine_params.get(engine_name), list
         ):
             continue
         selected_specs = matched_specs or specs
-        engine_param_list = _annotate_draft_support(
+        engine_param_list = _annotate_engine_capabilities(
             param_builder(family, selected_specs),
             engine_classes,
             family,
             selected_specs,
+            class_field,
         )
         if engine_param_list:
             engine_params[engine_name] = engine_param_list
@@ -545,7 +568,7 @@ def _drop_unavailable_marker_engines(
         for engine_class in engine_classes:
             lib_ok, _, _, _ = _normalize_match_result(
                 engine_class.check_lib(),
-                f"Engine {engine_name} library is not installed",
+                f"Engine {engine_name} library could not be loaded",
                 "dependency_missing",
             )
             if not lib_ok:
@@ -607,19 +630,23 @@ def _apply_virtualenv_engine_overrides(
             continue
 
         lib_ok = False
+        lib_reason = None
         for engine_class in supported_engines[engine_name]:
             check_lib = getattr(engine_class, "check_lib", None)
             result = check_lib() if callable(check_lib) else True
-            lib_ok, _, _, _ = _normalize_match_result(
+            lib_ok, reason, _, _ = _normalize_match_result(
                 result,
-                f"Engine {engine_name} library is not installed",
+                f"Engine {engine_name} library could not be loaded",
                 "dependency_missing",
             )
             if lib_ok:
                 break
+            lib_reason = lib_reason or reason
 
         require_virtualenv = not lib_ok or not match_status.get(engine_name, True)
-        reason = f"Engine {engine_name} is not installed in the current environment; enable virtualenv to use it."
+        reason = f"Engine {engine_name} is unavailable in the current environment."
+        if not lib_ok and lib_reason:
+            reason = f"{reason} {lib_reason}"
         if enable_virtual_env and engine_name.lower() in engine_markers:
             if require_virtualenv:
                 for param in engine_params[engine_name]:
@@ -1324,12 +1351,8 @@ def cache_from_uri(model_spec: CacheableModelSpec) -> str:
 
 
 def select_device(device):
-    try:
+    with dependency_import_guard("torch"):
         import torch  # noqa: F401
-    except ImportError:
-        raise ImportError(
-            f"Failed to import module 'torch'. Please make sure 'torch' is installed.\n\n"
-        )
 
     if device == "auto":
         return get_available_device()
@@ -1795,6 +1818,14 @@ class CancellableDownloader:
             logger.debug(f"Error during CancellableDownloader cleanup: {e}")
 
 
+def _adapter_supports_replica_autoscaling(model_class: Type[Any]) -> bool:
+    return vars(model_class).get("replica_autoscaling") in (
+        "batch",
+        "native",
+        "serialized",
+    )
+
+
 def _clean_engine_param(param: Dict[str, Any], class_field: str) -> Dict[str, Any]:
     """Drop the model class from an engine entry, keeping what callers need.
 
@@ -1807,6 +1838,13 @@ def _clean_engine_param(param: Dict[str, Any], class_field: str) -> Dict[str, An
     support_draft_model = getattr(param.get(class_field), "support_draft_model", None)
     if support_draft_model is not None:
         cleaned["support_draft_model"] = bool(support_draft_model)
+    model_class = param.get(class_field)
+    if (
+        class_field in ("audio_class", "image_class", "video_class", "rerank_class")
+        and model_class
+        and _adapter_supports_replica_autoscaling(model_class)
+    ):
+        cleaned["replica_autoscaling"] = True
     return cleaned
 
 
@@ -1882,7 +1920,7 @@ def _get_engine_params_by_name(
                 try:
                     lib_ok, lib_reason, lib_type, lib_details = _normalize_match_result(
                         engine_class.check_lib(),
-                        f"Engine {engine_name} library is not installed",
+                        f"Engine {engine_name} library could not be loaded",
                         "dependency_missing",
                     )
                     if not lib_ok:
@@ -1985,7 +2023,7 @@ def _get_engine_params_by_name(
                         lib_ok, lib_reason, lib_type, lib_details = (
                             _normalize_match_result(
                                 check_lib() if callable(check_lib) else True,
-                                f"Engine {engine_name} library is not installed",
+                                f"Engine {engine_name} library could not be loaded",
                                 "dependency_missing",
                             )
                         )
@@ -2088,7 +2126,7 @@ def _get_engine_params_by_name(
                         lib_ok, lib_reason, lib_type, lib_details = (
                             _normalize_match_result(
                                 check_lib() if callable(check_lib) else True,
-                                f"Engine {engine_name} library is not installed",
+                                f"Engine {engine_name} library could not be loaded",
                                 "dependency_missing",
                             )
                         )
@@ -2420,7 +2458,7 @@ def _get_engine_params_by_name_with_virtual_env(
                 try:
                     lib_ok, lib_reason, lib_type, lib_details = _normalize_match_result(
                         engine_class.check_lib(),
-                        f"Engine {engine_name} library is not installed",
+                        f"Engine {engine_name} library could not be loaded",
                         "dependency_missing",
                     )
                     if not lib_ok:
@@ -2524,7 +2562,7 @@ def _get_engine_params_by_name_with_virtual_env(
                         lib_ok, lib_reason, lib_type, lib_details = (
                             _normalize_match_result(
                                 check_lib() if callable(check_lib) else True,
-                                f"Engine {engine_name} library is not installed",
+                                f"Engine {engine_name} library could not be loaded",
                                 "dependency_missing",
                             )
                         )
@@ -2628,7 +2666,7 @@ def _get_engine_params_by_name_with_virtual_env(
                         lib_ok, lib_reason, lib_type, lib_details = (
                             _normalize_match_result(
                                 check_lib() if callable(check_lib) else True,
-                                f"Engine {engine_name} library is not installed",
+                                f"Engine {engine_name} library could not be loaded",
                                 "dependency_missing",
                             )
                         )
@@ -2637,6 +2675,11 @@ def _get_engine_params_by_name_with_virtual_env(
                                 enable_virtual_env
                                 and engine_name.lower() in engine_markers
                             ):
+                                # Other classes for this engine may have weaker
+                                # requirements. Keep the matched model's reason.
+                                for param in engine_data:
+                                    param["virtualenv_required"] = True
+                                    param["virtualenv_reason"] = lib_reason
                                 break
                             _append_unavailable_engine(
                                 engine_name, lib_reason, lib_type, lib_details
@@ -2767,6 +2810,7 @@ def _get_engine_params_by_name_with_virtual_env(
             available_params,
             enable_virtual_env,
             param_builder=_build_engine_params_from_specs_by_quantization,
+            class_field="rerank_class",
         )
         _apply_virtualenv_engine_overrides(
             engine_params,
@@ -3220,43 +3264,100 @@ def load_downloaded_models_to_dict(
         )
 
 
+def load_github_models(
+    model_type: str,
+    load_model_family_func: Callable[..., None],
+) -> Tuple[bool, Any]:
+    from ..core.model_catalog import github_catalog_path, read_github_catalog
+
+    complete, records = read_github_catalog(github_catalog_path(model_type))
+    if model_type == "llm":
+        families: Any = []
+        load_model_family_func(records, families, register_metadata=False)
+    else:
+        families = {}
+        load_model_family_func(records, families)
+    return complete, families
+
+
+def apply_github_catalog(
+    current: Dict[str, List[Any]],
+    downloaded: Dict[str, List[Any]],
+    bundled: Dict[str, List[Any]],
+    *,
+    complete: bool,
+    family_key: Optional[Callable[[Any], str]] = None,
+) -> Dict[str, List[Any]]:
+    """Apply the GitHub snapshot without elevating downloaded model provenance."""
+    active = {} if complete else current.copy()
+    if not complete and family_key is not None:
+        refreshed_families = {
+            family_key(model) for models in downloaded.values() for model in models
+        }
+        for name, models in current.items():
+            remaining = [
+                model for model in models if family_key(model) not in refreshed_families
+            ]
+            if remaining:
+                active[name] = remaining
+            else:
+                del active[name]
+
+    for name, models in downloaded.items():
+        bundled_by_value = {
+            family_identity_key(model): model for model in bundled.get(name, [])
+        }
+        for model in models:
+            model.is_builtin = False
+        active[name] = [
+            bundled_by_value.get(family_identity_key(model), model) for model in models
+        ]
+    return active
+
+
+def model_catalog_priority(model: Any, *, bundled: bool) -> float:
+    """Rank catalog entries, preferring bundled entries with no comparable date."""
+    timestamp = getattr(model, "updated_at", None)
+    if type(timestamp) is int and timestamp >= 0:
+        return timestamp
+    return math.inf if bundled else -math.inf
+
+
 def merge_models_by_timestamp(
     built_in_models: Dict[str, List[Any]],
     user_models: Dict[str, List[Any]],
     model_identity_func: Optional[Callable[[Any], Any]] = None,
 ) -> Dict[str, List[Any]]:
-    """Merge built-in and user models, keeping the latest version based on updated_at.
+    """Merge bundled and downloaded models using optional updated_at timestamps.
 
     Args:
         built_in_models: Dictionary of built-in models
-        user_models: Dictionary of user-defined models
+        user_models: Dictionary of downloaded models
         model_identity_func: Optional function that distinguishes independently
             versioned variants under the same model name.
 
     Returns:
-        Merged dictionary with latest models based on updated_at timestamp
+        Merged dictionary with the newest comparable entries and bundled
+        entries preferred when there is no comparable timestamp.
     """
     if model_identity_func is not None:
         merged_models: Dict[str, List[Any]] = {}
         model_names = dict.fromkeys([*built_in_models, *user_models])
         for model_name in model_names:
-            models_by_identity: Dict[Any, List[Any]] = {}
-            for model in [
-                *built_in_models.get(model_name, []),
-                *user_models.get(model_name, []),
-            ]:
-                models_by_identity.setdefault(model_identity_func(model), []).append(
-                    model
-                )
+            models_by_identity: Dict[Any, List[Tuple[float, Any]]] = {}
+            for catalog, bundled in ((built_in_models, True), (user_models, False)):
+                for model in catalog.get(model_name, []):
+                    models_by_identity.setdefault(
+                        model_identity_func(model), []
+                    ).append((model_catalog_priority(model, bundled=bundled), model))
 
             merged_models[model_name] = []
             for models in models_by_identity.values():
                 # Variants with the same identity are interchangeable. Keep one
                 # newest entry; because built-ins are ordered first, an equal-
                 # timestamp downloaded copy does not create a duplicate.
-                merged_models[model_name].append(
-                    max(models, key=lambda model: model.updated_at)
-                )
+                _, model = max(models, key=lambda candidate: candidate[0])
+                merged_models[model_name].append(model)
         return merged_models
 
     merged_models = {}
@@ -3275,11 +3376,14 @@ def merge_models_by_timestamp(
             built_in_list = merged_models[model_name]
 
             # Create a mapping of updated_at to model for comparison
-            all_models = []
-
-            # Add built-in models
-            for model in built_in_list:
-                all_models.append((model.updated_at, model))
+            all_models = [
+                (model_catalog_priority(model, bundled=True), model)
+                for model in built_in_list
+            ]
+            # A bundled family without a comparable date takes precedence as
+            # a whole, including variants that do have a date.
+            if any(priority == math.inf for priority, _ in all_models):
+                continue
 
             # Add user models, skipping any value-identical to a model already
             # present. install_models_with_merge reruns on every runtime refresh
@@ -3292,7 +3396,7 @@ def merge_models_by_timestamp(
                 if key in existing_keys:
                     continue
                 existing_keys.add(key)
-                all_models.append((model.updated_at, model))
+                all_models.append((model_catalog_priority(model, bundled=False), model))
 
             # Sort by updated_at (newest first) and keep the latest
             all_models.sort(key=lambda x: x[0], reverse=True)
@@ -3319,6 +3423,7 @@ def install_models_with_merge(
     load_model_family_func,
     model_identity_func: Optional[Callable[[Any], Any]] = None,
     model_normalize_func: Optional[Callable[[Any, Dict[str, List[Any]]], None]] = None,
+    github_family_key: Optional[Callable[[Any], str]] = None,
 ) -> None:
     """Install models with intelligent merging based on timestamps.
 
@@ -3333,6 +3438,8 @@ def install_models_with_merge(
             versioned variants under the same model name.
         model_normalize_func: Optional function that upgrades downloaded model
             metadata before identity and timestamp comparison.
+        github_family_key: Replacement key for GitHub records that expand into
+            multiple model names.
     """
     import os.path
 
@@ -3356,8 +3463,11 @@ def install_models_with_merge(
         for _family in _specs:
             _family.is_builtin = True
 
-    # Then load user-defined models and merge with built-in models
-    if has_downloaded_models_func():
+    complete, github_models = load_github_models(
+        user_model_type, load_model_family_func
+    )
+    merged_models = freshly_loaded_builtins
+    if not complete and has_downloaded_models_func():
         user_models: Dict[str, Any] = {}
         load_downloaded_models_to_dict(
             user_models, user_model_type, user_json_filename, load_model_family_func
@@ -3373,12 +3483,16 @@ def install_models_with_merge(
             freshly_loaded_builtins, user_models, model_identity_func
         )
 
-        # Update the dictionary with merged results
-        built_in_dict.clear()
-        built_in_dict.update(merged_models)
-    else:
-        built_in_dict.clear()
-        built_in_dict.update(freshly_loaded_builtins)
+    if complete or github_models:
+        merged_models = apply_github_catalog(
+            merged_models,
+            github_models,
+            freshly_loaded_builtins,
+            complete=complete,
+            family_key=github_family_key,
+        )
+    built_in_dict.clear()
+    built_in_dict.update(merged_models)
 
 
 def allow_trust_remote_code(model_family) -> bool:

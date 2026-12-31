@@ -22,6 +22,8 @@ import uuid
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from ....types import LoRA
+from ....utils import dependency_import_guard
+from ...lightning import resolve_request_lightning
 from ..utils import handle_image_result, resolve_image_seed_list
 
 if TYPE_CHECKING:
@@ -37,6 +39,8 @@ SGLANG_SUPPORTED_IMAGE_MODELS = (
     "Krea-2-Turbo",
     "Qwen-Image",
     "Qwen-Image-2512",
+    "Qwen-Image-2.1",
+    "Qwen-Image-2.1-Turbo",
     "Z-Image",
     "Z-Image-Turbo",
     "FLUX.1-dev",
@@ -124,13 +128,39 @@ class SGLangDiffusionModel:
     def model_ability(self):
         return self._abilities
 
+    def validate_serialized_replica_admission(self) -> None:
+        if self._kwargs.get("scheduler_rpc_timeout") is not None:
+            raise ValueError(
+                "SGLang replica autoscaling requires scheduler_rpc_timeout=None. "
+                "The scheduler can keep generating after the client times out."
+            )
+        # DiffGenerator waits for the generation to finish. With the default
+        # singleton scheduler, sending additional requests would hide them in
+        # the transport queue. Keep them at the actor where they can move.
+        if (
+            int(self._kwargs.get("batching_max_size") or 1) > 1
+            or self._kwargs.get("disagg_mode")
+            or str(self._kwargs.get("disagg_role") or "monolithic") != "monolithic"
+            or int(self._kwargs.get("dp_size") or 1) > 1
+        ):
+            raise ValueError(
+                "SGLang replica autoscaling requires a monolithic singleton scheduler. "
+                "This configuration uses native concurrency without observable load."
+            )
+
     def load(self):
         from importlib.metadata import version
 
         from packaging.version import Version
 
-        if Version(version("sglang")) < Version("0.5.20"):
+        current_version = Version(version("sglang"))
+        if current_version < Version("0.5.20"):
             raise ImportError("Concurrent diffusion requires sglang[diffusion]>=0.5.20")
+        if self._model_spec.model_name in (
+            "Qwen-Image-2.1",
+            "Qwen-Image-2.1-Turbo",
+        ) and current_version < Version("0.5.21"):
+            raise ImportError("Qwen-Image-2.1 requires sglang[diffusion]>=0.5.21")
         # sglang JIT-compiles kernels at runtime via the ninja binary, which
         # the ninja wheel installs into the interpreter's bin directory; that
         # directory is not on PATH when the model subprocess is spawned with
@@ -138,16 +168,11 @@ class SGLangDiffusionModel:
         bin_dir = os.path.dirname(sys.executable)
         if bin_dir not in os.environ.get("PATH", "").split(os.pathsep):
             os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
-        try:
+        with dependency_import_guard(
+            "sglang", install_hint="Install with `pip install 'sglang[diffusion]'`."
+        ):
             from sglang.multimodal_gen import DiffGenerator
             from sglang.multimodal_gen.runtime.server_args import ServerArgs
-        except ImportError:
-            error_message = "Failed to import module 'sglang.multimodal_gen'"
-            installation_guide = [
-                "Please make sure 'sglang' with diffusion support is installed. ",
-                "You can install it by `pip install 'sglang[diffusion]'`\n",
-            ]
-            raise ImportError(f"{error_message}\n\n{''.join(installation_guide)}")
 
         engine_kwargs = _filter_kwargs_by_dataclass_fields(
             self._kwargs, ServerArgs, "server args"
@@ -180,6 +205,7 @@ class SGLangDiffusionModel:
         height: int,
         generate_config: Dict[str, Any],
     ) -> Dict[str, Any]:
+        resolve_request_lightning(generate_config.pop("use_lightning", None), False)
         from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 
         seed = generate_config.pop("seed", None)

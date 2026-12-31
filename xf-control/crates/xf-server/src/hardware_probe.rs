@@ -127,7 +127,16 @@ pub fn format_cluster_info(
             .sum::<f64>()
             / gpu_count as f64
     });
+    let devices: Vec<_> = hw.gpus.iter().map(|gpu| json!({
+        "index": gpu.index.to_string(),
+        "name": gpu.name,
+        "utilization": gpu.gpu_util_percent,
+        "memory_used": gpu.mem_used_bytes,
+        "memory_total": gpu.mem_total_bytes,
+        "memory_available": gpu.mem_free_bytes,
+    })).collect();
     worker.extend([
+        ("gpus".into(), Value::Array(devices)),
         ("node_type".into(), json!("Worker")),
         ("gpu_count".into(), json!(gpu_count)),
         ("gpu_vram_total".into(), json!(vram_total)),
@@ -224,6 +233,12 @@ mod tests {
                 {"node_type": "Worker", "ip_address": address, "cpu_count": 8, "cpu_available": 6.0,
                  "mem_total": 20_000, "mem_used": 10_000, "mem_available": 12_000, "gpu_count": 2,
                  "gpu_vram_total": 2_097_152_000_u64, "gpu_vram_available": 1_572_864_000_u64,
+                 "gpus": [
+                    {"index":"0", "name":"GPU-0", "utilization":50, "memory_used":262144000,
+                     "memory_total":1048576000, "memory_available":786432000},
+                    {"index":"1", "name":"GPU-1", "utilization":75, "memory_used":262144000,
+                     "memory_total":1048576000, "memory_available":786432000}
+                 ],
                  "gpu_utilization": 62.5, "software_version": "4.2.1"},
             ])
         );

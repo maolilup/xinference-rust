@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import inspect
 import json
 import logging
 import os
@@ -36,6 +37,7 @@ from ....types import (
     PytorchGenerateConfig,
     PytorchModelConfig,
 )
+from ....utils import dependency_import_guard
 from ...scheduler.request import InferenceRequest
 from ...utils import check_dependency_available, select_device
 from ..core import LLM, chat_context_var
@@ -223,15 +225,8 @@ class PytorchModel(LLM):
         ]
 
     def _load_model(self, **kwargs):
-        try:
+        with dependency_import_guard("transformers"):
             from transformers import AutoModelForCausalLM, AutoTokenizer
-        except ImportError:
-            error_message = "Failed to import module 'transformers'"
-            installation_guide = [
-                "Please make sure 'transformers' is installed. ",
-                "You can install it by `pip install transformers`\n",
-            ]
-            raise ImportError(f"{error_message}\n\n{''.join(installation_guide)}")
 
         tokenizer = AutoTokenizer.from_pretrained(
             self.model_path,
@@ -249,12 +244,8 @@ class PytorchModel(LLM):
 
     def _apply_lora(self):
         if self._peft_model is not None:
-            try:
+            with dependency_import_guard("peft"):
                 from peft import PeftModel
-            except ImportError:
-                raise ImportError(
-                    f"Failed to import 'PeftModel' from 'peft'. Please make sure 'peft' is installed.\n\n"
-                )
 
             for i, peft_model in enumerate(self._peft_model):
                 if i == 0:
@@ -312,7 +303,8 @@ class PytorchModel(LLM):
             from transformers import FPQuantConfig
         except ImportError as exc:
             raise ImportError(
-                "FP4 quantization requires `transformers` with FPQuantConfig support."
+                "FP4 quantization requires `transformers` with FPQuantConfig support. "
+                f"Import failed: {type(exc).__name__}: {exc}"
             ) from exc
 
         if isinstance(quantization_config, FPQuantConfig):
@@ -457,6 +449,17 @@ class PytorchModel(LLM):
 
         # For regular PytorchModel (non-multimodal), enable batching by default
         max_num_seqs = self._pytorch_model_config.get("max_num_seqs", 16)
+        if max_num_seqs == 1:
+            # Batch-only text models still need the scheduler with a single slot.
+            if type(self)._direct_generate is not PytorchModel._direct_generate:
+                return False
+            if isinstance(self, PytorchChatModel):
+                # Synchronous chat overrides already implement direct execution.
+                return (
+                    inspect.iscoroutinefunction(self.chat)
+                    and type(self)._direct_chat is PytorchChatModel._direct_chat
+                )
+            return True
         return max_num_seqs > 1
 
     async def _ensure_scheduler_started(self):
@@ -1253,7 +1256,19 @@ class PytorchChatModel(PytorchModel, ChatModelMixin):
                     req.completion = results
                     continue
 
-                if req.stream:
-                    self.handle_chat_result_streaming(req)
-                else:
-                    self.handle_chat_result_non_streaming(req)
+                # Batch prefill leaves the last request's chat-template context
+                # set, so format each request with its own (reasoning parsers
+                # read enable_thinking and thinking_budget from it).
+                token = chat_context_var.set(
+                    self._get_chat_template_kwargs_from_generate_config(
+                        req.generate_config, self.reasoning_parser
+                    )
+                    or {}
+                )
+                try:
+                    if req.stream:
+                        self.handle_chat_result_streaming(req)
+                    else:
+                        self.handle_chat_result_non_streaming(req)
+                finally:
+                    chat_context_var.reset(token)

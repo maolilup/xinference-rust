@@ -17,12 +17,17 @@ import json
 import logging
 import os
 import uuid
+from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
+from ....core.replica_load import EngineLoad
 from ....device_utils import is_vacc_available
 from ....types import Embedding, EmbeddingData, EmbeddingUsage
+from ....utils import dependency_import_guard, dependency_import_message
 from ...batch import BatchMixin
+from ...llm.context_length import ContextLengthExceeded, classify_vllm_context_error
 from ...utils import check_dependency_available
+from ...vllm_load import VLLMPoolingLoad
 from ..core import EmbeddingModel, EmbeddingModelFamilyV2, EmbeddingSpecV1
 from ..embeddinggemma2 import MATRYOSHKA_DIMENSIONS
 from ..embeddinggemma2 import MODEL_NAME as EMBEDDINGGEMMA2_MODEL_NAME
@@ -44,6 +49,10 @@ SUPPORTED_MODELS_PREFIXES = [
 
 
 class VLLMEmbeddingModel(EmbeddingModel, BatchMixin):
+    replica_autoscaling = "native"
+    _decodes_token_arrays = True
+    _pooling_load: Optional[VLLMPoolingLoad] = None
+
     # The backend can be either a synchronous LLM or an asynchronous engine.
     _model: Any
     _tokenizer: Any
@@ -58,21 +67,21 @@ class VLLMEmbeddingModel(EmbeddingModel, BatchMixin):
         self._dimensions = None
 
     def load(self):
-        try:
+        with dependency_import_guard("vllm"):
             if is_vacc_available():
                 import vllm_vacc  # noqa: F401
             from packaging.version import Version
             from vllm import LLM
             from vllm import __version__ as vllm_version
 
-        except ImportError:
-            error_message = "Failed to import module 'vllm'"
-            installation_guide = [
-                "Please make sure 'vllm' is installed. ",
-                "You can install it by `pip install vllm`\n",
-            ]
-
-            raise ImportError(f"{error_message}\n\n{''.join(installation_guide)}")
+        engine_version = Version(vllm_version)
+        # vLLM 0.12 removed V0. VACC can provide a different engine.
+        vllm_v1 = engine_version >= Version("0.12.0") and not is_vacc_available()
+        load = self._pooling_load
+        if not vllm_v1 and load is not None:
+            raise ValueError(
+                "vLLM embedding autoscaling requires vLLM V1 (vLLM >= 0.12, excluding VACC)"
+            )
         self._kwargs.pop("batch_size", None)
         self._kwargs.pop("batch_interval", None)
 
@@ -94,6 +103,16 @@ class VLLMEmbeddingModel(EmbeddingModel, BatchMixin):
                 self._kwargs["hf_overrides"].update(
                     is_matryoshka=True,
                 )
+
+        native = (
+            vllm_v1
+            and engine_version >= Version("0.19.0")
+            and self.model_family.model_name != EMBEDDINGGEMMA2_MODEL_NAME
+            and not is_wemm_model(self.model_family.model_name)
+            and not self.model_family.model_name.startswith("Qwen3-VL-Embedding")
+        )
+        if load is not None and not native:
+            self._kwargs["disable_log_stats"] = False
 
         if self.model_family.model_name == EMBEDDINGGEMMA2_MODEL_NAME:
             supported = self._check_embeddinggemma2_support()
@@ -125,7 +144,7 @@ class VLLMEmbeddingModel(EmbeddingModel, BatchMixin):
                 self._chat_template = file.read()
             self._model = LLM(model=self._model_path, runner="pooling", **self._kwargs)
         elif is_wemm_model(self.model_family.model_name):
-            if Version(vllm_version) < Version("0.27.0"):
+            if engine_version < Version("0.27.0"):
                 raise ValueError("WeMM-Embedding requires vLLM>=0.27.0")
             template_path = os.path.join(
                 self._model_path, "embedding_chat_template.jinja"
@@ -139,28 +158,41 @@ class VLLMEmbeddingModel(EmbeddingModel, BatchMixin):
             self._kwargs.setdefault("gpu_memory_utilization", 0.6)
             self._model = LLM(model=self._model_path, runner="pooling", **self._kwargs)
         elif self.model_family.model_name.startswith("Qwen3-VL-Embedding"):
-            if Version(vllm_version) < Version("0.14.0"):
+            if engine_version < Version("0.14.0"):
                 raise ValueError("Qwen3-VL embedding requires vLLM>=0.14.0")
             self._model = LLM(model=self._model_path, runner="pooling", **self._kwargs)
-        elif Version(vllm_version) >= Version("0.19.0") and not is_vacc_available():
+        elif native:
             from vllm.engine.arg_utils import AsyncEngineArgs
             from vllm.v1.engine.async_llm import AsyncLLM
 
             self._kwargs.setdefault("runner", "pooling")
-            self._model = AsyncLLM.from_engine_args(
-                AsyncEngineArgs(model=self._model_path, **self._kwargs)
-            )
+            engine_args = AsyncEngineArgs(model=self._model_path, **self._kwargs)
+            if load is None:
+                self._model = AsyncLLM.from_engine_args(engine_args)
+            else:
+                self._model = AsyncLLM.from_engine_args(
+                    engine_args, stat_loggers=[load.stat_logger]
+                )
             self._native_pooling = True
             # Submit requests immediately; vLLM owns the cross-request queue.
             self.create_embedding = self._async_create_embedding
         else:
-            if Version(vllm_version) >= Version("0.13.0"):
+            if engine_version >= Version("0.13.0"):
                 self._model = LLM(
                     model=self._model_path, runner="pooling", **self._kwargs
                 )
             else:
                 self._model = LLM(model=self._model_path, task="embed", **self._kwargs)
         self._tokenizer = self._model.get_tokenizer()
+        if load is not None and not native:
+            load.configure_sync(self._model)
+
+    def enable_engine_load_reporting(self) -> None:
+        self._pooling_load = VLLMPoolingLoad()
+
+    def get_engine_load(self) -> Optional[EngineLoad]:
+        load = self._pooling_load
+        return load.get_engine_load(self._model) if load is not None else None
 
     @staticmethod
     def _get_detailed_instruct(task_description: str, query: str) -> str:
@@ -238,6 +270,25 @@ class VLLMEmbeddingModel(EmbeddingModel, BatchMixin):
             pool_params = PoolingParams(dimensions=dimensions)
         return sentences, pool_params, model_uid
 
+    def _embed_sync(self, prompts: Any, use_tqdm: bool = False, **kwargs):
+        load = getattr(self, "_pooling_load", None)
+        try:
+            if load is None:
+                return self._model.embed(prompts, use_tqdm=use_tqdm, **kwargs)
+            count = len(prompts) if isinstance(prompts, list) else 1
+            with load.sync_request(count) as progress:
+                return self._model.embed(prompts, use_tqdm=progress, **kwargs)
+        except Exception as exc:
+            context_error = self._normalize_context_error(exc)
+            # Older vLLM versions can keep prompts queued after a partial
+            # admission failure. A retry could return those prompts' outputs.
+            if (
+                context_error is None
+                or self._model.llm_engine.has_unfinished_requests()
+            ):
+                raise
+        raise context_error
+
     def _create_embedding(self, sentences: Any, **kwargs) -> Embedding:
         sentences, pool_params, model_uid = self._prepare_embedding(sentences, **kwargs)
         if self.model_family.model_name == EMBEDDINGGEMMA2_MODEL_NAME:
@@ -247,9 +298,7 @@ class VLLMEmbeddingModel(EmbeddingModel, BatchMixin):
         elif self.model_family.model_name.startswith("Qwen3-VL-Embedding"):
             outputs = self._embed_vl(sentences)
         else:
-            outputs = self._model.embed(
-                sentences, use_tqdm=False, pooling_params=pool_params
-            )
+            outputs = self._embed_sync(sentences, pooling_params=pool_params)
         result = self._format_embedding_outputs(outputs, model_uid)
         self._clean_cache_if_needed(result["usage"]["total_tokens"])
         return self._with_token_counts(
@@ -316,9 +365,7 @@ class VLLMEmbeddingModel(EmbeddingModel, BatchMixin):
             vllm_inputs.append(item)
         if not vllm_inputs:
             return []
-        return self._model.embed(
-            vllm_inputs, use_tqdm=False, pooling_params=pool_params
-        )
+        return self._embed_sync(vllm_inputs, pooling_params=pool_params)
 
     async def _async_create_embedding(self, sentences: Any, **kwargs) -> Embedding:
         from vllm.outputs import EmbeddingRequestOutput
@@ -341,19 +388,50 @@ class VLLMEmbeddingModel(EmbeddingModel, BatchMixin):
                 raise RuntimeError("vLLM returned no embedding output")
             return EmbeddingRequestOutput.from_base(output)
 
-        tasks = [asyncio.create_task(encode(i, p)) for i, p in enumerate(prompts)]
-        try:
-            outputs = await asyncio.gather(*tasks)
-        finally:
-            # Cancelling encode also aborts its request in vLLM. A failed input
-            # must not leave sibling inputs running after the caller has exited.
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+        load = self._pooling_load
+        context_error = None
+        with load.native_request() if load is not None else nullcontext():
+            tasks = [asyncio.create_task(encode(i, p)) for i, p in enumerate(prompts)]
+            try:
+                outputs = await asyncio.gather(*tasks)
+            except Exception as exc:
+                # vLLM rejects an overlong input with an engine exception type
+                # the API process may not import, which it then reports as a
+                # 500. Replace it before it crosses the actor boundary.
+                context_error = self._normalize_context_error(exc)
+                if context_error is None:
+                    raise
+            finally:
+                # Cancelling encode also aborts its request in vLLM.
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        # Raise outside the handler so the vLLM exception is not kept as
+        # __context__ on the actor-serialized replacement.
+        if context_error is not None:
+            raise context_error
         # vLLM owns the worker's GPU allocations. Avoid collecting the actor's
         # Python heap every few requests while native inference is in flight.
         return self._format_embedding_outputs(outputs, model_uid)
+
+    @staticmethod
+    def _normalize_context_error(exc: Exception) -> Optional[ContextLengthExceeded]:
+        """Return an engine-free context-length error for a vLLM rejection."""
+        if isinstance(exc, ContextLengthExceeded):
+            return None
+        parsed = classify_vllm_context_error(exc)
+        if parsed is None:
+            return None
+        input_tokens, max_model_len = parsed
+        # vLLM's renderer stops counting at max_model_len + 1 ("at least").
+        return ContextLengthExceeded(
+            f"Embedding input uses at least {input_tokens} tokens, exceeding "
+            f"max_model_len={max_model_len}",
+            input_tokens=input_tokens,
+            max_model_len=max_model_len,
+            diagnostic_code="VLLM_PROMPT_LENGTH_REJECTED",
+        )
 
     def _format_embedding_outputs(
         self, outputs: List[Any], model_uid: Optional[str]
@@ -430,11 +508,7 @@ class VLLMEmbeddingModel(EmbeddingModel, BatchMixin):
                 item["multi_modal_data"] = multi_modal_data
             vllm_inputs.append(item)
 
-        return self._model.embed(
-            vllm_inputs,
-            use_tqdm=False,
-            pooling_params=pool_params,
-        )
+        return self._embed_sync(vllm_inputs, pooling_params=pool_params)
 
     def _embed_vl(
         self, inputs: Union[str, List[str], Dict[str, Any], List[Dict[str, Any]]]
@@ -544,7 +618,7 @@ class VLLMEmbeddingModel(EmbeddingModel, BatchMixin):
 
         assert self._model is not None
         vllm_inputs = [_prepare_vllm_inputs(item, self._model) for item in normalized]
-        return self._model.embed(vllm_inputs)
+        return self._embed_sync(vllm_inputs, use_tqdm=True)
 
     @classmethod
     def check_lib(cls) -> Union[bool, Tuple[bool, str]]:
@@ -585,9 +659,9 @@ class VLLMEmbeddingModel(EmbeddingModel, BatchMixin):
             try:
                 import vllm
                 from packaging import version
-            except ImportError:
+            except ImportError as exc:
                 if not allow_missing_env:
-                    return False, "vLLM is not installed"
+                    return False, dependency_import_message("vllm", exc)
             else:
                 if not allow_missing_env and version.parse(
                     vllm.__version__

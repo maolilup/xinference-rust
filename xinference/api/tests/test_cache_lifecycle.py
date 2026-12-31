@@ -7,12 +7,14 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
 from .. import restful_api
 from ..restful_api import RESTfulAPI
 from .test_llm_request_abort import _new_api
+from .test_model_request_logging import _app
 
 
 class _Request:
@@ -78,6 +80,48 @@ async def test_chat_invalid_cache_session_returns_400(monkeypatch, session):
     model.chat.assert_not_awaited()
 
 
+@pytest.fixture
+async def control_client():
+    api = _new_api()
+    get_supervisor = AsyncMock()
+    api._get_supervisor_ref = get_supervisor
+    app = _app("/v1/models/{model_uid}/cache_sessions", api.update_cache_session)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://test",
+        headers={"content-type": "application/json"},
+    ) as client:
+        yield client, get_supervisor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b'{"id": "agent"', id="malformed-json"),
+        pytest.param(b"", id="empty-body"),
+        pytest.param(b"\xff", id="invalid-utf8"),
+    ],
+)
+async def test_control_unreadable_json_returns_400(control_client, body: bytes):
+    client, get_supervisor = control_client
+    response = await client.post("/v1/models/model/cache_sessions", content=body)
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Request body must be valid JSON"}
+    get_supervisor.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_control_invalid_cache_session_returns_400(control_client):
+    client, get_supervisor = control_client
+    response = await client.post("/v1/models/model/cache_sessions", content=b"[]")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "cache_session must be an object"}
+    get_supervisor.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_control_authorizes_model_and_reports_stale_revision():
     api = object.__new__(RESTfulAPI)
@@ -134,11 +178,13 @@ async def test_chat_scopes_metadata_and_continues_when_hints_are_unavailable(
         chat=AsyncMock(return_value=b"{}"),
     )
     require_model = AsyncMock(return_value=model)
+    require_chat_model = AsyncMock(return_value=(model, False))
 
     async def run_request(request, actor, request_id, kind, call):
         return Response(await call, media_type="application/json")
 
     monkeypatch.setattr(restful_api, "require_model", require_model)
+    monkeypatch.setattr(restful_api, "require_chat_model", require_chat_model)
     monkeypatch.setattr(restful_api, "_run_non_streaming_request", run_request)
     request = _Request(
         {
@@ -155,14 +201,13 @@ async def test_chat_scopes_metadata_and_continues_when_hints_are_unavailable(
     raw = model.chat.call_args.kwargs["raw_params"]
     assert "cache_session" not in config and "cache_session" not in raw
     assert "routing_key" not in config and "routing_key" not in raw
-    routing_options = require_model.await_args.kwargs
     if routing_key is not None:
-        assert routing_options["routing_key"] != routing_key
+        assert require_chat_model.await_args.kwargs["routing_key"] != routing_key
         supervisor.describe_model.assert_awaited_once_with(
             "model", selected_replica_uid="model-rep0"
         )
     else:
-        assert routing_options == {}
+        assert require_model.await_args.kwargs == {}
     if hint_error is None:
         assert isinstance(config[CACHE_SESSION_ARG], CacheSessionTag)
         assert config[CACHE_SESSION_ARG].id != "agent"

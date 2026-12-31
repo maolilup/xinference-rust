@@ -82,18 +82,12 @@ pub(crate) fn runtime_venv(
 
 pub(crate) fn validate_runtime_venv(venv: &Path, contract_version: &str) -> anyhow::Result<()> {
     let site_packages = crate::startup_defaults::venv_site_packages(venv);
-    // The HTTP contract stays at 4.2. Only accept the two qualified Python layouts.
-    let contract_version = if contract_version == "4.2.0"
-        && site_packages.join("xinference-4.3.0.dist-info").is_dir()
-    {
-        anyhow::ensure!(
-            !site_packages.join("xinference-4.2.0.dist-info").exists(),
-            "Ambiguous Xinference installations at {}", venv.display()
-        );
-        "4.3.0"
-    } else {
-        contract_version
-    };
+    // Reject ambiguous environments even when the requested version is present.
+    anyhow::ensure!(
+        !(site_packages.join("xinference-4.2.0.dist-info").exists()
+            && site_packages.join("xinference-4.3.0.dist-info").exists()),
+        "Ambiguous Xinference installations at {}", venv.display()
+    );
     let metadata = site_packages.join(format!("xinference-{contract_version}.dist-info"));
     let package = site_packages.join("xinference");
     let version_header = format!("Version: {contract_version}");

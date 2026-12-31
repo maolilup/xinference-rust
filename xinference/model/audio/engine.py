@@ -21,6 +21,7 @@ from .ace_step import AceStepModel, is_ace_step_python_supported
 from .audio8_tts import Audio8TTSModel
 from .audio8_tts_sglang import SGLangOmniAudio8TTSModel
 from .breeze_tts import BreezeTTS2Model
+from .dots_tts import DotsTTSEditModel, is_dots_tts_python_supported
 from .engine_family import SUPPORTED_ENGINES, AudioEngineModel
 from .f5tts import F5TTSModel
 from .f5tts_mlx import F5TTSMLXModel
@@ -36,12 +37,16 @@ from .minimax_music3_mlx import MLXMiniMaxMusic3Model
 from .mlx_audio import MLXAudioSTTModel, MLXAudioTTSModel
 from .qwen3_asr import Qwen3ASRModel
 from .qwen3_tts import Qwen3TTSModel
-from .vllm import VLLMQwen3ASRModel
-from .vllm_omni import VLLMOmniTTSModel
+from .vllm import VLLMQwen3ASRAudioModel
+from .vllm_omni import VLLMQwen3TTSAudioModel
 from .voxcpm import VoxCPMModel
 from .whisper import WhisperModel
 from .whisper_mlx import WhisperMLXModel
 from .yue2 import YuE2Model, _ensure_vendored_source_path
+from .zonos3_mini_ggml import GGMLZonos3MiniModel
+from .zonos3_mini_mlx import MLXZonos3MiniModel
+from .zonos3_mini_sglang import SGLangOmniZonos3MiniModel
+from .zonos3_mini_transformers import TransformersZonos3MiniModel
 
 if TYPE_CHECKING:
     from .core import AudioModelFamilyV2
@@ -103,46 +108,6 @@ class TransformersQwen3ASRAudioModel(Qwen3ASRModel, AudioEngineModel):
     @classmethod
     def is_model_family_supported(cls, model_family: "AudioModelFamilyV2") -> bool:
         return model_family.model_family == "qwen3_asr"
-
-
-class VLLMQwen3ASRAudioModel(VLLMQwen3ASRModel, AudioEngineModel):
-    required_libs = ("vllm", "silero_vad", "onnxruntime")
-
-    @classmethod
-    def match(cls, model_family: "AudioModelFamilyV2") -> bool:
-        if platform.system() != "Linux":
-            return False
-        if not has_cuda_device():
-            return False
-        return cls.is_model_family_supported(model_family)
-
-    @classmethod
-    def is_model_family_supported(cls, model_family: "AudioModelFamilyV2") -> bool:
-        return (
-            model_family.model_family == "qwen3_asr"
-            and model_family.model_format == "pytorch"
-        )
-
-
-class VLLMQwen3TTSAudioModel(VLLMOmniTTSModel, AudioEngineModel):
-    required_libs = ("vllm", "vllm_omni")
-
-    @classmethod
-    def match(cls, model_family: "AudioModelFamilyV2") -> bool:
-        return (
-            platform.system() == "Linux"
-            and has_cuda_device()
-            and cls.is_model_family_supported(model_family)
-        )
-
-    @classmethod
-    def is_model_family_supported(cls, model_family: "AudioModelFamilyV2") -> bool:
-        return (
-            model_family.model_family == "qwen3_tts"
-            and model_family.model_format == "pytorch"
-            and model_family.model_name
-            in {"Qwen3-TTS-12Hz-0.6B-CustomVoice", "Qwen3-TTS-12Hz-1.7B-CustomVoice"}
-        )
 
 
 class TransformersWhisperAudioModel(WhisperModel, AudioEngineModel):
@@ -221,6 +186,42 @@ class PyTorchBreezeAudioModel(BreezeTTS2Model, AudioEngineModel):
             model_family.model_name == "Breeze-TTS-2"
             and model_family.model_family == "Breeze-TTS-2"
         )
+
+
+class PyTorchDotsTTSEditAudioModel(DotsTTSEditModel, AudioEngineModel):
+    required_libs = (
+        "torch",
+        "transformers",
+        "torchaudio",
+        "soundfile",
+        "numpy",
+        "huggingface_hub",
+        "loguru",
+        "langcodes",
+        "einops",
+        "librosa",
+        "pydantic",
+        "safetensors",
+        "torchdiffeq",
+        "lingua",
+        "tn",
+    )
+
+    @classmethod
+    def check_host(cls) -> Union[bool, Tuple[bool, str]]:
+        if not is_dots_tts_python_supported():
+            return False, "dots.tts.edit requires Python 3.10 through 3.12."
+        return True
+
+    @classmethod
+    def match(cls, model_family: "AudioModelFamilyV2") -> bool:
+        return cls.is_model_family_supported(
+            model_family
+        ) and _is_engine_or_unspecified(model_family, "PyTorch")
+
+    @classmethod
+    def is_model_family_supported(cls, model_family: "AudioModelFamilyV2") -> bool:
+        return model_family.model_family == "dots_tts_edit"
 
 
 class TransformersAudio8TTSAudioModel(Audio8TTSModel, AudioEngineModel):
@@ -520,14 +521,68 @@ class DiffusersMiniMaxMusic3AudioModel(MiniMaxMusic3Model, AudioEngineModel):
         )
 
 
+class _Zonos3MiniAudioEngine(AudioEngineModel):
+    engine_name: str
+
+    @classmethod
+    def match(cls, model_family: "AudioModelFamilyV2") -> bool:
+        return cls.is_model_family_supported(model_family) and _is_engine(
+            model_family, cls.engine_name
+        )
+
+    @classmethod
+    def is_model_family_supported(cls, model_family: "AudioModelFamilyV2") -> bool:
+        return model_family.model_family == "zonos3_mini"
+
+
+class TransformersZonos3MiniAudioModel(
+    TransformersZonos3MiniModel, _Zonos3MiniAudioEngine
+):
+    engine_name = "transformers"
+    required_libs = ("torch", "transformers", "soundfile", "numpy")
+
+
+class SGLangOmniZonos3MiniAudioModel(SGLangOmniZonos3MiniModel, _Zonos3MiniAudioEngine):
+    engine_name = "SGLang-Omni"
+    required_libs = ("torch", "sglang", "sglang_omni", "soundfile", "numpy")
+
+    @classmethod
+    def check_host(cls) -> Union[bool, Tuple[bool, str]]:
+        if platform.system() != "Linux" or not has_cuda_device():
+            return False, "ZONOS3-Mini SGLang-Omni requires Linux with NVIDIA CUDA."
+        return True
+
+
+class MLXZonos3MiniAudioModel(MLXZonos3MiniModel, _Zonos3MiniAudioEngine):
+    engine_name = "MLX"
+
+    @classmethod
+    def match(cls, model_family: "AudioModelFamilyV2") -> bool:
+        return cls.check_host() is True and super().match(model_family)
+
+    @classmethod
+    def check_host(cls) -> Union[bool, Tuple[bool, str]]:
+        if platform.system() != "Darwin" or platform.machine() != "arm64":
+            return False, "ZONOS3-Mini MLX requires Apple Silicon."
+        return True
+
+
+class GGMLZonos3MiniAudioModel(GGMLZonos3MiniModel, _Zonos3MiniAudioEngine):
+    engine_name = "GGML"
+
+
 def register_builtin_audio_engines() -> None:
     # the first registered engine is the default one for a model
     SUPPORTED_ENGINES["transformers"] = [
         TransformersQwen3ASRAudioModel,
         TransformersWhisperAudioModel,
         TransformersAudio8TTSAudioModel,
+        TransformersZonos3MiniAudioModel,
     ]
-    SUPPORTED_ENGINES["SGLang-Omni"] = [SGLangOmniAudio8TTSAudioModel]
+    SUPPORTED_ENGINES["SGLang-Omni"] = [
+        SGLangOmniAudio8TTSAudioModel,
+        SGLangOmniZonos3MiniAudioModel,
+    ]
     SUPPORTED_ENGINES["PyTorch"] = [
         PyTorchAceStepAudioModel,
         PyTorchYuE2AudioModel,
@@ -535,6 +590,7 @@ def register_builtin_audio_engines() -> None:
         PyTorchKokoroAudioModel,
         PyTorchFishAudioModel,
         PyTorchBreezeAudioModel,
+        PyTorchDotsTTSEditAudioModel,
         PyTorchMingTTSAudioModel,
         PyTorchIrodoriAudioModel,
         PyTorchFunASRAudioModel,
@@ -550,5 +606,7 @@ def register_builtin_audio_engines() -> None:
         MLXAudioSTTEngineModel,
         MLXAudioTTSEngineModel,
         MLXMiniMaxMusic3AudioModel,
+        MLXZonos3MiniAudioModel,
     ]
+    SUPPORTED_ENGINES["GGML"] = [GGMLZonos3MiniAudioModel]
     SUPPORTED_ENGINES["diffusers"] = [DiffusersMiniMaxMusic3AudioModel]

@@ -273,8 +273,8 @@ async fn mock_pypi_simple() -> Html<&'static str> {
     Html(
         r#"<!DOCTYPE html>
 <html><body>
-<a href="xinference-4.2.0-py3-none-any.whl">xinference-4.2.0-py3-none-any.whl</a>
 <a href="xinference-4.3.0-py3-none-any.whl">xinference-4.3.0-py3-none-any.whl</a>
+<a href="xinference-4.4.0-py3-none-any.whl">xinference-4.4.0-py3-none-any.whl</a>
 <a href="xinference-4.4.0rc1-py3-none-any.whl">xinference-4.4.0rc1-py3-none-any.whl</a>
 </body></html>"#,
     )
@@ -307,8 +307,8 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
                     "request_id": "wk-1",
                     "source_worker": "127.0.0.1:19997",
                     "source_pid": 123,
-                    "source_version": "4.2.0",
-                    "requested_version": "4.3.0",
+                    "source_version": "4.3.0",
+                    "requested_version": "4.4.0",
                     "status": "starting",
                     "created_at": 3.0
                 }
@@ -618,8 +618,8 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
     )
     .await;
     assert_eq!(st_wk_up, StatusCode::OK, "worker updates: {wk_up}");
-    assert_eq!(wk_up["current_version"], "4.2.0");
-    assert_eq!(wk_up["latest_version"], "4.3.0");
+    assert_eq!(wk_up["current_version"], "4.3.0");
+    assert_eq!(wk_up["latest_version"], "4.4.0");
     assert_eq!(wk_up["update_available"], true);
 
     let (st_bad_py, _) = send_req(
@@ -686,13 +686,13 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
     assert_eq!(retry["operation_id"], worker_operation);
     assert_eq!(retry["target_pid"], target_worker_pid);
 
-    // The replacement executable reports 4.2.0 even when the provisioned target is 4.3.0.
+    // The replacement executable reports 4.3.0 even when the provisioned target is 4.4.0.
     // A bad target must leave the same live Worker and the model's session usable.
     let worker = state.supervisor.local_worker().unwrap();
     let healthy = worker.identity().await.unwrap();
     let rejected = worker.relaunch(&healthy, Some(WorkerArtifact {
         executable: PathBuf::from(env!("CARGO_BIN_EXE_xf-server")),
-        version: "4.3.0".into(),
+        version: "4.4.0".into(),
     })).await;
     assert!(rejected.is_err());
     assert_eq!(worker.identity().await.unwrap().pid, target_worker_pid);
@@ -706,7 +706,7 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
         Method::POST,
         "/v1/workers/127.0.0.1:19997/relaunch",
         Some(&jwt),
-        Some(json!({ "request_id": "wk-1", "version": "4.3.0" })),
+        Some(json!({ "request_id": "wk-1", "version": "4.4.0" })),
     )
     .await;
     assert_eq!(st_wk_idem, StatusCode::ACCEPTED);
@@ -782,7 +782,7 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
             format!("http://{pypi_addr}/simple"),
         )
         .env("XF_HOSTED_UPGRADE_EXECUTABLE", &wrong_version_candidate)
-        .env("XF_HOSTED_UPGRADE_VERSION", "4.3.0")
+        .env("XF_HOSTED_UPGRADE_VERSION", "4.4.0")
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -810,7 +810,7 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
     }
     let up_resp =
         up_resp.unwrap_or_else(|| panic!("hosted xf-server did not become ready on {base_url}"));
-    assert_eq!(up_resp["latest_version"], "4.3.0");
+    assert_eq!(up_resp["latest_version"], "4.4.0");
     assert_eq!(up_resp["update_available"], true);
 
     let sup_up_resp: Value = client
@@ -821,11 +821,11 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
         .json()
         .await
         .unwrap();
-    assert_eq!(sup_up_resp["latest_version"], "4.3.0");
+    assert_eq!(sup_up_resp["latest_version"], "4.4.0");
 
     let unavailable_upgrade = client
         .post(format!("{base_url}/v1/api/relaunch"))
-        .json(&json!({ "request_id": "api-upgrade-missing", "version": "4.4.0" }))
+        .json(&json!({ "request_id": "api-upgrade-missing", "version": "4.5.0" }))
         .send()
         .await
         .unwrap();
@@ -834,9 +834,9 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
         reqwest::StatusCode::SERVICE_UNAVAILABLE
     );
 
-    // Metadata advertises 4.3.0, but the actual replacement still reports 4.2.0.
+    // Metadata advertises 4.4.0, but the actual replacement still reports 4.3.0.
     let bad_artifact = client.post(format!("{base_url}/v1/api/relaunch"))
-        .json(&json!({ "request_id": "api-version-mismatch", "version": "4.3.0" }))
+        .json(&json!({ "request_id": "api-version-mismatch", "version": "4.4.0" }))
         .send().await.unwrap();
     assert_eq!(bad_artifact.status(), reqwest::StatusCode::ACCEPTED);
     let bad_artifact: Value = bad_artifact.json().await.unwrap();
@@ -849,8 +849,8 @@ async fn p3_monitoring_metrics_and_managed_single_node_ops_contracts() {
                 assert_ne!(state["status"], "succeeded", "bad-version artifact was accepted: {state}");
                 if state["status"] == "failed" {
                     let error = state["error"].as_str().unwrap();
-                    assert!(error.contains("reported 4.2.0"), "{state}");
-                    assert!(error.contains("original version 4.2.0 is serving as PID"), "{state}");
+                    assert!(error.contains("reported 4.3.0"), "{state}");
+                    assert!(error.contains("original version 4.3.0 is serving as PID"), "{state}");
                     break;
                 }
             }

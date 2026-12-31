@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README_ZH.md)
 
-A lightweight, Windows-native Rust control plane for single-node [Xinference v4.2.0](https://github.com/xorbitsai/inference). It runs upstream models and supports the upstream Web UI, Python SDK, and OpenAI-compatible APIs.
+A lightweight, Windows-native Rust control plane for single-node [Xinference v4.3.0](https://github.com/xorbitsai/inference). It runs upstream models and supports the upstream Web UI, Python SDK, and OpenAI-compatible APIs.
 
 | Windows 11 benchmark | Rust `xf-server` | Upstream Python `v4.2.0` |
 |---|---:|---:|
@@ -20,7 +20,7 @@ A lightweight, Windows-native Rust control plane for single-node [Xinference v4.
 1. **Install.** Extract the source ZIP. From the extracted directory, use [uv and Rust 1.91+](#install) to run these commands.
 
    ```powershell
-   uv tool install --python 3.12 --torch-backend auto "xinference==4.2.0"
+   uv tool install --python 3.12 --torch-backend auto "xinference==4.3.0"
    cargo install --path xf-control/crates/xf-server --locked
    ```
 
@@ -29,7 +29,7 @@ A lightweight, Windows-native Rust control plane for single-node [Xinference v4.
 
 ![Xinference Web UI showing the Launch Model catalog](./assets/screenshot.png)
 
-## What Changed vs. Upstream Xinference v4.2.0
+## What Changed vs. Upstream Xinference v4.3.0
 
 ### Main Changes
 
@@ -123,7 +123,7 @@ xf-control/
 Install Rust 1.91 or newer and a version of [uv](https://docs.astral.sh/uv/getting-started/installation/) that supports `--torch-backend`. Run these commands from the repository root.
 
 ```text
-uv tool install --python 3.12 --torch-backend auto "xinference==4.2.0"
+uv tool install --python 3.12 --torch-backend auto "xinference==4.3.0"
 cargo install --path xf-control/crates/xf-server --locked
 ```
 
@@ -145,7 +145,7 @@ Optional overrides:
 - The `-H`, `-p`, and `--log-level` flags match `xinference-local`. The startup terminal shows the authentication state once the server is ready. When admin setup is pending, it shows `setup_token=` and the address of the setup page.
 - To build for another machine, run `.\xf-control\scripts\build-portable.ps1` from the repository root to remap source and dependency paths. On the target machine, set `--model-dir`, `--adapter-dir`, and the Python environment, or let the server discover them from the source checkout and the active environment.
 - `--xinference-home` / `XINFERENCE_HOME`: custom state root (defaults to `~/.xinference`).
-- `--fallback-venv <VENV_DIR>` overrides the installed Python environment with a compatible Xinference `v4.2.0` environment.
+- `--fallback-venv <VENV_DIR>` overrides the installed Python environment with a compatible Xinference `v4.3.0` environment.
 - Use `--cache-dir <EXISTING_CACHE_V2_DIR>` and `XINFERENCE_VIRTUAL_ENV_DIR=<EXISTING_V4_VENV_DIR>` for read-only reuse. By default the installed server reads from the existing `cache/v2` and `virtualenv/v4` under `XINFERENCE_HOME` and writes new caches and virtualenvs under `XINFERENCE_HOME/xf-server/`.
 - `--hosted` enables API-triggered self-relaunch. Run `xf-server build-info` to inspect the build.
 - Back up or restore state before switching over:

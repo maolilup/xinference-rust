@@ -28,8 +28,15 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, Uni
 
 from ...core.utils import parse_replica_model_uid
 from ...types import PeftModelConfig
-from .reasoning_controls import normalize_reasoning_controls
-from .reasoning_parser import KimiK3ReasoningParser, ReasoningParser
+from .reasoning_controls import (
+    TEMPLATE_THINKING_BUDGET_FAMILIES,
+    normalize_reasoning_controls,
+)
+from .reasoning_parser import (
+    KimiK3ReasoningParser,
+    ReasoningParser,
+    SeedOssReasoningParser,
+)
 from .tool_parsers import TOOL_PARSERS
 
 if TYPE_CHECKING:
@@ -47,6 +54,12 @@ def get_llm_version_infos():
     return copy.deepcopy(LLM_VERSION_INFOS)
 
 
+def _template_zero_budget(model: Any) -> bool:
+    family = getattr(model, "model_family", None)
+    name = getattr(family, "model_family", None) or getattr(family, "model_name", None)
+    return name in TEMPLATE_THINKING_BUDGET_FAMILIES
+
+
 class LLM(abc.ABC):
     _auto_yarn_env: Optional[str] = None
     supports_cache_salt = False
@@ -60,6 +73,13 @@ class LLM(abc.ABC):
     support_draft_model = False
     # whether the engine can load a GGUF quantization uploaded as split files
     support_split_gguf = True
+
+    def supports_chat_priority(self) -> bool:
+        """Whether this loaded engine can honor a nonzero chat priority."""
+        return (
+            not self.supports_native_request_priority
+            and self.supports_request_priority_fallback
+        )
 
     def get_request_priority_capacity(
         self, generate_config: Optional[Dict] = None
@@ -162,10 +182,13 @@ class LLM(abc.ABC):
     def prepare_reasoning_request(self, config: Dict) -> Dict:
         """Preflight explicit OpenAI thinking budgets before opening a stream."""
         config = normalize_reasoning_controls(
-            config, self._reasoning_effort_capability()
+            config,
+            self._reasoning_effort_capability(),
+            template_zero_budget=_template_zero_budget(self),
         )
         context = config.get("chat_template_kwargs") or {}
-        if context.get("thinking_budget") is None:
+        # A template-level 0 is for the chat template, not the engine.
+        if not context.get("thinking_budget"):
             return config
         parser = self.reasoning_parser
         apply_budget = getattr(self, "_apply_thinking_budget", None)
@@ -205,7 +228,9 @@ class LLM(abc.ABC):
     ) -> Dict[str, Any]:
         """Validate backend capabilities before starting an Anthropic response."""
         config = normalize_reasoning_controls(
-            config, self._reasoning_effort_capability()
+            config,
+            self._reasoning_effort_capability(),
+            template_zero_budget=_template_zero_budget(self),
         )
         from ...api.protocols.anthropic_capabilities import plan_anthropic_compatibility
 
@@ -522,12 +547,11 @@ class LLM(abc.ABC):
             return
         # Seed-OSS writes its own start tag, and thinking_budget=0 closes reasoning
         # in the prompt, so a missing tag means there is no reasoning.
-        auto_insert_start_tag = (
-            "hybrid" not in abilities
-            and self.model_family.reasoning_start_tag != "<seed:think>"
-        )
+        seed_oss = self.model_family.reasoning_start_tag == "<seed:think>"
+        auto_insert_start_tag = "hybrid" not in abilities and not seed_oss
         # Initialize reasoning parser if model has reasoning ability
-        self.reasoning_parser = ReasoningParser(  # type: ignore
+        parser_class = SeedOssReasoningParser if seed_oss else ReasoningParser
+        self.reasoning_parser = parser_class(  # type: ignore
             reasoning_content,
             self.model_family.reasoning_start_tag,  # type: ignore
             self.model_family.reasoning_end_tag,  # type: ignore
@@ -684,12 +708,27 @@ def create_llm_model_instance(
             f"size: {model_size_in_billions}, quantization: {quantization}"
         )
 
+    cache_only = kwargs.pop("_xinference_cache_only", False)
     enable_virtual_env = kwargs.pop("enable_virtual_env", None)
     if enable_virtual_env is None:
         from ...constants import XINFERENCE_ENABLE_VIRTUAL_ENV
 
         enable_virtual_env = XINFERENCE_ENABLE_VIRTUAL_ENV
-    if enable_virtual_env:
+    llm_cls = None
+    if not enable_virtual_env:
+        try:
+            llm_cls = check_engine_by_spec_parameters(
+                model_engine,
+                llm_family.model_name,
+                llm_family.model_specs[0].model_format,
+                llm_family.model_specs[0].model_size_in_billions,
+                llm_family.model_specs[0].quantization,
+            )
+        except ValueError:
+            if not cache_only:
+                raise
+    # Cache-only requests may use an installable adapter when none is registered.
+    if llm_cls is None:
         llm_cls = check_engine_by_spec_parameters_with_virtual_env(
             model_engine,
             llm_family.model_name,
@@ -698,19 +737,17 @@ def create_llm_model_instance(
             llm_family.model_specs[0].quantization,
             llm_family=llm_family,
         )
-    else:
-        llm_cls = check_engine_by_spec_parameters(
-            model_engine,
-            llm_family.model_name,
-            llm_family.model_specs[0].model_format,
-            llm_family.model_specs[0].model_size_in_billions,
-            llm_family.model_specs[0].quantization,
-        )
     logger.debug(f"Launching {model_uid} with {llm_cls.__name__}")
 
     validate_launch = getattr(llm_cls, "validate_launch", None)
-    if callable(validate_launch):
-        validate_launch(llm_family)
+    if callable(validate_launch) and not cache_only:
+        from ..utils import virtualenv_discovery_var
+
+        token = virtualenv_discovery_var.set(bool(enable_virtual_env))
+        try:
+            validate_launch(llm_family)
+        finally:
+            virtualenv_discovery_var.reset(token)
 
     multimodal_projector = kwargs.get("multimodal_projector")
     if not model_path:

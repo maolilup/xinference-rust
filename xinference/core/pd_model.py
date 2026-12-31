@@ -34,7 +34,13 @@ import xoscar as xo
 
 from ..model.llm.tool_controls import is_forced_tool_choice
 from ..model.llm.xavier.constants import CROSS_ENGINE_TRANSFER_ACTOR_UID
-from .rpc_context import actor_call, get_current_rpc_metadata, wrap_async_iterator
+from .exceptions import InvalidModelRequestError, RequestIdConflictError
+from .rpc_context import (
+    actor_call,
+    get_current_rpc_metadata,
+    rpc_context,
+    wrap_async_iterator,
+)
 from .utils import log_async
 
 if TYPE_CHECKING:
@@ -485,6 +491,25 @@ class PDModelActor(xo.StatelessActor):
                 return {"supports_thinking_budget": False}
         return {"supports_thinking_budget": bool(self._decode_replicas)}
 
+    @rpc_context
+    async def supports_chat_priority(self) -> bool:
+        prefill = self._prefill_replicas.copy()
+        decode = self._decode_replicas.copy()
+        if not prefill or not decode:
+            return False
+        results = await asyncio.gather(
+            *(
+                actor_call(replica, "supports_chat_priority")
+                for replica in (*prefill.values(), *decode.values())
+            ),
+            return_exceptions=True,
+        )
+        return (
+            all(result is True for result in results)
+            and prefill == self._prefill_replicas
+            and decode == self._decode_replicas
+        )
+
     @log_async(logger=logger)
     async def prepare_reasoning_request(self, generate_config: Dict):
         if not self._decode_replicas:
@@ -588,7 +613,7 @@ class PDModelActor(xo.StatelessActor):
         request_id = str(kwargs.get("request_id") or uuid.uuid4().hex)
         kwargs["request_id"] = request_id
         if request_id in self._request_set:
-            raise ValueError(f"Request {request_id} is already running")
+            raise RequestIdConflictError(f"Request {request_id} is already running")
         if "generate_config" in kwargs:
             if args:
                 raise TypeError("Generation config supplied twice")
@@ -597,7 +622,7 @@ class PDModelActor(xo.StatelessActor):
             raise TypeError("Generation config must be a dict or None")
         if args and args[0] and args[0].get("n", 1) != 1:
             # Handoff leases cover one decoder, not parallel sampling children.
-            raise ValueError("PD KV handoff currently requires n=1")
+            raise InvalidModelRequestError("PD KV handoff currently requires n=1")
         if self._model_engine == "heterogeneous":
             config = (args[0] if args else {}) or {}
             if self._mlx_prefill and any(
@@ -605,7 +630,7 @@ class PDModelActor(xo.StatelessActor):
                 for parameters in (config, kwargs.get("raw_params") or {})
                 for key in ("min_p", "presence_penalty", "frequency_penalty", "seed")
             ):
-                raise ValueError(
+                raise InvalidModelRequestError(
                     "MLX cross-engine prefill does not support min_p, presence_penalty, frequency_penalty or seed"
                 )
             if (
@@ -636,7 +661,7 @@ class PDModelActor(xo.StatelessActor):
                     in ("json_object", "json_schema")
                 )
             ):
-                raise ValueError(
+                raise InvalidModelRequestError(
                     "Cross-engine PD does not yet transfer structured sampling or logprobs"
                 )
         if self._model_engine in ("sglang", "heterogeneous"):

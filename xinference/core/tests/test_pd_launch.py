@@ -485,6 +485,8 @@ async def test_shared_cpu_xavier_avoids_vllm_collective(launch_runtime, engine):
         assert launch["_xavier_cache_config"] == {
             "address": supervisor.address,
             "uid": "xavier-cache-pd",
+            # SGLang splits its HiCache host share among replicas.
+            **({"replicas": 2} if engine == "SGLang" else {}),
         }
         worker.start_transfer_for_vllm.assert_not_awaited()
         worker.launch_rank0_model.assert_not_awaited()
@@ -555,7 +557,8 @@ async def test_trt_pd_invalid_launch_has_no_side_effects(launch_runtime, options
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "model_format,quantization", [("pytorch", None), ("ggufv2", "4bit")]
+    "model_format,quantization",
+    [("pytorch", None), ("fp8", "fp8"), ("ggufv2", "4bit"), ("mlx", "4bit")],
 )
 async def test_single_sglang_replica_uses_shared_xavier(
     launch_runtime, model_format, quantization
@@ -572,8 +575,10 @@ async def test_single_sglang_replica_uses_shared_xavier(
     )
     kwargs["replica_config"] = kwargs["replica_config"][:1]
     kwargs["replica_config"][0].role = None
-    if quantization:
-        with pytest.raises(ValueError, match="unquantized PyTorch"):
+    if model_format in ("ggufv2", "mlx"):
+        # Quantized CUDA checkpoints share SGLang's own host pools; formats
+        # SGLang cannot serve are rejected before any actor is created.
+        with pytest.raises(ValueError, match="FP8, FP4, GPTQ"):
             await supervisor.launch_builtin_model(**kwargs)
         assert not actors
         return
@@ -1045,7 +1050,9 @@ async def test_gpu_pool_options_reach_actual_subpool(monkeypatch):
     )
     assert address == "nixl://10.0.0.1:2345"
     append.assert_awaited_once_with(
-        env=env, start_python=None, external_address="nixl://10.0.0.1:0"
+        env={**env, "XINFERENCE_MODEL_UID": "pd"},
+        start_python=None,
+        external_address="nixl://10.0.0.1:0",
     )
     assert env["UCX_MEMTYPE_CACHE"] == "n"
     worker._ensure_subpool_monitor.assert_awaited_once_with()
@@ -1602,6 +1609,7 @@ async def test_lmcache_shared_actor_launch_and_cleanup(
             "address": supervisor.address,
             "uid": "xavier-cache-pd",
             "read_timeout": 45,
+            **({"replicas": 2} if engine == "SGLang" else {}),
         }
         assert "xavier_cache_backend" not in launch
         worker.start_transfer_for_vllm.assert_not_awaited()
@@ -1627,6 +1635,105 @@ async def test_lmcache_rejects_sharded_launch_before_worker_launch(launch_runtim
     assert not actors
     for worker in workers:
         worker.launch_builtin_model.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_sharded_launch_explicit_defaults_match_omitted(launch_runtime):
+    supervisor, _, actors, _ = launch_runtime
+    supervisor.is_local_deployment = lambda: False
+    supervisor._launch_builtin_sharded_model = AsyncMock(return_value="pd")
+    kwargs = launch_kwargs()
+    kwargs.pop("replica_config")
+    kwargs.update(n_worker=2, max_model_len=4096)
+    await supervisor.launch_builtin_model(**kwargs)
+    omitted = supervisor._launch_builtin_sharded_model.await_args
+
+    await supervisor.launch_builtin_model(
+        **kwargs,
+        enable_xavier=False,
+        xavier_cache_backend="native",
+        xavier_cache_backend_config={},
+        xavier_cache_bytes=None,
+        xavier_gpu_cache_bytes=None,
+        transfer_backend_type="xavier",
+        vllm_transfer_backend_type=" XAVIER ",
+    )
+    assert supervisor._launch_builtin_sharded_model.await_count == 2
+    assert supervisor._launch_builtin_sharded_model.await_args == omitted
+    assert omitted.kwargs["max_model_len"] == 4096
+    assert not actors
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ["vLLM", "SGLang", "MLX"])
+async def test_sharded_launch_rejects_xavier_before_worker_rpcs(launch_runtime, engine):
+    supervisor, workers, actors, _ = launch_runtime
+    supervisor.is_local_deployment = lambda: False
+    for worker in workers:
+        worker.get_model_registration = AsyncMock(return_value=None)
+        worker.get_model_count = AsyncMock(return_value=0)
+        worker.launch_builtin_model.return_value = (worker.address, None)
+    kwargs = launch_kwargs()
+    kwargs.pop("replica_config")
+    kwargs.update(
+        model_engine=engine,
+        model_format="mlx" if engine == "MLX" else "pytorch",
+        n_worker=2,
+        enable_xavier=True,
+    )
+    with pytest.raises(ValueError, match="Xavier requires one worker per replica"):
+        await supervisor.launch_builtin_model(**kwargs)
+
+    supervisor._resolve_download_hub_from_workers.assert_not_awaited()
+    assert not actors and not supervisor._model_uid_to_replica_info
+    for worker in workers:
+        assert not worker.mock_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "engine,options,message",
+    [
+        ("TRT-LLM", {}, "TRT-LLM currently requires one worker per replica"),
+        (
+            "vLLM",
+            {"xavier_cache_backend_config": {"disk_path": "/cache"}},
+            "The native Xavier backend takes no backend options",
+        ),
+        (
+            "vLLM",
+            {"transfer_backend_type": "nixl"},
+            "NIXL requires explicit prefill and decode replica roles",
+        ),
+        (
+            "vLLM",
+            {"xavier_cache_bytes": 8192},
+            "xavier_cache_bytes requires Xavier shared CPU caching",
+        ),
+        (
+            "vLLM",
+            {"xavier_gpu_cache_bytes": 0},
+            "xavier_gpu_cache_bytes requires Xavier",
+        ),
+    ],
+)
+async def test_sharded_launch_rejects_unsupported_options_before_dispatch(
+    launch_runtime, engine, options, message
+):
+    supervisor, workers, actors, _ = launch_runtime
+    supervisor.is_local_deployment = lambda: False
+    supervisor._launch_builtin_sharded_model = AsyncMock(return_value="pd")
+    kwargs = launch_kwargs()
+    kwargs.pop("replica_config")
+    kwargs.update(model_engine=engine, n_worker=2, **options)
+    with pytest.raises(ValueError, match=message):
+        await supervisor.launch_builtin_model(**kwargs)
+    supervisor._launch_builtin_sharded_model.assert_not_awaited()
+    supervisor._resolve_download_hub_from_workers.assert_not_awaited()
+    assert not actors and not supervisor._model_uid_to_replica_info
+    for worker in workers:
+        worker.launch_builtin_model.assert_not_awaited()
+        worker.launch_rank0_model.assert_not_awaited()
 
 
 @pytest.mark.asyncio

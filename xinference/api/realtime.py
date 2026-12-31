@@ -81,10 +81,11 @@ async def realtime_session(api, websocket: WebSocket, model_uid: str) -> None:
         if message.get("text") is None:
             raise RealtimeError("invalid_state", "First message must be session.start")
         config = validate_start(parse_event(message["text"]))
-        model = await supervisor.get_model(model_uid)
-        # This is the last control-plane call for this session. No media or
-        # output polling ever goes through a model Actor.
-        descriptor = await model.get_realtime_endpoint(subject, config["task"])
+        # Discovery finishes before media forwarding begins. The backend
+        # WebSocket remains pinned to the selected replica for its lifetime.
+        descriptor = await supervisor.get_realtime_endpoint(
+            model_uid, subject, config["task"]
+        )
         if not descriptor.get("readiness") or descriptor.get("model_uid") != model_uid:
             raise RealtimeError(
                 "endpoint_unavailable", "Realtime endpoint is not ready", 1013
@@ -95,7 +96,8 @@ async def realtime_session(api, websocket: WebSocket, model_uid: str) -> None:
                 descriptor["endpoint"],
                 headers={"Authorization": "Bearer " + descriptor["ticket"]},
                 heartbeat=25,
-                max_msg_size=limits.max_output_bytes,
+                # aiohttp treats max_msg_size as an exclusive limit.
+                max_msg_size=limits.max_output_bytes + 1,
                 compress=0,
             ) as backend:
                 await backend.send_json(config)
@@ -144,9 +146,18 @@ async def realtime_session(api, websocket: WebSocket, model_uid: str) -> None:
                     await websocket.close(code=backend.close_code or 1011)
 
                 tasks = [asyncio.create_task(upload()), asyncio.create_task(download())]
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for task in done:
-                    task.result()
+                try:
+                    done, _ = await asyncio.wait(
+                        tasks, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for task in done:
+                        task.result()
+                finally:
+                    # Settle forwarding before closing the backend socket.
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
     except HTTPException:
         # Before upgrade, ASGI close rejects the handshake. Never send an
         # HTTP-only Response via a WebSocket route.

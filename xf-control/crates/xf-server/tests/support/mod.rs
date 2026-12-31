@@ -13,14 +13,17 @@ pub fn catalog_dir() -> &'static Path {
 }
 
 pub fn v420_venv() -> PathBuf {
-    let venv = match std::env::var_os("XF_V420_PYTHON").filter(|p| !p.is_empty()) {
+    let python = ["XF_V430_PYTHON", "XF_V420_PYTHON"]
+        .into_iter()
+        .find_map(|key| std::env::var_os(key).filter(|p| !p.is_empty()));
+    let venv = match python {
         Some(python) => Path::new(&python)
             .parent()
             .and_then(Path::parent)
-            .expect("XF_V420_PYTHON must point to a virtualenv's Scripts/python.exe")
+            .expect("Python override must point to a virtualenv's Scripts/python.exe")
             .to_path_buf(),
         None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../audit/.v420-venv"),
     };
     venv.canonicalize()
-        .expect("Set XF_V420_PYTHON to a Xinference v4.2.0 virtualenv's Scripts/python.exe")
+        .expect("Set XF_V430_PYTHON to a Xinference 4.3.0 virtualenv's Scripts/python.exe")
 }

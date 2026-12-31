@@ -23,7 +23,7 @@ import httpx
 import pytest
 from fastapi import APIRouter, FastAPI, Response
 
-from xinference import extensions
+from xinference import constants, extensions
 
 
 @pytest.fixture(autouse=True)
@@ -50,6 +50,7 @@ def install(monkeypatch, *, devices=None, name="test", version=1):
 
 def test_default_has_no_distribution_dependency():
     assert extensions.get_extensions() == ()
+    assert extensions.resolve_replica_policy_provider() is None
     worker = {"gpu_devices": [0, 1], "extensions": {}}
     assert extensions.filter_worker_resources(worker, [worker]) == [0, 1]
 
@@ -65,6 +66,17 @@ def test_process_local_load_and_named_operation(monkeypatch):
     assert extensions.call_extension("test", "status", {"a": 1}) == ("status", {"a": 1})
     with pytest.raises(ValueError):
         extensions.call_extension("missing", "status", {})
+
+
+def test_replica_policy_provider_must_be_unique(monkeypatch):
+    install(monkeypatch)
+    (extension,) = extensions.get_extensions()
+    provider = object()
+    extension.replica_policy_provider = lambda: provider
+    assert extensions.resolve_replica_policy_provider() is provider
+    monkeypatch.setattr(extensions, "get_extensions", lambda: (extension, extension))
+    with pytest.raises(ValueError, match="Multiple replica policy providers"):
+        extensions.resolve_replica_policy_provider()
 
 
 def test_filter_cannot_expand_visible_devices(monkeypatch):
@@ -346,11 +358,12 @@ def extension_api(monkeypatch):
     api._advanced_auth_service = None
     api._auth_service = object()
     api._monitor_config_store = api._system_settings_store = None
+    api._observability_settings_store = None
     api._host, api._port = "127.0.0.1", 0
     monkeypatch.setattr(restful_api, "Server", Mock())
     monkeypatch.setattr(restful_api, "mount_frontend", lambda *args: True)
     monkeypatch.setattr(restful_api, "is_metrics_disabled", lambda: True)
-    monkeypatch.setattr(restful_api, "XINFERENCE_ENABLE_OTEL", False)
+    monkeypatch.setattr(constants, "XINFERENCE_ENABLE_OTEL", False)
     monkeypatch.setattr("xinference.api.routers.register_all_routes", lambda api: None)
     return api
 

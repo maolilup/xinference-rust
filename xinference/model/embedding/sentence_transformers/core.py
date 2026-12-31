@@ -18,12 +18,25 @@ import logging
 import os
 import shutil
 import tempfile
-from typing import Any, Dict, List, Optional, Tuple, Union, cast, no_type_check
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Tuple,
+    Union,
+    cast,
+    no_type_check,
+)
 
 import numpy as np
 import torch
 
+from ....core.exceptions import InvalidModelRequestError
 from ....types import Embedding, EmbeddingData, EmbeddingUsage
+from ....utils import dependency_import_guard
 from ...batch import BatchMixin
 from ...utils import (
     ModelArtifactSource,
@@ -273,7 +286,8 @@ def _prepare_modelscope_jina_clip_v2(
     _patch_json_file(os.path.join(text_model_path, "config.json"), patch_text_config)
 
 
-# jina-embeddings-v3: uses standard SentenceTransformer prompt_name mechanism
+# jina-embeddings-v3: the model card encodes with ``task=task, prompt_name=task``;
+# ``task`` selects the LoRA adapter in forward(), ``prompt_name`` the instruction.
 # v3 model.prompts keys use dot-notation: "retrieval.passage", "retrieval.query", etc.
 JINA_V3_TASK_TO_PROMPT_NAME: Dict[str, str] = {
     "retrieval.passage": "retrieval.passage",
@@ -281,7 +295,8 @@ JINA_V3_TASK_TO_PROMPT_NAME: Dict[str, str] = {
     "retrieval": "retrieval.passage",
     "passage": "retrieval.passage",
     "query": "retrieval.query",
-    "document": "document",
+    # v3 has no "document" adapter or prompt; documents use the passage one.
+    "document": "retrieval.passage",
 }
 
 # jina-embeddings-v4: custom forward() consumes task param directly, bypasses prompt_name
@@ -322,7 +337,8 @@ def _resolve_jina_task(
 
     Returns:
         (prompt_name, task_passthrough)
-        - v3: (prompt_name, None) — uses prompt_name to look up prompt template
+        - v3: (prompt_name, prompt_name) — prompt template plus the LoRA adapter
+              of the same name, passed to model.forward()
         - v4: (None, task) — passes task directly to model.forward()
         - v5: (prompt_name_or_None, task) — passes task directly to model.encode();
               v5 models reject a missing task, so default to ``retrieval`` when the
@@ -343,7 +359,9 @@ def _resolve_jina_task(
             raise ValueError(
                 f"Invalid task: {task}. Must be one of {valid} for model {model_name}."
             )
-        return prompt_name, None
+        # The task also selects v3's LoRA adapter in model.forward(); the
+        # prompt alone runs the model without it.
+        return prompt_name, prompt_name
     elif "jina-embeddings-v4" in model_lower:
         if task not in JINA_V4_VALID_TASKS:
             valid = sorted(JINA_V4_VALID_TASKS)
@@ -387,10 +405,41 @@ def _build_encode_kwargs(
 
 
 class SentenceTransformerEmbeddingModel(EmbeddingModel, BatchMixin):
+    replica_autoscaling = "batch"
+    _decodes_token_arrays = True
+
     def __init__(self, *args, **kwargs) -> None:
         EmbeddingModel.__init__(self, *args, **kwargs)
         BatchMixin.__init__(self, self.create_embedding, **kwargs)  # type: ignore
         self._embedder = None
+        self._native_embedding_dimensions = self.model_family.dimensions
+
+    def _wrap_method(self) -> Callable[..., Awaitable[Embedding]]:
+        enqueue = super()._wrap_method()
+
+        async def create_embedding(
+            model: "SentenceTransformerEmbeddingModel", *args: Any, **kwargs: Any
+        ) -> Embedding:
+            dimensions = kwargs.get("dimensions")
+            if dimensions is not None and model._embedder is None:
+                if (
+                    isinstance(dimensions, bool)
+                    or not isinstance(dimensions, int)
+                    or dimensions <= 0
+                ):
+                    raise InvalidModelRequestError(
+                        "The `dimensions` argument must be a positive integer."
+                    )
+                if dimensions > model._native_embedding_dimensions:
+                    raise InvalidModelRequestError(
+                        "The `dimensions` argument must be at most "
+                        f"{model._native_embedding_dimensions} for this model."
+                    )
+                if is_wemm_model(model.model_family.model_name):
+                    model._validate_wemm_dimensions(dimensions)
+            return await enqueue(model, *args, **kwargs)
+
+        return create_embedding
 
     def load(self):
         # TODO: load model
@@ -429,7 +478,10 @@ class SentenceTransformerEmbeddingModel(EmbeddingModel, BatchMixin):
 
         neutralize_broken_torchcodec()
 
-        try:
+        with dependency_import_guard(
+            "sentence_transformers",
+            install_hint="Install with `pip install sentence-transformers`.",
+        ):
             import sentence_transformers
             from sentence_transformers import SentenceTransformer
 
@@ -439,19 +491,6 @@ class SentenceTransformerEmbeddingModel(EmbeddingModel, BatchMixin):
                     "Please upgrade your version via `pip install -U sentence_transformers` or refer to "
                     "https://github.com/UKPLab/sentence-transformers"
                 )
-        except ImportError as e:
-            error_message = "Failed to import module 'SentenceTransformer'"
-            installation_guide = [
-                "Please make sure 'sentence-transformers' is installed. ",
-                "You can install it by `pip install sentence-transformers`\n",
-            ]
-            # Preserve the original exception so that the real root cause is not
-            # swallowed. A common case is a torch/torchvision version mismatch
-            # (e.g. "operator torchvision::nms does not exist"), where the actual
-            # error has nothing to do with sentence-transformers being missing.
-            raise ImportError(
-                f"{error_message}: {e}\n\n{''.join(installation_guide)}"
-            ) from e
 
         class XSentenceTransformer(SentenceTransformer):
             def to(self, *args, **kwargs):
@@ -552,8 +591,35 @@ class SentenceTransformerEmbeddingModel(EmbeddingModel, BatchMixin):
                 **st_kwargs,
             )
 
+        # Our encoding loop needs one padded row per input for token usage,
+        # token embeddings and output ordering. Newer sentence-transformers
+        # automatically packs FA2 inputs without an attention_mask. Keep its
+        # padded layout while preserving the selected attention implementation.
+        for module in self._model.modules():
+            if hasattr(module, "unpad_inputs"):
+                module.unpad_inputs = False
+
         if hasattr(self._model, "tokenizer"):
             self._tokenizer = self._model.tokenizer
+
+        # The dimension getter includes the configured truncation. Query the
+        # untruncated width once, before the model starts serving requests.
+        get_dimension = getattr(self._model, "get_embedding_dimension", None)
+        if get_dimension is None:
+            get_dimension = getattr(
+                self._model, "get_sentence_embedding_dimension", None
+            )
+        if get_dimension is not None:
+            truncate_dim = self._model.truncate_dim
+            try:
+                self._model.truncate_dim = None
+                native_dimensions = get_dimension()
+            finally:
+                self._model.truncate_dim = truncate_dim
+            self._native_embedding_dimensions = (
+                native_dimensions or self.model_family.dimensions
+            )
+
         if is_wemm_model(self.model_family.model_name) and dimensions is not None:
             self._validate_wemm_dimensions(dimensions)
 
@@ -562,7 +628,7 @@ class SentenceTransformerEmbeddingModel(EmbeddingModel, BatchMixin):
         config = self._model[0].auto_model.config
         supported = getattr(config, "matryoshka_dimensions", None)
         if supported is not None and dimensions not in supported:
-            raise ValueError(
+            raise InvalidModelRequestError(
                 f"WeMM-Embedding dimensions must be one of {list(supported)}, got {dimensions}."
             )
 
@@ -581,7 +647,7 @@ class SentenceTransformerEmbeddingModel(EmbeddingModel, BatchMixin):
         jina_prompt_name, jina_task_passthrough = _resolve_jina_task(
             self._model_name, task
         )
-        # v4: put task back into kwargs for model.forward() to consume
+        # v3/v4: put task back into kwargs for model.forward() to consume
         if jina_task_passthrough is not None:
             kwargs["task"] = jina_task_passthrough
 
@@ -608,6 +674,7 @@ class SentenceTransformerEmbeddingModel(EmbeddingModel, BatchMixin):
             convert_to_tensor: bool = False,
             device: str = None,
             normalize_embeddings: bool = False,
+            dimensions: Optional[int] = None,
             **kwargs,
         ):
             """
@@ -621,6 +688,7 @@ class SentenceTransformerEmbeddingModel(EmbeddingModel, BatchMixin):
             :param convert_to_tensor: If true, you get one large tensor as return. Overwrites any setting from convert_to_numpy
             :param device: Which torch.device to use for the computation
             :param normalize_embeddings: If set to true, returned vectors will have length 1. In that case, the faster dot-product (util.dot_score) instead of cosine similarity can be used.
+            :param dimensions: Truncate each embedding to this many dimensions (OpenAI ``dimensions``), before normalization.
 
             :return:
                By default, a list of tensors is returned. If convert_to_tensor, a stacked tensor is returned. If convert_to_numpy, a numpy matrix is returned.
@@ -638,6 +706,8 @@ class SentenceTransformerEmbeddingModel(EmbeddingModel, BatchMixin):
 
             if convert_to_tensor:
                 convert_to_numpy = False
+
+            truncate_dim = model.truncate_dim if dimensions is None else dimensions
 
             if output_value != "sentence_embedding":
                 convert_to_tensor = False
@@ -737,7 +807,7 @@ class SentenceTransformerEmbeddingModel(EmbeddingModel, BatchMixin):
                     from sentence_transformers.util import truncate_embeddings
 
                     out_features["sentence_embedding"] = truncate_embeddings(
-                        out_features["sentence_embedding"], model.truncate_dim
+                        out_features["sentence_embedding"], truncate_dim
                     )
 
                     if output_value == "token_embeddings":
@@ -797,10 +867,14 @@ class SentenceTransformerEmbeddingModel(EmbeddingModel, BatchMixin):
             "gte" in self.model_family.model_name.lower()
             and "qwen2" in self.model_family.model_name.lower()
         ):
+            # Default to the query prompt, but let a request choose its own
+            # (the model card encodes documents with no prompt). A null
+            # `prompt` counts as unset.
+            if kwargs.get("prompt") is None:
+                kwargs.setdefault("prompt_name", "query")
             all_embeddings, all_token_nums, token_counts = encode(
                 self._model,
                 sentences,
-                prompt_name="query",
                 convert_to_numpy=False,
                 **kwargs,
             )
@@ -866,7 +940,6 @@ class SentenceTransformerEmbeddingModel(EmbeddingModel, BatchMixin):
                 )
             dimensions = wemm_kwargs.pop("dimensions", None)
             if dimensions is not None:
-                self._validate_wemm_dimensions(dimensions)
                 wemm_kwargs["truncate_dim"] = dimensions
             wemm_kwargs.setdefault("batch_size", 1)
 

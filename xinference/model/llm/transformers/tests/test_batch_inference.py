@@ -1,3 +1,4 @@
+# CI: linux
 # Copyright 2022-2026 Xinference Holdings Pte. Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,8 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -159,6 +162,114 @@ class _TokenStreamRuntime:
 
     def build_decode_kwargs(self, prompts, req_list, batch_size, seq_len):
         return {"input_ids": torch.ones((len(prompts), 1), dtype=torch.long)}
+
+
+def _load_token_stream_model(monkeypatch, tmp_path, model_class, model_config):
+    family = SimpleNamespace(
+        model_name="test",
+        model_family=None,
+        model_ability=["generate", "chat"],
+        model_specs=[
+            SimpleNamespace(
+                model_revision=None, model_format="pytorch", quantization="none"
+            )
+        ],
+        stop=None,
+        stop_token_ids=None,
+        reasoning_start_tag=None,
+        reasoning_end_tag=None,
+        tool_parser=None,
+    )
+    model = model_class(
+        "test-0",
+        family,
+        str(tmp_path),
+        {"device": "cpu", "enable_thinking": True, **model_config},
+    )
+    fake = Mock(
+        wraps=_TokenStreamModel(),
+        config=SimpleNamespace(max_position_embeddings=32),
+        to=Mock(),
+        get_memory_footprint=Mock(return_value=0),
+    )
+    monkeypatch.setattr(
+        model, "_load_model", lambda **kwargs: (fake, _TokenStreamTokenizer())
+    )
+    runtime = _TokenStreamRuntime()
+    monkeypatch.setattr(model, "build_prefill_kwargs", runtime.build_prefill_kwargs)
+    monkeypatch.setattr(model, "build_decode_kwargs", runtime.build_decode_kwargs)
+    if hasattr(model, "chat"):
+        monkeypatch.setattr(model, "_get_full_prompt", lambda *args: "prompt")
+    model.load()
+    return model
+
+
+@pytest.mark.asyncio
+async def test_single_slot_batch_only_text_model(monkeypatch, tmp_path):
+    from ..core import PytorchChatModel
+
+    results = []
+    for model_config in ({}, {"max_num_seqs": 1}):
+        model = _load_token_stream_model(
+            monkeypatch, tmp_path, PytorchChatModel, model_config
+        )
+        inference = model.batch_inference
+        batches = []
+
+        def infer(requests):
+            if model_config:
+                assert len(requests) == 1
+                if batches and requests[0] is not batches[-1][0]:
+                    assert batches[-1][0].stopped
+            batches.append(tuple(requests))
+            inference(requests)
+
+        monkeypatch.setattr(model, "batch_inference", infer)
+        config = {"max_tokens": 18, "temperature": 0.0, "repetition_penalty": 1.0}
+        try:
+            completion, chat = await asyncio.wait_for(
+                asyncio.gather(
+                    model.generate("prompt", config),
+                    model.chat([{"role": "user", "content": "hi"}], config),
+                ),
+                5,
+            )
+            assert model._batch_scheduler is not None
+            assert model.get_request_priority_capacity() == model_config.get(
+                "max_num_seqs", 16
+            )
+            # Each request spans multiple scheduler steps.
+            if model_config:
+                assert len(batches) > 2
+            results.append(
+                (
+                    completion["choices"][0]["text"],
+                    chat["choices"][0]["message"]["content"],
+                    completion["usage"],
+                    chat["usage"],
+                )
+            )
+        finally:
+            await model.stop_scheduler()
+
+    usage = {"prompt_tokens": 14, "completion_tokens": 18, "total_tokens": 32}
+    expected = ("5" + "2" * 17, "5" + "2" * 17, usage, usage)
+    assert results[0] == results[1] == expected
+
+
+@pytest.mark.asyncio
+async def test_single_slot_keeps_direct_chat(monkeypatch, tmp_path):
+    from ..gemma4 import Gemma4ChatModel
+
+    model = _load_token_stream_model(
+        monkeypatch, tmp_path, Gemma4ChatModel, {"max_num_seqs": 1}
+    )
+    direct = Mock(return_value="direct chat")
+    monkeypatch.setattr(model, "build_direct_chat_result", direct)
+    messages = [{"role": "user", "content": "hi"}]
+    assert model._batch_scheduler is None
+    assert await model.chat(messages) == "direct chat"
+    direct.assert_called_once_with(messages, None)
 
 
 def _make_token_limit_request(
@@ -325,3 +436,81 @@ def test_stop_strings_use_earliest_match(monkeypatch, stream, stop, suffix):
     chunks = [chunk for chunk in request.completion if isinstance(chunk, dict)]
     assert "".join(chunk["choices"][0]["text"] for chunk in chunks) == "hello"
     assert request.finish_reason == "stop"
+
+
+def _chunk(text):
+    return {
+        "id": "test",
+        "object": "text_completion",
+        "created": 0,
+        "model": "seed-oss",
+        "choices": [
+            {"index": 0, "text": text, "finish_reason": None, "logprobs": None}
+        ],
+        "usage": None,
+    }
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("zero_budget_first", [True, False])
+def test_chat_batch_formats_each_request_with_its_own_reasoning_context(
+    stream, zero_budget_first
+):
+    from ... import BUILTIN_LLM_FAMILIES
+    from ...core import LLM, chat_context_var
+    from ..core import PytorchChatModel
+
+    model = object.__new__(PytorchChatModel)
+    model.model_family = next(
+        f for f in BUILTIN_LLM_FAMILIES if f.model_name == "seed-oss"
+    )
+    model.model_uid = "seed-oss"
+    model._tokenizer = None
+    model._context_length = 8192
+    LLM.prepare_parse_reasoning_content(model, True)
+
+    def request(chat_template_kwargs, output):
+        messages = [{"role": "user", "content": "What is 2 + 2?"}]
+        req = InferenceRequest(
+            messages,
+            None,
+            True,
+            "chat",
+            {"stream": stream, "chat_template_kwargs": chat_template_kwargs},
+        )
+        req.sanitized_generate_config = {"max_tokens": 16, "stream_interval": 1}
+        req.output = output
+        return req
+
+    # With thinking_budget=0 the template closes reasoning, so the answer has
+    # no tag; without a budget the model writes its own <seed:think>.
+    zero = request({"thinking_budget": 0}, ["It", " is 4."])
+    default = request(
+        {}, ["<seed:think>", "Two plus two.", "</seed:think>", "It", " is 4."]
+    )
+    batch = [zero, default] if zero_budget_first else [default, zero]
+    token = chat_context_var.set({})
+    try:
+        model.prepare_batch_inference(batch)
+        for req in batch:
+            assert req.error_msg is None
+            if stream:
+                req.completion = ["<bos_stream>"] + [_chunk(t) for t in req.output]
+            else:
+                req.completion = [_chunk("".join(req.output))]
+        model.handle_batch_inference_results(batch)
+    finally:
+        chat_context_var.reset(token)
+
+    def split(req):
+        if not stream:
+            message = req.completion[0]["choices"][0]["message"]
+            return message.get("reasoning_content") or "", message["content"] or ""
+        deltas = [c["choices"][0]["delta"] for c in req.completion]
+        return (
+            "".join(d.get("reasoning_content") or "" for d in deltas),
+            "".join(d.get("content") or "" for d in deltas),
+        )
+
+    assert split(zero) == ("", "It is 4.")
+    assert split(default) == ("Two plus two.", "It is 4.")

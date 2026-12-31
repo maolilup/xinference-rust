@@ -13,6 +13,14 @@
 # limitations under the License.
 
 
+class RequestQueueFullError(RuntimeError):
+    """The request could not obtain a serving slot before its deadline."""
+
+
+class BatchRequestRedirect(Exception):
+    """A queued request was claimed for another replica before inference."""
+
+
 class ModelNotReadyError(Exception):
     """Raised when a model is still loading and cannot serve requests yet."""
 
@@ -28,6 +36,17 @@ class InvalidModelRequestError(ValueError):
         if self.args:
             return str(self.args[0])
         return "Invalid model request."
+
+
+class RequestIdConflictError(Exception):
+    """A request ID is already active or blocked by a previous abort."""
+
+    @property
+    def client_message(self) -> str:
+        """Return the admission message without xoscar's actor prefix."""
+        if self.args:
+            return str(self.args[0])
+        return "Request ID conflicts with an active request or abort block."
 
 
 class InvalidAudioInputError(ValueError):

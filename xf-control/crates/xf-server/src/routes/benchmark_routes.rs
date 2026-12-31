@@ -111,13 +111,13 @@ pub async fn create_benchmark(
             .into_response();
     }
 
-    if let Some(ctx_len) = model.get("context_length").and_then(Value::as_i64) {
-        if config.input_tokens + config.output_tokens > ctx_len {
-            return BenchmarkError::Unprocessable(
-                "Input and output exceed the model context length".into(),
-            )
-            .into_response();
-        }
+    let runtime = state.supervisor.get_model_runtime(&config.model_uid).await.ok();
+    let ctx_len = benchmark_context_limit(runtime.as_ref(), &model);
+    if config.input_tokens.saturating_add(config.output_tokens) > ctx_len {
+        return BenchmarkError::Unprocessable(
+            "Input and output exceed the model context length".into(),
+        )
+        .into_response();
     }
 
     let mut model_meta = serde_json::Map::new();
@@ -320,4 +320,23 @@ pub async fn benchmark_logs(
         Ok(logs) => Json(json!({ "logs": logs })).into_response(),
         Err(e) => e.into_response(),
     }
+}
+
+// A replica may be configured with less context than its model card advertises.
+fn benchmark_context_limit(runtime: Option<&Value>, model: &Value) -> i64 {
+    runtime
+        .and_then(|v| v.get("runtime_context_length"))
+        .and_then(Value::as_i64)
+        .filter(|n| *n > 0)
+        .or_else(|| model.get("context_length").and_then(Value::as_i64))
+        .unwrap_or(1_i64 << 31)
+}
+
+#[test]
+fn benchmark_context_limit_prefers_live_replicas() {
+    let model = json!({"context_length": 8192});
+    let running = json!({"runtime_context_length": 2048});
+    assert_eq!(benchmark_context_limit(Some(&running), &model), 2048);
+    assert_eq!(benchmark_context_limit(Some(&Value::Null), &model), 8192);
+    assert_eq!(benchmark_context_limit(None, &json!({})), 1_i64 << 31);
 }

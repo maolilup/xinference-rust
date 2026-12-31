@@ -48,6 +48,7 @@ from typing import (
     Type,
     TypeVar,
     Union,
+    cast,
     no_type_check,
 )
 
@@ -63,7 +64,9 @@ from ..constants import (
     XINFERENCE_CANCEL_LAUNCH_TIMEOUT,
     XINFERENCE_DISABLE_HEALTH_CHECK,
     XINFERENCE_ENABLE_VIRTUAL_ENV,
+    XINFERENCE_HEALTH_CHECK_FAILURE_THRESHOLD,
     XINFERENCE_HEALTH_CHECK_INTERVAL,
+    XINFERENCE_HEALTH_CHECK_TIMEOUT,
     XINFERENCE_HOME,
     XINFERENCE_LOG_CONSOLE,
     XINFERENCE_LOG_DOWNLOAD_PROGRESS,
@@ -171,7 +174,6 @@ except ImportError:
     VirtualEnvManager = None
 
 if TYPE_CHECKING:
-    from ..extensions import ModelCatalogCredentials
     from .progress_tracker import Progressor
 
 logger = getLogger(__name__)
@@ -192,6 +194,26 @@ _venv_setup_done: Dict[str, str] = {}
 # carry a Rust toolchain; SGLang explicitly supports a pure-Python build for
 # serving workloads that do not use those extensions.
 _sglang_source_build_env_lock = threading.Lock()
+
+
+# Failures that only mean the Supervisor could not be reached in time, not that
+# it forgot this worker. OSError covers ConnectionError and, since Python 3.11,
+# TimeoutError (asyncio.TimeoutError is listed for older interpreters).
+_SUPERVISOR_TRANSPORT_ERRORS = (asyncio.TimeoutError, OSError, xo.ServerClosed)
+
+
+def _supervisor_unreachable_budget() -> float:
+    """Seconds a worker tolerates heartbeat transport failures.
+
+    Mirrors the Supervisor's dead-worker check: a worker is declared dead once
+    its last update is older than XINFERENCE_HEALTH_CHECK_TIMEOUT for
+    XINFERENCE_HEALTH_CHECK_FAILURE_THRESHOLD checks spaced
+    XINFERENCE_HEALTH_CHECK_INTERVAL apart.
+    """
+    return (
+        XINFERENCE_HEALTH_CHECK_TIMEOUT
+        + XINFERENCE_HEALTH_CHECK_FAILURE_THRESHOLD * XINFERENCE_HEALTH_CHECK_INTERVAL
+    )
 
 
 async def _bounded_control_report(owner, key, call, seconds):
@@ -1020,6 +1042,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         ] = None  # type: ignore
         self._pending_cache_inventory_ref = None
         self._pending_control_faults: Dict[str, Dict[str, _ControlFaultModel]] = {}
+        self._recovering_control_faults: Set[str] = set()
         self._retrying_control_faults = False
         self._progress_tracker_ref: Optional[xo.ActorRefType] = None
         self._launch_progressors: Dict[str, "Progressor"] = {}
@@ -1029,6 +1052,11 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         # registration completes. This flag is the source of truth for registration
         # state, used by get_supervisor_ref to decide whether add_worker is needed.
         self._registered: bool = False
+        # (supervisor ref generation, time.monotonic() of the last successful
+        # Supervisor RPC, or of the first transport failure when there was none
+        # on this generation). Keyed by generation so time spent failing
+        # against an old ref never counts toward the current one.
+        self._supervisor_last_contact: Optional[Tuple[int, float]] = None
 
         # Virtual environment management
         self._virtual_env_manager: XinferenceVirtualEnvManager = None  # type: ignore
@@ -1392,6 +1420,17 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
 
     @management_operation
     async def recover_sub_pool(self, address):
+        if getattr(self, "_control_fence", None) is None:
+            return await self._recover_sub_pool(address)
+        if address in self._recovering_control_faults:
+            return
+        self._recovering_control_faults.add(address)
+        try:
+            return await self._recover_sub_pool(address)
+        finally:
+            self._recovering_control_faults.discard(address)
+
+    async def _recover_sub_pool(self, address):
         logger.warning("Process %s is down.", address)
         fence = getattr(self, "_control_fence", None)
         pending = None
@@ -2233,7 +2272,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             await fence.checkpoint()
         try:
             method = getattr(supervisor_ref, method_name)
-            return await _bounded_control_report(
+            result = await _bounded_control_report(
                 self,
                 method_name,
                 lambda: xo.wait_for(
@@ -2244,12 +2283,54 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             )
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as error:
+            if isinstance(error, _SUPERVISOR_TRANSPORT_ERRORS):
+                # A timeout or connection error says nothing about whether the
+                # Supervisor still knows this worker; it is usually a network
+                # blip. Re-registering replays every replica, so keep the
+                # cached refs until the Supervisor has been unreachable for as
+                # long as it waits before declaring this worker dead. Measuring
+                # time rather than counting failures treats instant connection
+                # errors and full-length timeouts alike. Status reports ride on
+                # the heartbeat's verdict. Any other error (e.g.
+                # WorkerNotRegisteredError from report_worker_status after a
+                # Supervisor restart) still drops the refs immediately.
+                if method_name != "receive_heartbeat":
+                    raise
+                now = time.monotonic()
+                last_contact = self._supervisor_last_contact
+                if last_contact is None or last_contact[0] != supervisor_generation:
+                    last_contact = (supervisor_generation, now)
+                    self._supervisor_last_contact = last_contact
+                unreachable_for = now - last_contact[1]
+                budget = _supervisor_unreachable_budget()
+                if unreachable_for < budget:
+                    logger.debug(
+                        "Supervisor heartbeat failed with %s(%s); unreachable "
+                        "for %.1fs of %.1fs, keeping supervisor references",
+                        type(error).__name__,
+                        error,
+                        unreachable_for,
+                        budget,
+                    )
+                    raise
+                logger.warning(
+                    "Supervisor unreachable for %.1fs (budget %.1fs), last "
+                    "heartbeat error %s(%s); dropping supervisor references "
+                    "to re-register",
+                    unreachable_for,
+                    budget,
+                    type(error).__name__,
+                    error,
+                )
+            self._supervisor_last_contact = None
             self._clear_supervisor_refs(
                 expected_supervisor_ref=supervisor_ref,
                 expected_generation=supervisor_generation,
             )
             raise
+        self._supervisor_last_contact = (supervisor_generation, time.monotonic())
+        return result
 
     async def _call_supervisor(
         self,
@@ -2602,6 +2683,14 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                     "instance_created_ts": created_ts,
                 }
             )
+            policy = launch_args.get(
+                "_replica_autoscaling", launch_args.get("_embedding_autoscaling")
+            )
+            if policy is not None:
+                replica_states[-1]["replica_autoscaling"] = policy
+                replica_states[-1]["model_type"] = launch_args.get("model_type")
+                if "_embedding_autoscaling" in launch_args:
+                    replica_states[-1]["embedding_autoscaling"] = policy
         return replica_states
 
     @staticmethod
@@ -3095,6 +3184,10 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         pool_kwargs = (
             {} if external_address is None else {"external_address": external_address}
         )
+        if model_uid:
+            # Apply the model process identity to rank and generation subpools
+            # as well as to the primary replica.
+            env = {**(env or {}), "XINFERENCE_MODEL_UID": model_uid}
         async with self._subpool_creation_lock:
             # A failed candidate spawn must never reap pools that were already
             # serving before this call, even if their bootstrap command matches.
@@ -3198,10 +3291,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             )
             env[env_name] = ",".join([str(dev) for dev in devices])
 
-        # G: inject model_uid into the sub-pool env dict (not os.environ).
-        # os.environ mutation is thread-unsafe under concurrent launches and
-        # ineffective (the sub-pool is forked from this env dict). Passing it
-        # here lets the sub-pool and its vLLM descendants inherit the tag.
+        # Keep the launch identity with the allocated environment.
         env["XINFERENCE_MODEL_UID"] = model_uid
 
         return env, [str(dev) for dev in devices]
@@ -3413,157 +3503,45 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         else:
             raise ValueError(f"Unsupported model type: {model_type}")
 
-    @log_async(logger=logger)
+    @log_async(logger=logger, ignore_kwargs=["catalog"])
     @management_operation
     async def update_model_type(
         self,
         model_type: str,
+        commit: str,
         *,
-        credentials: Optional["ModelCatalogCredentials"] = None,
+        catalog: List[Dict[str, Any]],
         model_name: Optional[str] = None,
     ) -> None:
-        """
-        Download a model category or one named model and reload its catalog.
+        """Validate and install the GitHub catalog resolved by the Supervisor."""
+        from importlib import import_module
 
-        Args:
-            model_type: Type of model (LLM, embedding, image, etc.)
-            model_name: Refresh only this model when provided.
-        """
-        import requests
-
-        from ..extensions import ModelCatalogCredentials
+        from .._model_catalog import MODEL_KINDS
         from .exceptions import ModelCatalogUpdateError
-        from .model_catalog import validate_catalog_model_name
+        from .model_catalog import github_catalog_path, store_model_catalog
 
-        validate_catalog_model_name(model_name)
+        model_type = model_type.lower()
+        if model_type not in MODEL_KINDS:
+            raise ValueError(f"Unsupported catalog type: {model_type}")
 
-        if credentials is not None and not isinstance(
-            credentials, ModelCatalogCredentials
-        ):
-            raise ValueError("Invalid model catalog credentials")
-
-        supported_types = list(self._custom_register_type_to_cls.keys())
-
-        normalized_for_validation = model_type
-        if model_type.lower() == "llm" and "LLM" in supported_types:
-            normalized_for_validation = "LLM"
-        elif model_type.lower() == "llm" and "llm" in supported_types:
-            normalized_for_validation = "llm"
-
-        if normalized_for_validation not in supported_types:
-            logger.error(f"Unsupported model type: {normalized_for_validation}")
-            raise ValueError(
-                f"Unsupported model type '{model_type}'. "
-                f"Supported types are: {', '.join(supported_types)}"
-            )
-
-        # Construct the URL to download JSON
-        url = (
-            "https://model.xinference.io/api/models/download"
-            f"?model_type={model_type.lower()}"
-        )
-        if model_name is not None:
-            from urllib.parse import urlencode
-
-            url += "&" + urlencode({"model_name": model_name, "include_readme": "true"})
-
-        status_code = None
-        stage = "download"
+        module = import_module(f"xinference.model.{model_type}")
         try:
-            # Download JSON from remote API. Run the blocking request in a
-            # worker thread so it does not freeze the actor's event loop.
-            request_options: Dict[str, Any] = {"timeout": 30}
-            if credentials is not None:
-                request_options["allow_redirects"] = False
-                request_options["headers"] = {"X-Models-Token": credentials.token}
-            response = await asyncio.to_thread(requests.get, url, **request_options)
-            status_code = response.status_code
-            if credentials is not None and 300 <= status_code < 400:
-                raise ValueError("Model catalog redirects are not supported")
-            response.raise_for_status()
-
-            # Parse JSON response
-            stage = "decode"
-            model_data = response.json()
-
-            # Store the JSON data using CacheManager as built-in models
-            stage = "store"
-            await self._store_complete_model_configurations(
-                model_type, model_data, model_name=model_name
-            )
-
-            # Dynamically reload built-in models to make them immediately available
-            try:
-                from importlib import import_module
-
-                if model_type.lower() in (
-                    "llm",
-                    "embedding",
-                    "audio",
-                    "image",
-                    "rerank",
-                    "video",
-                    "world",
-                ):
-                    module = import_module(f"xinference.model.{model_type.lower()}")
-                    module.register_builtin_model()
-                else:
-                    logger.warning(
-                        f"No dynamic loading available for model type: {model_type}"
-                    )
-            except Exception as e:
-                logger.error("Error reloading built-in models (%s)", type(e).__name__)
-                # Don't fail the update if reload fails, just log the error
-
-        except Exception as e:
-            # Remote errors can echo request headers. Do not put their message
-            # or chained traceback in actor/API logs or client responses.
-            logger.error(
-                "Model catalog update failed (stage=%s, error=%s, status=%s)",
-                stage,
-                type(e).__name__,
-                status_code,
-            )
-            raise ModelCatalogUpdateError(
-                "Failed to update model configurations"
-            ) from None
-
-    async def _store_complete_model_configurations(
-        self, model_type: str, model_data, *, model_name: Optional[str] = None
-    ):
-        """
-        Publish a complete catalog or merge one model into the downloaded file.
-
-        Args:
-            model_type: Type of model (as provided by user, e.g., "llm")
-            model_data: JSON data containing model configurations (complete array)
-            model_name: Limit the update to this model when provided.
-        """
-        from ..constants import XINFERENCE_MODEL_DIR
-        from .model_catalog import store_model_catalog
-
-        try:
-            model_type_lower = model_type.lower()
-
-            # Use the unified JSON file path (same as original update_model_type logic)
-            builtin_dir = os.path.join(
-                XINFERENCE_MODEL_DIR, "v2", "builtin", model_type_lower
-            )
-            json_file_path = os.path.join(
-                builtin_dir, f"{model_type_lower}_models.json"
-            )
-
-            await asyncio.to_thread(
-                store_model_catalog,
-                pathlib.Path(json_file_path),
-                model_data,
+            # Reload publishes process-global registries on the actor loop.
+            # Keeping it with the file transaction also lets us restore the
+            # previous catalog if an engine cannot register a new definition.
+            store_model_catalog(
+                github_catalog_path(model_type),
+                catalog,
                 model_name=model_name,
                 model_type=model_type,
+                reload_catalog=module.register_builtin_model,
+                github_commit=commit,
             )
-
         except Exception as e:
-            logger.error("Error storing model configurations (%s)", type(e).__name__)
-            raise ValueError("Failed to store model configurations") from None
+            logger.error(
+                "GitHub model catalog installation failed (%s)", type(e).__name__
+            )
+            raise ModelCatalogUpdateError("Failed to install model catalog") from None
 
     @log_async(logger=logger)
     async def list_model_registrations(
@@ -5205,6 +5183,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         model_path: Optional[str],
         model_kwargs: Dict[str, Any],
         completion_stage: str,
+        model_python_executable: Optional[str] = None,
     ) -> Tuple[Any, CancellableDownloader]:
         """Download/cache model artifacts for launch and cache-only operations.
 
@@ -5213,6 +5192,14 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         GGUF, and lightning artifacts).  This helper deliberately stops before
         virtualenv preparation, sub-pool creation, actor creation, and ``load``.
         """
+        if model_type.lower() == "audio":
+            # Derive startup context here, overriding any client-supplied
+            # kwargs. Only the trusted selected interpreter may be probed.
+            model_kwargs = {
+                **model_kwargs,
+                "_xinference_cache_only": completion_stage == "completed",
+                "_xinference_model_python_executable": model_python_executable,
+            }
         upload_progress_task: Optional[asyncio.Task] = None
         succeeded_event = threading.Event()
         downloader = CancellableDownloader(cancelled_event=download_info.cancel_event)
@@ -5379,6 +5366,12 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
 
                 model_kwargs = kwargs.copy()
                 model_kwargs["enable_virtual_env"] = enable_virtual_env
+                if model_type == "LLM":
+                    model_kwargs["_xinference_cache_only"] = True
+                if model_type.lower() == "image":
+                    # Cache-only operations intentionally require no runnable
+                    # image runtime or allocated accelerator.
+                    model_kwargs["_xinference_skip_runtime_preflight"] = True
                 if (
                     model_type.lower() == "video"
                     and model_engine
@@ -5461,6 +5454,11 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         launch_args.pop("kwargs")
         launch_args.update(kwargs)
         launch_args["launch_ts"] = int(time.time())
+        autoscaling = kwargs.pop(
+            "_replica_autoscaling", kwargs.pop("_embedding_autoscaling", None)
+        )
+        if autoscaling is not None and n_worker != 1:
+            raise ValueError("Automatic replica changes require one worker per replica")
         from ..model.llm.context_length import validate_context_length_launch
 
         validate_context_length_launch(model_type, model_engine, kwargs)
@@ -5764,11 +5762,184 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                                 )
                             )
 
+                        dependency_install_details: Dict[str, Any] = {}
+                        virtual_env_fingerprint = None
+
+                        async def prepare_model_environment(
+                            family, resolved_model_format
+                        ):
+                            nonlocal virtual_env_fingerprint
+                            if virtual_env_manager:
+                                progressor.set_progress(
+                                    0.0,
+                                    "Waiting to prepare model dependencies",
+                                    {
+                                        "stage": "waiting_for_dependencies",
+                                        "updated_at": time.time(),
+                                    },
+                                )
+
+                                def report_install_stage(stage: str) -> None:
+                                    dependency_install_details[
+                                        "dependency_install_status"
+                                    ] = "performed"
+                                    progressor.set_progress(
+                                        0.0,
+                                        "Installing model dependencies",
+                                        {"stage": stage, "updated_at": time.time()},
+                                    )
+
+                                def report_install_progress(
+                                    completed: int, total: int, plan: List[str]
+                                ) -> None:
+                                    dependency_install_details.update(
+                                        dependency_install_completed=completed,
+                                        dependency_install_total=total,
+                                        dependency_install_plan=plan,
+                                    )
+                                    progressor.set_progress(
+                                        0.0,
+                                        "Installing model dependencies",
+                                        {
+                                            "stage": "installing_dependencies",
+                                            "dependency_install_completed": completed,
+                                            "dependency_install_total": total,
+                                            "dependency_install_plan": plan,
+                                            "updated_at": time.time(),
+                                        },
+                                    )
+
+                                prepare_task = asyncio.create_task(
+                                    asyncio.to_thread(
+                                        self._prepare_virtual_env,
+                                        virtual_env_manager,
+                                        family.virtualenv,
+                                        virtual_env_packages,
+                                        model_engine,
+                                        model_name=model_name,
+                                        architectures=getattr(
+                                            family,
+                                            "_resolve_architectures",
+                                            lambda: None,
+                                        )(),
+                                        model_format=resolved_model_format,
+                                        virtual_env_find_links=virtual_env_find_links,
+                                        virtual_env_index_url=virtual_env_index_url,
+                                        virtual_env_extra_index_urls=virtual_env_extra_index_urls,
+                                        model_uid=model_uid,
+                                        reserve_usage=self._reserve_virtual_env_usage,
+                                        release_usage=self._release_virtual_env_usage,
+                                        report_install_stage=report_install_stage,
+                                        report_install_progress=report_install_progress,
+                                    )
+                                )
+                                try:
+                                    virtual_env_fingerprint = await asyncio.shield(
+                                        prepare_task
+                                    )
+                                except asyncio.CancelledError:
+                                    # asyncio.to_thread cannot stop the underlying
+                                    # installer. Wait for it to leave the path lock
+                                    # before releasing the usage reservation.
+                                    try:
+                                        await prepare_task
+                                    except Exception:
+                                        pass
+                                    raise
+                                assert virtual_env_fingerprint is not None
+                                if (
+                                    "dependency_install_status"
+                                    not in dependency_install_details
+                                ):
+                                    dependency_install_details[
+                                        "dependency_install_status"
+                                    ] = "skipped"
+                                self._activate_virtual_env_usage(
+                                    virtual_env_path,
+                                    virtual_env_fingerprint,
+                                    model_uid,
+                                )
+                                launch_info.virtual_env_manager = virtual_env_manager
+
                         progressor = await self._get_progressor(
                             "launching-" + model_uid, launch=True
                         )
                         # split into download and launch
                         progressor.split_stages(2, stage_weight=[0, 0.8, 1.0])
+                        if model_type.lower() == "image":
+                            from ..model.image.core import (
+                                match_diffusion as match_image_diffusion,
+                            )
+                            from ..model.image.engine_family import IMAGE_ENGINES
+
+                            image_params: List[Dict[str, Any]] = next(
+                                (
+                                    params
+                                    for engine, params in IMAGE_ENGINES.get(
+                                        model_name, {}
+                                    ).items()
+                                    if engine.lower()
+                                    == (model_engine or "diffusers").lower()
+                                ),
+                                [],
+                            )
+                            preflight_class = next(
+                                (
+                                    param["image_class"]
+                                    for param in image_params
+                                    if callable(
+                                        getattr(param["image_class"], "preflight", None)
+                                    )
+                                ),
+                                None,
+                            )
+                            if preflight_class is not None:
+                                image_hub = cast(
+                                    Optional[
+                                        Literal[
+                                            "huggingface",
+                                            "modelscope",
+                                            "openmind_hub",
+                                            "csghub",
+                                        ]
+                                    ],
+                                    resolve_model_download_hub(
+                                        download_hub, model_path
+                                    ),
+                                )
+                                family = match_image_diffusion(model_name, image_hub)
+                                await prepare_model_environment(
+                                    family, preflight_class.engine_model_format
+                                )
+                                if launch_info.cancel_event.is_set():
+                                    raise RuntimeError(
+                                        f"Launch cancelled before runtime preflight: {model_uid}"
+                                    )
+                                preflight_config = (
+                                    family.default_model_config or {}
+                                ).copy()
+                                preflight_config.update(kwargs)
+                                await asyncio.to_thread(
+                                    preflight_class.preflight,
+                                    python_executable=subpool_python_path
+                                    or sys.executable,
+                                    env=subpool_alloc_env,
+                                    device=preflight_config.get("device"),
+                                    cpu_offload=preflight_config.get(
+                                        "cpu_offload", True
+                                    ),
+                                )
+                                # The target environment was checked above. The
+                                # factory runs on the worker and must not repeat
+                                # this check against its unrelated dependencies.
+                                model_kwargs["_xinference_skip_runtime_preflight"] = (
+                                    True
+                                )
+
+                        if launch_info.cancel_event.is_set():
+                            raise RuntimeError(
+                                f"Launch cancelled before model download: {model_uid}"
+                            )
                         model, downloader = await self._download_model_files(
                             operation_uid=model_uid,
                             request_id="launching-" + model_uid,
@@ -5785,6 +5956,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                             model_path=model_path,
                             model_kwargs=model_kwargs,
                             completion_stage="loading",
+                            model_python_executable=subpool_python_path,
                         )
 
                         context_env = getattr(model, "_auto_yarn_env", None)
@@ -5806,101 +5978,13 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                         check_cancel()
 
                         progressor.activate_stage()
-                        # install packages in virtual env
-                        dependency_install_details: Dict[str, Any] = {}
-                        if virtual_env_manager:
-                            progressor.set_progress(
-                                0.0,
-                                "Waiting to prepare model dependencies",
-                                {
-                                    "stage": "waiting_for_dependencies",
-                                    "updated_at": time.time(),
-                                },
+                        if virtual_env_fingerprint is None:
+                            await prepare_model_environment(
+                                model.model_family,
+                                self._resolve_virtualenv_model_format(
+                                    model, model_format
+                                ),
                             )
-
-                            def report_install_stage(stage: str) -> None:
-                                dependency_install_details[
-                                    "dependency_install_status"
-                                ] = "performed"
-                                progressor.set_progress(
-                                    0.0,
-                                    "Installing model dependencies",
-                                    {"stage": stage, "updated_at": time.time()},
-                                )
-
-                            def report_install_progress(
-                                completed: int, total: int, plan: List[str]
-                            ) -> None:
-                                dependency_install_details.update(
-                                    dependency_install_completed=completed,
-                                    dependency_install_total=total,
-                                    dependency_install_plan=plan,
-                                )
-                                progressor.set_progress(
-                                    0.0,
-                                    "Installing model dependencies",
-                                    {
-                                        "stage": "installing_dependencies",
-                                        "dependency_install_completed": completed,
-                                        "dependency_install_total": total,
-                                        "dependency_install_plan": plan,
-                                        "updated_at": time.time(),
-                                    },
-                                )
-
-                            prepare_task = asyncio.create_task(
-                                asyncio.to_thread(
-                                    self._prepare_virtual_env,
-                                    virtual_env_manager,
-                                    model.model_family.virtualenv,
-                                    virtual_env_packages,
-                                    model_engine,
-                                    model_name=model_name,
-                                    architectures=getattr(
-                                        model.model_family,
-                                        "_resolve_architectures",
-                                        lambda: None,
-                                    )(),
-                                    model_format=self._resolve_virtualenv_model_format(
-                                        model, model_format
-                                    ),
-                                    virtual_env_find_links=virtual_env_find_links,
-                                    virtual_env_index_url=virtual_env_index_url,
-                                    virtual_env_extra_index_urls=virtual_env_extra_index_urls,
-                                    model_uid=model_uid,
-                                    reserve_usage=self._reserve_virtual_env_usage,
-                                    release_usage=self._release_virtual_env_usage,
-                                    report_install_stage=report_install_stage,
-                                    report_install_progress=report_install_progress,
-                                )
-                            )
-                            try:
-                                virtual_env_fingerprint = await asyncio.shield(
-                                    prepare_task
-                                )
-                            except asyncio.CancelledError:
-                                # asyncio.to_thread cannot stop the underlying
-                                # installer. Wait for it to leave the path lock
-                                # before releasing the usage reservation.
-                                try:
-                                    await prepare_task
-                                except Exception:
-                                    pass
-                                raise
-                            assert virtual_env_fingerprint is not None
-                            if (
-                                "dependency_install_status"
-                                not in dependency_install_details
-                            ):
-                                dependency_install_details[
-                                    "dependency_install_status"
-                                ] = "skipped"
-                            self._activate_virtual_env_usage(
-                                virtual_env_path,
-                                virtual_env_fingerprint,
-                                model_uid,
-                            )
-                            launch_info.virtual_env_manager = virtual_env_manager
 
                         progressor.set_progress(
                             0.1,
@@ -5964,6 +6048,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                             driver_info=driver_info,
                             model_engine=model_engine,
                             model_python_executable=model_python_executable,
+                            replica_admission=autoscaling,
                             **(
                                 {"worker_status_token": status_token}
                                 if status_token is not None
@@ -7349,9 +7434,13 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         by report_status -> report_worker_status path, per supervisor's
         receive_heartbeat design contract (supervisor.py).
 
-        A transport failure invalidates the cached supervisor references so the
-        next attempt can refresh a supervisor whose internal address changed
-        after a restart.
+        Once transport failures have left the Supervisor unreachable for as
+        long as it waits before declaring this worker dead (see
+        _supervisor_unreachable_budget), the cached supervisor references are
+        invalidated so a later registration can refresh a supervisor whose
+        internal address changed after a restart. A shorter network blip keeps
+        the references (and the registration), so it does not trigger a full
+        replica replay.
         """
         await self._call_supervisor(
             "receive_heartbeat",

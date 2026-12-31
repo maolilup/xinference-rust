@@ -12,6 +12,7 @@ use crate::catalog_updater::{
     stage_downloaded_catalog,
 };
 use crate::catalog_validation::record_name;
+use crate::github_catalog::{Snapshot, Stored};
 use crate::model_type::ModelType;
 use crate::registry_facade::RegistryError;
 
@@ -79,6 +80,26 @@ impl BuiltinCatalog {
         Ok(())
     }
 
+    pub(crate) fn publish_github(
+        &self,
+        kind: ModelType,
+        snapshot: Snapshot,
+    ) -> Result<(), RegistryError> {
+        let _publication = self.publication.lock().unwrap();
+        let root = self.downloaded_dir.with_file_name("github");
+        let target = downloaded_catalog_path(&root, kind);
+        let _lock = lock_downloaded_catalog(&target)?;
+        let stored = Stored::prepare(&target, kind, snapshot)?;
+        let staged = stage_downloaded_catalog(&target, &stored)?;
+        let base = load_builtin_catalog(&self.packaged_dir)?;
+        let legacy = overlay_legacy(base.entries, &self.downloaded_dir, None);
+        let updated = overlay_github(legacy, &root, Some((kind, stored)));
+        let mut entries = self.entries.write().unwrap();
+        replace_downloaded_catalog(staged, &target)?;
+        *entries = updated;
+        Ok(())
+    }
+
     fn prepare_snapshot(
         &self,
         candidate: Option<(ModelType, Vec<Value>)>,
@@ -98,6 +119,55 @@ fn downloaded_catalog_path(root: &Path, model_type: ModelType) -> PathBuf {
 }
 
 fn overlay_downloaded_builtins(
+    base: Vec<CatalogEntry>,
+    dir: &Path,
+    candidate: Option<(ModelType, Vec<Value>)>,
+) -> Vec<CatalogEntry> {
+    overlay_github(
+        overlay_legacy(base, dir, candidate),
+        &dir.with_file_name("github"),
+        None,
+    )
+}
+
+fn overlay_github(
+    mut base: Vec<CatalogEntry>,
+    root: &Path,
+    mut candidate: Option<(ModelType, Stored)>,
+) -> Vec<CatalogEntry> {
+    for kind in ModelType::ALL {
+        if kind == ModelType::Flexible {
+            continue;
+        }
+        let stored = if candidate.as_ref().is_some_and(|(mt, _)| *mt == kind) {
+            candidate.take().unwrap().1
+        } else {
+            let Ok(value) = Stored::read(&downloaded_catalog_path(root, kind), kind) else {
+                continue;
+            };
+            value
+        };
+        if !stored.complete && stored.models.is_empty() {
+            continue;
+        }
+        let names: HashSet<_> = stored.models.iter().filter_map(record_name).collect();
+        base.retain(|e| {
+            e.model_type != kind
+                || (!stored.complete
+                    && !names.contains(e.model_name.as_str())
+                    && !(kind == ModelType::World
+                        && e.raw["model_family"]
+                            .as_str()
+                            .is_some_and(|f| names.contains(f))))
+        });
+        for row in stored.models {
+            append_builtin_record(kind, row, true, &mut base)
+        }
+    }
+    base
+}
+
+fn overlay_legacy(
     mut base: Vec<CatalogEntry>,
     downloaded_dir: &Path,
     mut candidate: Option<(ModelType, Vec<Value>)>,
@@ -124,9 +194,13 @@ fn overlay_downloaded_builtins(
             append_builtin_record(model_type, item, true, &mut additions);
         }
         if !additions.is_empty() {
-            let downloaded_names: HashSet<_> = additions.iter().map(|entry| entry.model_name.as_str()).collect();
+            let downloaded_names: HashSet<_> = additions
+                .iter()
+                .map(|entry| entry.model_name.as_str())
+                .collect();
             base.retain(|entry| {
-                !(entry.model_type == model_type && downloaded_names.contains(entry.model_name.as_str()))
+                !(entry.model_type == model_type
+                    && downloaded_names.contains(entry.model_name.as_str()))
             });
             base.extend(additions);
         }
@@ -320,17 +394,28 @@ mod tests {
         assert_eq!(entries[0].model_name, "LingBot-World-V2-14B-Causal-Fast");
         assert_eq!(entries[0].raw["model_format"], "pytorch");
         assert_eq!(entries[0].raw["virtualenv"]["packages"], json!(["torch"]));
-        assert_eq!(entries[0].raw["model_src"]["huggingface"]["model_id"], "org/fast");
+        assert_eq!(
+            entries[0].raw["model_src"]["huggingface"]["model_id"],
+            "org/fast"
+        );
         assert!(entries[0].raw.get("model_specs").is_none());
         drop(entries);
 
         let mut overlay = family;
-        overlay[0]["model_specs"][0]["model_src"]["huggingface"]["model_id"] = json!("org/fast-updated");
-        fs::write(downloaded_catalog_path(&downloaded, ModelType::World), overlay.to_string()).unwrap();
+        overlay[0]["model_specs"][0]["model_src"]["huggingface"]["model_id"] =
+            json!("org/fast-updated");
+        fs::write(
+            downloaded_catalog_path(&downloaded, ModelType::World),
+            overlay.to_string(),
+        )
+        .unwrap();
         let (catalog, _) = BuiltinCatalog::load(packaged, downloaded).unwrap();
         let entries = catalog.entries();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].raw["model_src"]["huggingface"]["model_id"], "org/fast-updated");
+        assert_eq!(
+            entries[0].raw["model_src"]["huggingface"]["model_id"],
+            "org/fast-updated"
+        );
     }
 
     #[test]
@@ -375,7 +460,8 @@ mod tests {
         assert!(names.contains(&"concurrent-alpha".to_string()));
         assert!(names.contains(&"concurrent-beta".to_string()));
 
-        let on_disk_before = fs::read_to_string(downloaded_catalog_path(&downloaded, ModelType::Llm)).unwrap();
+        let on_disk_before =
+            fs::read_to_string(downloaded_catalog_path(&downloaded, ModelType::Llm)).unwrap();
         let disk_rows: Vec<Value> = serde_json::from_str(&on_disk_before).unwrap();
         assert_eq!(disk_rows.len(), 2);
 
@@ -394,8 +480,48 @@ mod tests {
             Err(RegistryError::UpstreamFetch(_))
         ));
 
-        let on_disk_after = fs::read_to_string(downloaded_catalog_path(&downloaded, ModelType::Llm)).unwrap();
+        let on_disk_after =
+            fs::read_to_string(downloaded_catalog_path(&downloaded, ModelType::Llm)).unwrap();
         assert_eq!(on_disk_after, on_disk_before);
         assert_eq!(catalog.entries().len(), 2);
+    }
+
+    #[test]
+    fn github_catalog_full_then_single_preserves_snapshot_on_reload_and_error() {
+        let dir = tempdir().unwrap();
+        let packaged = dir.path().join("packaged");
+        let downloaded = dir.path().join("builtin");
+        let root = packaged.join("llm/models");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("old.json"),
+            json!([valid_llm_entry("old")]).to_string(),
+        )
+        .unwrap();
+        let (catalog, _) = BuiltinCatalog::load(packaged, downloaded).unwrap();
+        let publish = |name: Option<&str>, row: Value| {
+            catalog.publish_github(
+                ModelType::Llm,
+                Snapshot {
+                    commit: "a".repeat(40),
+                    name: name.map(str::to_owned),
+                    records: vec![row],
+                },
+            )
+        };
+        publish(Some("alpha"), valid_llm_entry("alpha")).unwrap();
+        assert_eq!(catalog.entries().len(), 2);
+        publish(None, valid_llm_entry("beta")).unwrap();
+        publish(Some("gamma"), valid_llm_entry("gamma")).unwrap();
+        assert!(publish(None, json!({})).is_err());
+        catalog.reload().unwrap();
+        let entries = catalog.entries();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| e.model_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["beta", "gamma"]
+        );
     }
 }

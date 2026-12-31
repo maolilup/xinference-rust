@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import functools
 import importlib.util
 import inspect
@@ -56,11 +57,15 @@ from ...types import (
     CompletionUsage,
     ToolCallDelta,
 )
+from ...utils import dependency_import_guard
 from .core import chat_context_var
 from .media import load_media_bytes
 from .reasoning_parser import ReasoningParser
-from .tool_parsers.abstract_tool_parser import request_tools_var
+from .tool_parsers.abstract_tool_parser import ToolArgumentsDelta, request_tools_var
+from .tool_parsers.argument_stream import ArgumentStream
 from .tool_parsers.glm4_tool_parser import Glm4ToolParser
+from .tool_parsers.llama3_tool_parser import Llama3StreamState, Llama3ToolParser
+from .tool_parsers.qwen_tool_parser import QwenToolParser
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +230,92 @@ MINICPM5_TOOL_CALL_FAMILY: Set[str] = set()
 
 QWEN_TOOL_CALL_SYMBOLS = ["<tool_call>", "</tool_call>"]
 
+# Chat-context key an engine sets when a stream asked for
+# ``stream_options.continuous_usage_stats``.
+CONTINUOUS_USAGE_CONTEXT_KEY = "_continuous_usage"
+
+
+def continuous_usage_requested(generate_config: Optional[Dict[str, Any]]) -> bool:
+    """Whether a stream asked for cumulative usage on every chunk.
+
+    Mirrors the OpenAI-compatible servers of vLLM and SGLang:
+    ``continuous_usage_stats`` takes effect together with ``include_usage``.
+    Read it before generation, since engines consume ``include_usage``.
+    """
+    options = (generate_config or {}).get("stream_options")
+    return (
+        isinstance(options, dict)
+        and options.get("include_usage") is True
+        and options.get("continuous_usage_stats") is True
+    )
+
+
+class _UsageTracker:
+    """The latest cumulative usage an engine reported on its raw chunks.
+
+    Every engine supplies its own counters (prompt, completion and cached
+    tokens so far) on raw completion chunks; the chat conversion attaches the
+    latest value to each chat chunk with choices, so usage never decreases.
+    """
+
+    __slots__ = ("usage",)
+
+    def __init__(self) -> None:
+        self.usage: Optional[Dict[str, Any]] = None
+
+    @classmethod
+    def from_context(cls, ctx: Optional[Dict[str, Any]]) -> Optional["_UsageTracker"]:
+        return cls() if ctx and ctx.get(CONTINUOUS_USAGE_CONTEXT_KEY) else None
+
+    def _observe(self, chunk: Any) -> None:
+        usage = chunk.get("usage") if isinstance(chunk, dict) else None
+        if usage:
+            self.usage = usage
+
+    def track(self, chunks: Iterator[CompletionChunk]) -> Iterator[CompletionChunk]:
+        try:
+            for chunk in chunks:
+                self._observe(chunk)
+                yield chunk
+        finally:
+            close = getattr(chunks, "close", None)
+            if close is not None:
+                close()
+
+    async def atrack(
+        self, chunks: AsyncGenerator[CompletionChunk, None]
+    ) -> AsyncGenerator[CompletionChunk, None]:
+        try:
+            async for chunk in chunks:
+                self._observe(chunk)
+                yield chunk
+        finally:
+            await chunks.aclose()
+
+    def stamp(self, chunk: ChatCompletionChunk) -> ChatCompletionChunk:
+        if chunk.get("choices") and chunk.get("usage") is None and self.usage:
+            usage = ChatModelMixin._sanitize_usage(copy.deepcopy(self.usage))
+            if usage is not None:
+                chunk["usage"] = usage
+        return chunk
+
+
+def _stamp_usage(
+    tracker: Optional[_UsageTracker], chunk: ChatCompletionChunk
+) -> ChatCompletionChunk:
+    return chunk if tracker is None else tracker.stamp(chunk)
+
+
+def with_continuous_usage(
+    ctx: Optional[Dict[str, Any]], requested: bool
+) -> Dict[str, Any]:
+    """Mark a chat context so its stream conversion attaches running usage.
+
+    The key is always written, so a client-supplied ``chat_template_kwargs``
+    entry of the same name can never enable it.
+    """
+    return {**(ctx or {}), CONTINUOUS_USAGE_CONTEXT_KEY: requested}
+
 
 class ChatModelMixin:
     def __init__(self):
@@ -305,11 +396,9 @@ class ChatModelMixin:
         """
         Copied from transformers source code.
         """
-        try:
+        with dependency_import_guard("jinja2"):
             from jinja2.exceptions import TemplateError
             from jinja2.sandbox import ImmutableSandboxedEnvironment
-        except ImportError:
-            raise ImportError("xinference requires jinja2 to be installed.")
 
         def raise_exception(message):
             raise TemplateError(message)
@@ -407,7 +496,7 @@ class ChatModelMixin:
         # Non-mutating: callers may reuse the input `messages` for history
         # tracking / logging / serialization, so we deep-copy only the
         # affected message + tool_call + function dict when a string
-        # argument is successfully parsed. Messages without string
+        # argument is blank or successfully parsed. Messages without string
         # arguments are returned by reference (no copy).
         normalized: List[Dict] = []
         for message in messages:
@@ -418,8 +507,9 @@ class ChatModelMixin:
             if not isinstance(tool_calls, list):
                 normalized.append(message)
                 continue
-            # Identify indices that need rewriting (string arguments that
-            # parse successfully into a JSON object). Malformed JSON and
+            # Identify indices that need rewriting (blank string arguments,
+            # and string arguments that parse successfully into a JSON
+            # object). Malformed JSON and
             # non-object JSON values (e.g. `"[]"`, `"null"`, `"1"`) are
             # left as-is: the Qwen templates iterate `tool_call.arguments|items`
             # which only works on mappings, so non-object values would still
@@ -435,7 +525,12 @@ class ChatModelMixin:
                 if not isinstance(fn, dict):
                     continue
                 args = fn.get("arguments")
-                if not (isinstance(args, str) and args):
+                if not isinstance(args, str):
+                    continue
+                if not args.strip():
+                    # Some clients send "" for a tool called without
+                    # arguments; that means no arguments.
+                    rewrites[i] = {**fn, "arguments": {}}
                     continue
                 try:
                     parsed = json.loads(args)
@@ -614,12 +709,20 @@ class ChatModelMixin:
                 return prompt
             else:
                 try:
+                    selected_template = None
                     get_chat_template = getattr(tokenizer, "get_chat_template", None)
                     if callable(get_chat_template):
-                        selected_template = get_chat_template(
-                            chat_template, tools=kwargs.get("tools")
-                        )
-                    else:
+                        try:
+                            selected_template = get_chat_template(
+                                chat_template, tools=kwargs.get("tools")
+                            )
+                        except ValueError:
+                            # Native renderers such as vLLM's DeepSeek-V4.1
+                            # tokenizer have no Jinja template, and the
+                            # transformers lookup raises. Template inspection
+                            # is optional; rendering below still works.
+                            selected_template = None
+                    if selected_template is None:
                         selected_template = chat_template
                         if selected_template is None:
                             selected_template = getattr(
@@ -993,6 +1096,9 @@ class ChatModelMixin:
         previous_texts = [""]
         is_first_chunk = True
         fallback_chunk: Optional[CompletionChunk] = None
+        tracker = _UsageTracker.from_context(ctx)
+        if tracker is not None:
+            chunks = tracker.track(chunks)
         if reasoning_parse:
             chunks = reasoning_parse.prepare_reasoning_content_sync(chunks)
         while True:
@@ -1040,7 +1146,7 @@ class ChatModelMixin:
             finally:
                 if token is not None:
                     chat_context_var.reset(token)
-            yield r
+            yield _stamp_usage(tracker, r)
 
     @classmethod
     def _tools_to_messages_for_deepseek(
@@ -1086,6 +1192,9 @@ class ChatModelMixin:
         full_text = ""
         is_first_chunk = True
         fallback_chunk: Optional[CompletionChunk] = None
+        tracker = _UsageTracker.from_context(ctx)
+        if tracker is not None:
+            chunks = tracker.atrack(chunks)
         upstream_chunks = chunks
         try:
             # Process chunks
@@ -1121,7 +1230,7 @@ class ChatModelMixin:
                             chat_chunk["usage"] = first_usage
                     fallback_chunk = chunk
                     is_first_chunk = False
-                yield chat_chunk
+                yield _stamp_usage(tracker, chat_chunk)
             logger.debug("Chat finished, output: %s", full_text)
         finally:
             # async for does not close its iterator when this conversion
@@ -1227,11 +1336,86 @@ class ChatModelMixin:
                 current_text = (
                     previous_texts[-1] + delta_text if previous_texts else delta_text
                 )
-                tool_result = self.tool_parser.extract_tool_calls_streaming(
-                    previous_texts,
-                    current_text,
-                    delta_text,
-                )
+                llama_state = None
+                if (
+                    isinstance(self.tool_parser, QwenToolParser)
+                    and tool_call_state is not None
+                    and tools
+                ):
+                    prefixes = tool_call_state.setdefault("argument_prefixes", {})
+                    fallbacks = tool_call_state.setdefault("argument_fallbacks", set())
+                    tool_result = (
+                        self.tool_parser.extract_tool_calls_with_argument_deltas(
+                            previous_texts[-1],
+                            current_text,
+                            prefixes,
+                            fallbacks,
+                            finish_reason=finish_reason,
+                        )
+                        or None
+                    )
+                    if finish_reason is not None and (prefixes or fallbacks):
+                        finish_reason = "length"
+                elif (
+                    isinstance(self.tool_parser, Llama3ToolParser)
+                    and tool_call_state is not None
+                ):
+                    llama_state = tool_call_state.get("llama3_stream")
+                    if llama_state is None:
+                        llama_state = tool_call_state["llama3_stream"] = (
+                            Llama3StreamState()
+                        )
+                    tool_result = self.tool_parser.extract_tool_calls_streaming(
+                        previous_texts, current_text, delta_text, state=llama_state
+                    )
+                elif (
+                    tool_call_state is not None
+                    and tools
+                    and (
+                        locate := getattr(
+                            self.tool_parser, "locate_argument_start", None
+                        )
+                    )
+                ):
+                    stream = tool_call_state.get("argument_stream")
+                    if stream is None:
+                        stream = tool_call_state["argument_stream"] = ArgumentStream()
+                    tool_result = (
+                        stream.advance(
+                            self.tool_parser,
+                            locate,
+                            previous_texts,
+                            current_text,
+                            delta_text,
+                            finish_reason,
+                        )
+                        or None
+                    )
+                    if finish_reason is not None and stream.incomplete:
+                        finish_reason = "length"
+                else:
+                    tool_result = self.tool_parser.extract_tool_calls_streaming(
+                        previous_texts,
+                        current_text,
+                        delta_text,
+                    )
+                if (
+                    finish_reason is not None
+                    and not (llama_state and llama_state.settled)
+                    and (
+                        flush := getattr(
+                            self.tool_parser, "flush_streaming_content", None
+                        )
+                    )
+                ):
+                    suffix = flush(current_text)
+                    if suffix:
+                        if isinstance(tool_result, list):
+                            tool_result.append((suffix, None, None))
+                        elif tool_result:
+                            tool_result = [tool_result, (suffix, None, None)]
+                        else:
+                            tool_result = (suffix, None, None)
                 previous_texts[-1] = current_text
         finally:
             request_tools_var.reset(token)
@@ -1269,12 +1453,15 @@ class ChatModelMixin:
                 if args is None and tool_call_state is None:
                     ignored_incomplete_tool_call = True
                     continue
-                call_id = f"call_{str(uuid.uuid4())}"
                 function_name: Optional[str] = func
                 include_metadata = True
-                if tool_call_state is not None:
+                if tool_call_state is None:
+                    call_id = f"call_{uuid.uuid4()}"
+                else:
                     call_ids = tool_call_state.setdefault("call_ids", {})
-                    call_id = call_ids.setdefault(tool_call_index, call_id)
+                    call_id = call_ids.get(tool_call_index)
+                    if call_id is None:
+                        call_id = call_ids[tool_call_index] = f"call_{uuid.uuid4()}"
                     sent_names = tool_call_state.setdefault("sent_names", set())
                     if tool_call_index in sent_names:
                         function_name = None
@@ -1287,11 +1474,13 @@ class ChatModelMixin:
                     if include_metadata:
                         sent_metadata.add(tool_call_index)
 
-                function_delta: Dict[str, Any] = {
-                    "arguments": (
+                if isinstance(args, ToolArgumentsDelta):
+                    arguments = args.value
+                else:
+                    arguments = (
                         "" if args is None else json.dumps(args, ensure_ascii=False)
                     )
-                }
+                function_delta: Dict[str, Any] = {"arguments": arguments}
                 if function_name is not None:
                     function_delta["name"] = function_name
                 tool_call_delta: Dict[str, Any] = {
@@ -1424,11 +1613,11 @@ class ChatModelMixin:
             # For non-tool calls, use the processed content from reasoning parser
             content = text
 
-        finish_reason = (
-            "tool_calls"
-            if tool_calls
-            else c["choices"][0].get("finish_reason") or "stop"
-        )
+        # Like the streaming path, keep "length" so a client can tell that
+        # the output, possibly a later call, was cut off.
+        finish_reason = c["choices"][0].get("finish_reason") or "stop"
+        if tool_calls and finish_reason == "stop":
+            finish_reason = "tool_calls"
 
         m = {
             "role": "assistant",
@@ -1632,6 +1821,9 @@ class ChatModelMixin:
         previous_tools_texts = [""]
         tool_call_state: Dict[str, Any] = {"seen": False}
         fallback_chunk: Optional[CompletionChunk] = None
+        tracker = _UsageTracker.from_context(ctx)
+        if tracker is not None:
+            chunks = tracker.track(chunks)
         if self.reasoning_parser:
             set_context()
             chunks = self.reasoning_parser.prepare_reasoning_content_sync(chunks)
@@ -1663,7 +1855,7 @@ class ChatModelMixin:
             choice_chunk_idx += 1
             reasoning_chunk, tool_chunk = self._split_reasoning_tool_chunk(chat_chunk)
             if reasoning_chunk is not None:
-                yield reasoning_chunk
+                yield _stamp_usage(tracker, reasoning_chunk)
             if tool_chunk is None:
                 continue
             processed_chunk = self._post_process_completion_chunk(
@@ -1675,7 +1867,7 @@ class ChatModelMixin:
                 tools=tools,
             )
             if processed_chunk:
-                yield processed_chunk
+                yield _stamp_usage(tracker, processed_chunk)
 
     async def _async_to_tool_completion_chunks(
         self,
@@ -1693,6 +1885,9 @@ class ChatModelMixin:
         tool_call_state: Dict[str, Any] = {"seen": False}
         full_text = ""
         fallback_chunk: Optional[CompletionChunk] = None
+        tracker = _UsageTracker.from_context(ctx)
+        if tracker is not None:
+            chunks = tracker.atrack(chunks)
         upstream_chunks = chunks
         try:
             if self.reasoning_parser:
@@ -1729,7 +1924,7 @@ class ChatModelMixin:
                     chat_chunk
                 )
                 if reasoning_chunk is not None:
-                    yield reasoning_chunk
+                    yield _stamp_usage(tracker, reasoning_chunk)
                 if tool_chunk is None:
                     continue
                 processed_chunk = self._post_process_completion_chunk(
@@ -1741,7 +1936,7 @@ class ChatModelMixin:
                     tools=tools,
                 )
                 if processed_chunk:
-                    yield processed_chunk
+                    yield _stamp_usage(tracker, processed_chunk)
             logger.debug("Chat finished, output: %s", full_text)
         finally:
             # Keep request cleanup deterministic when the converted tool stream

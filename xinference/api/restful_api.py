@@ -29,7 +29,7 @@ import struct
 import time
 import uuid
 import warnings
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import (
     Any,
@@ -64,8 +64,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image
 from sse_starlette.sse import EventSourceResponse
 from starlette.background import BackgroundTask
-from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import PlainTextResponse, StreamingResponse
+from starlette.types import Message, Receive, Scope, Send
 from uvicorn import Config, Server
 from xoscar.utils import get_next_port
 
@@ -75,7 +75,6 @@ from ..constants import (
     XINFERENCE_AUTH_DB_PATH,
     XINFERENCE_DEFAULT_CANCEL_BLOCK_DURATION,
     XINFERENCE_DEFAULT_ENDPOINT_PORT,
-    XINFERENCE_ENABLE_OTEL,
     XINFERENCE_HTTP_LIMIT_CONCURRENCY,
     XINFERENCE_HTTP_REQUEST_TIMEOUT,
     XINFERENCE_HTTP_TIMEOUT_KEEP_ALIVE,
@@ -96,17 +95,27 @@ from ..core.exceptions import (
     InvalidModelRequestError,
     ModelNotReadyError,
     ModelReloadInProgress,
+    RequestIdConflictError,
+    RequestQueueFullError,
 )
 from ..core.http_protocol import create_hardened_http_protocol
 from ..core.replica_config import ReplicaConfig
 from ..core.rpc_context import actor_call, correlate_model_ref
 from ..core.supervisor import SupervisorActor
 from ..core.utils import CancelMixin
+from ..request_priority import CHAT_PRIORITY_HINT, is_interactive_priority_hint
 from ..router.constants import TOKEN_ROUTER_BACKEND_AUTHORIZATION_HEADER
 from ..router.credentials import token_router_data_plane_token
 from ..types import CreateChatCompletion, PeftModelConfig, max_tokens_field
 from .frontend_static import mount_frontend
-from .model_request_logging import ModelRequestLoggingRoute, get_model_request_id
+from .model_request_logging import (
+    InferenceRequestRejected,
+    ModelRequestLoggingRoute,
+    get_model_request_id,
+    mark_inference_rejection,
+    note_inference_request_identity,
+    schema_error_fields,
+)
 from .pdf_ocr import (
     DEFAULT_PDF_OCR_DPI,
     PDF_MAGIC,
@@ -161,7 +170,7 @@ from .streaming_outcome import (
     report_client_disconnect,
     report_stream_failure,
 )
-from .utils import get_request_route_path, require_model
+from .utils import get_request_route_path, require_chat_model, require_model
 
 logger = logging.getLogger(__name__)
 
@@ -231,14 +240,61 @@ _TOKEN_ROUTER_REQUEST_HEADERS = {
 }
 
 
+async def _read_llm_request_body(request: Request) -> dict:
+    try:
+        raw_body = await request.json()
+    except ValueError as exc:
+        raise InferenceRequestRejected(
+            400, "Request body must be valid JSON", reason="invalid_json"
+        ) from exc
+    if not isinstance(raw_body, dict):
+        raise InferenceRequestRejected(
+            400, "Request body must be a JSON object", reason="body_not_object"
+        )
+    note_inference_request_identity(request, raw_body)
+    return raw_body
+
+
+# Nullable in the OpenAI API but typed without ``None`` in our schema (or, for
+# the penalties, forwarded to the engine as an explicit ``None``);
+# ``null`` means "not given".
+_NULLABLE_OPENAI_PARAMS = (
+    "temperature",
+    "top_p",
+    "stream",
+    "echo",
+    "presence_penalty",
+    "frequency_penalty",
+)
+
+
+def _drop_null_openai_params(raw_body: dict) -> None:
+    """Treat ``"temperature": null`` and similar as "not given".
+
+    Many OpenAI clients send ``null`` for unset sampling parameters. The schema
+    gives these fields a default but no ``None`` type, so ``null`` was rejected
+    with a 422 instead of falling back to the default.
+    """
+    for name in _NULLABLE_OPENAI_PARAMS:
+        if name in raw_body and raw_body[name] is None:
+            del raw_body[name]
+
+
 def _parse_llm_request(schema, raw_body: dict):
+    _drop_null_openai_params(raw_body)
     # Resolve/validate the raw salt after authorization, allowing provider overrides.
     try:
         return schema.parse_obj(
             {key: value for key, value in raw_body.items() if key != "cache_salt"}
         )
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        errors = exc.errors()
+        raise InferenceRequestRejected(
+            422,
+            errors,
+            reason="schema_validation",
+            schema_errors=schema_error_fields(errors, schema),
+        ) from exc
 
 
 class _SSERequestAbortController:
@@ -258,9 +314,23 @@ class _SSERequestAbortController:
         self._kind = kind
         self._abort_timeout = abort_timeout
         self._abort_task: Optional[asyncio.Task] = None
+        self._abort_deadline: Optional[float] = None
+        self._abort_timed_out = False
         self._body_iterator: Optional[AsyncIterator[Any]] = None
         self._stream_task: Optional[asyncio.Task] = None
         self._completed = False
+        self._model_iterator: Any = None
+
+    def bind_model_iterator(self, iterator: Any) -> None:
+        # Only ModelActor's tracked streams advertise this marker. Other
+        # streams retain their existing request-ID cancellation path.
+        from xoscar.api import IteratorWrapper
+
+        if (
+            isinstance(iterator, IteratorWrapper)
+            and getattr(iterator, "_xinference_stream_uid", None) == iterator._uid
+        ):
+            self._model_iterator = iterator
 
     def bind_body_iterator(self, body_iterator: AsyncIterator[Any]) -> None:
         self._body_iterator = body_iterator
@@ -272,18 +342,70 @@ class _SSERequestAbortController:
         self._completed = True
 
     async def abort(self) -> None:
-        if self._completed:
+        if self._completed or self._abort_timed_out:
             return
         if self._abort_task is None:
-            operation = self._model.abort_request(self._request_id)
+
+            async def abort_model() -> None:
+                model = self._model
+                kwargs = {}
+                if self._model_iterator is not None:
+                    iterator = self._model_iterator
+                    # The selected model can forward into a serving generation.
+                    # Its iterator identifies the actor that admitted this stream.
+                    model = iterator._actor_ref
+                    if model is None:
+                        model = await xo.actor_ref(
+                            address=iterator._actor_addr, uid=iterator._actor_uid
+                        )
+                    kwargs["stream_uid"] = iterator._uid
+                await model.abort_request(self._request_id, **kwargs)
+
+            def observe_abort(task: asyncio.Task) -> None:
+                try:
+                    task.result()
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.exception(
+                        "Failed to abort disconnected %s request %s",
+                        self._kind,
+                        self._request_id,
+                    )
+
             if self._abort_timeout is not None:
-                operation = asyncio.wait_for(operation, timeout=self._abort_timeout)
-            self._abort_task = asyncio.create_task(operation)
+                self._abort_deadline = (
+                    asyncio.get_running_loop().time() + self._abort_timeout
+                )
+            self._abort_task = asyncio.create_task(abort_model())
+            self._abort_task.add_done_callback(observe_abort)
+        waiter = asyncio.shield(self._abort_task)
+        # Keep the shield alive after timeout/cancellation and consume its copy
+        # of any exception; the task's callback owns logging the RPC outcome.
+        waiter.add_done_callback(
+            lambda future: future.exception() if not future.cancelled() else None
+        )
         try:
-            await asyncio.shield(self._abort_task)
+            # All callers share one deadline, including disconnect cleanup.
+            timeout = None
+            if self._abort_deadline is not None:
+                timeout = max(
+                    0.0, self._abort_deadline - asyncio.get_running_loop().time()
+                )
+            # Unlike wait_for, wait does not cancel the shield at the deadline.
+            done, _ = await asyncio.wait([waiter], timeout=timeout)
+            if not done:
+                if self._abort_timed_out:
+                    return
+                self._abort_timed_out = True
+                raise asyncio.TimeoutError
+            await waiter
         except asyncio.CancelledError:
             raise
         except Exception:
+            if self._abort_task.done():
+                # The done callback retrieves and logs the RPC's exception.
+                return
             logger.exception(
                 "Failed to abort disconnected %s request %s",
                 self._kind,
@@ -589,6 +711,71 @@ async def _close_speech_stream(model, iterator) -> None:
                     raise
     if cancellation is not None:
         raise cancellation
+
+
+class _SpeechStreamResponse(StreamingResponse):
+    """Send raw speech bytes and release the model when streaming stops."""
+
+    def __init__(self, request: Request, model: Any, iterator: AsyncIterator[bytes]):
+        self._request = request
+        self._model = model
+        self._iterator = iterator
+        self._released = False
+        super().__init__(
+            self._stream_audio(),
+            media_type="application/octet-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    async def _release(self) -> None:
+        if not self._released:
+            self._released = True
+            await _close_speech_stream(self._model, self._iterator)
+
+    async def _stream_audio(self) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in observe_stream(
+                self._iterator,
+                get_stream_outcome_reporter(self._request),
+                failure_origin=FailureOrigin.MODEL_GENERATOR,
+            ):
+                yield chunk
+        finally:
+            await self._release()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            async with anyio.create_task_group() as group:
+
+                def disconnect() -> None:
+                    report_client_disconnect(self._request)
+                    group.cancel_scope.cancel()
+
+                async def send_audio(message: Message) -> None:
+                    try:
+                        await send(message)
+                    except OSError:
+                        disconnect()
+                        await anyio.lowlevel.checkpoint()
+
+                async def stream() -> None:
+                    await self.stream_response(send_audio)
+                    group.cancel_scope.cancel()
+
+                group.start_soon(stream)
+                # Listen even when the ASGI server can signal disconnects on send.
+                # A model can be waiting to produce its first chunk.
+                await self.listen_for_disconnect(receive)
+                disconnect()
+        finally:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await _close_async_iterator(self.body_iterator)
+                finally:
+                    # Closing an unstarted generator does not run its finally.
+                    await self._release()
+        if self.background is not None:
+            await self.background()
 
 
 def _guard_speech_stream_failure(request: Request, response: Response) -> Response:
@@ -942,6 +1129,14 @@ class RESTfulAPI(CancelMixin):
             XINFERENCE_SYSTEM_SETTINGS_PATH
         )
 
+        from ..core.observability_settings_store import (
+            initialize_observability_settings,
+        )
+
+        self._observability_settings_store = initialize_observability_settings(
+            XINFERENCE_SYSTEM_SETTINGS_PATH
+        )
+
         self._router = APIRouter(route_class=ModelRequestLoggingRoute)
         self._elasticsearch_client: Optional[aiohttp.ClientSession] = None
         self._token_router_client: Optional[httpx.AsyncClient] = None
@@ -1010,9 +1205,10 @@ class RESTfulAPI(CancelMixin):
             request.state._audit_model_uid = model_uid
             request.state._audit_model_type = model_type or ""
             request.state.audit_status = "denied"
-            raise HTTPException(
-                status_code=403,
-                detail=f"API key does not have access to model: {model_uid}",
+            raise InferenceRequestRejected(
+                403,
+                f"API key does not have access to model: {model_uid}",
+                reason="model_access_denied",
             )
         # Store audit context for deferred recording after request completes
         request.state._audit_model_uid = model_uid
@@ -1309,14 +1505,18 @@ class RESTfulAPI(CancelMixin):
             max_model_len,
         )
         if kind == "context_length_exceeded":
-            raise HTTPException(status_code=400, detail=CONTEXT_LENGTH_EXCEEDED_DETAIL)
+            raise InferenceRequestRejected(
+                400, CONTEXT_LENGTH_EXCEEDED_DETAIL, reason="context_length_exceeded"
+            )
         if kind == "invalid_multimodal_input":
-            raise HTTPException(status_code=400, detail=INVALID_MULTIMODAL_INPUT_DETAIL)
+            raise InferenceRequestRejected(
+                400, INVALID_MULTIMODAL_INPUT_DETAIL, reason="multimodal_input"
+            )
         if kind == "multimodal_limit_exceeded":
             detail = error.get("message")
             if not isinstance(detail, str):
                 detail = INVALID_MULTIMODAL_INPUT_DETAIL
-            raise HTTPException(status_code=400, detail=detail)
+            raise InferenceRequestRejected(400, detail, reason="multimodal_limit")
         if kind == "unsupported":
             return RESTfulAPI._compat_multimodal_preflight()
         if kind == "preflight_unavailable":
@@ -1330,6 +1530,20 @@ class RESTfulAPI(CancelMixin):
         )
 
     @staticmethod
+    def _model_request_error_detail(e: Exception) -> Optional[str]:
+        if isinstance(e, ValueError) and str(e).endswith(
+            (
+                "This vLLM V1 version does not support cache_salt",
+                "cache_salt on legacy vLLM requires Xavier",
+                "cache_salt is not supported by this model engine",
+            )
+        ):
+            return "The model backend does not support cache_salt for this request."
+        if isinstance(e, InvalidModelRequestError):
+            return e.client_message
+        return None
+
+    @staticmethod
     def handle_request_limit_error(e: Exception, *, sanitize: bool = False):
         from ..model.llm.context_length import (
             CONTEXT_LENGTH_EXCEEDED_DETAIL,
@@ -1337,11 +1551,24 @@ class RESTfulAPI(CancelMixin):
         )
         from ..request_priority import PRIORITY_ERROR_MESSAGES
 
+        request_error = RESTfulAPI._model_request_error_detail(e)
+        if request_error is not None:
+            raise InferenceRequestRejected(
+                400,
+                request_error,
+                reason=(
+                    "invalid_model_request"
+                    if isinstance(e, InvalidModelRequestError)
+                    else "cache_salt_unsupported"
+                ),
+            )
         message = str(e)
         if isinstance(e, ValueError):
             for detail in PRIORITY_ERROR_MESSAGES:
                 if message.endswith(detail):
-                    raise HTTPException(status_code=400, detail=detail)
+                    raise InferenceRequestRejected(
+                        400, detail, reason="invalid_priority"
+                    )
         context_error = isinstance(e, ContextLengthExceeded)
         if sanitize and RESTfulAPI._is_context_length_error(e):
             context_error = True
@@ -1352,35 +1579,38 @@ class RESTfulAPI(CancelMixin):
                 message,
             )
             if multimodal_limit:
-                raise HTTPException(status_code=400, detail=multimodal_limit.group(0))
+                raise InferenceRequestRejected(
+                    400, multimodal_limit.group(0), reason="multimodal_limit"
+                )
         if sanitize and isinstance(e, ValueError):
             if re.search(
                 r"(?:Invalid|Empty) (?:base64 )?data URI"
                 r"(?: for (?:image_url|video_url))?$",
                 message,
             ):
-                raise HTTPException(status_code=400, detail="Invalid media data URI.")
-            if message.endswith(
-                (
-                    "This vLLM V1 version does not support cache_salt",
-                    "cache_salt on legacy vLLM requires Xavier",
-                    "cache_salt is not supported by this model engine",
-                )
-            ):
-                raise HTTPException(
-                    status_code=400,
-                    detail="The model backend does not support cache_salt for this request.",
+                raise InferenceRequestRejected(
+                    400, "Invalid media data URI.", reason="invalid_media_data_uri"
                 )
         if context_error:
-            raise HTTPException(
-                status_code=400,
-                detail=CONTEXT_LENGTH_EXCEEDED_DETAIL if sanitize else str(e),
+            raise InferenceRequestRejected(
+                400,
+                CONTEXT_LENGTH_EXCEEDED_DETAIL if sanitize else str(e),
+                reason="context_length_exceeded",
+            )
+        if isinstance(e, RequestQueueFullError):
+            raise InferenceRequestRejected(
+                429,
+                "Rate limit reached" if sanitize else message,
+                reason="request_queue_full",
+                headers={"Retry-After": "1"},
             )
         if "Rate limit reached" in message or (
             sanitize and isinstance(e, HTTPException) and e.status_code == 429
         ):
-            raise HTTPException(
-                status_code=429, detail="Rate limit reached" if sanitize else str(e)
+            raise InferenceRequestRejected(
+                429,
+                "Rate limit reached" if sanitize else str(e),
+                reason="rate_limited",
             )
 
     @staticmethod
@@ -1661,7 +1891,9 @@ class RESTfulAPI(CancelMixin):
             return _guard_speech_stream_failure(request, response)
 
         # Initialise OpenTelemetry tracing & metrics (no-op when disabled)
-        if XINFERENCE_ENABLE_OTEL:
+        from .. import constants as xinference_constants
+
+        if xinference_constants.XINFERENCE_ENABLE_OTEL:
             try:
                 from ..core.otel import setup_otel
 
@@ -1683,6 +1915,9 @@ class RESTfulAPI(CancelMixin):
         self._app.state.advanced_auth = self._advanced_auth_service
         self._app.state.monitor_config_store = self._monitor_config_store
         self._app.state.system_settings_store = self._system_settings_store
+        self._app.state.observability_settings_store = (
+            self._observability_settings_store
+        )
 
         # Register all domain routes from routers/ modules
         from .routers import register_all_routes
@@ -2040,7 +2275,11 @@ class RESTfulAPI(CancelMixin):
         self, model_uid: str, request: Request
     ) -> JSONResponse:
         self._check_model_access(request, model_uid, "LLM")
-        session = self._cache_session_tag(request, await request.json(), control=True)
+        try:
+            raw_body = await request.json()
+        except ValueError:
+            raise HTTPException(400, "Request body must be valid JSON") from None
+        session = self._cache_session_tag(request, raw_body, control=True)
         supervisor = await self._get_supervisor_ref()
         try:
             accepted = await asyncio.wait_for(
@@ -2412,6 +2651,7 @@ class RESTfulAPI(CancelMixin):
         replica = _validate_replica(payload.get("replica", 1))
         n_gpu = payload.get("n_gpu", "auto")
         replica_config = _parse_replica_config(payload)
+        autoscaling = payload.get("autoscaling")
 
         try:
             model_uid = await (
@@ -2425,13 +2665,25 @@ class RESTfulAPI(CancelMixin):
                 n_gpu=n_gpu,
                 wait_ready=wait_ready,
                 replica_config=replica_config,
+                **({"autoscaling": autoscaling} if autoscaling is not None else {}),
             )
         except ValueError as ve:
             logger.error(str(ve), exc_info=True)
             raise HTTPException(status_code=400, detail=str(ve))
+        except RuntimeError as e:
+            if autoscaling is not None:
+                raise HTTPException(status_code=503, detail=str(e)) from None
+            raise HTTPException(status_code=500, detail=str(e)) from None
         except Exception as e:
             logger.error(str(e), exc_info=True)
             raise HTTPException(status_code=500, detail=str(e))
+
+        # Same as launch_model: a "Model not found" entry cached before the
+        # launch would keep answering 404 for the new uid until it expires.
+        from xinference.api.utils import invalidate_model_not_found_cache
+
+        invalidate_model_not_found_cache(model_uid)
+
         return JSONResponse(content={"model_uid": model_uid})
 
     async def get_model_versions(
@@ -2716,14 +2968,16 @@ class RESTfulAPI(CancelMixin):
             if XINFERENCE_REQUIRE_CACHE_SALT and salt is None:
                 raise ValueError("cache_salt is required")
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise InferenceRequestRejected(
+                400, str(exc), reason="invalid_cache_salt"
+            ) from None
         for target in (source, *targets):
             target.pop("cache_salt", None)
             if salt is not None:
                 target["cache_salt"] = salt
 
     async def create_completion(self, request: Request) -> Response:
-        raw_body = await request.json()
+        raw_body = await _read_llm_request_body(request)
         body = _parse_llm_request(CreateCompletionRequest, raw_body)
         exclude = {
             "prompt",
@@ -2759,7 +3013,9 @@ class RESTfulAPI(CancelMixin):
             self._get_supervisor_ref, model_uid, self._report_error_event
         )
         is_vllm_backend = await model.is_vllm_backend()
-        model_desc = await (await self._get_supervisor_ref()).describe_model(model_uid)
+        model_desc = await (await self._get_supervisor_ref()).describe_model(
+            model_uid, selected_replica_uid=model.uid.decode()
+        )
         RESTfulAPI._apply_multiple_choice_count(
             kwargs,
             getattr(body, "n", None),
@@ -2794,6 +3050,8 @@ class RESTfulAPI(CancelMixin):
                         )
                     except RuntimeError as re:
                         self.handle_request_limit_error(re)
+                        raise
+                    abort_controller.bind_model_iterator(iterator)
                     observed_iterator = observe_stream(
                         iterator,
                         get_stream_outcome_reporter(request),
@@ -2803,6 +3061,12 @@ class RESTfulAPI(CancelMixin):
                         yield item
                     completed = True
                     abort_controller.mark_completed()
+                except RequestIdConflictError as ex:
+                    if iterator is None:
+                        abort_controller.mark_completed()
+                    report_stream_failure(request, ex, FailureOrigin.MODEL_GENERATOR)
+                    yield dict(data=json.dumps({"error": ex.client_message}))
+                    return
                 except asyncio.CancelledError as exc:
                     report_client_disconnect(request, exc)
                     logger.info(
@@ -2811,12 +3075,16 @@ class RESTfulAPI(CancelMixin):
                     await abort_controller.abort()
                     return
                 except Exception as ex:
+                    if iterator is None:
+                        # Failed setup did not acquire a stream to abort.
+                        abort_controller.mark_completed()
                     report_stream_failure(request, ex, FailureOrigin.MODEL_GENERATOR)
                     ex = await self._get_model_last_error(model.uid, ex)
                     logger.exception("Completion stream got an error: %s", ex)
                     await self._report_error_event(model_uid, str(ex))
                     # https://github.com/openai/openai-python/blob/e0aafc6c1a45334ac889fe3e54957d309c3af93f/src/openai/_streaming.py#L107
-                    yield dict(data=json.dumps({"error": str(ex)}))
+                    detail = self._model_request_error_detail(ex) or str(ex)
+                    yield dict(data=json.dumps({"error": detail}))
                     return
                 finally:
                     await _cleanup_model_stream(
@@ -2852,6 +3120,10 @@ class RESTfulAPI(CancelMixin):
                     **model_call_kwargs,
                 )
                 return Response(data, media_type="application/json")
+            except RequestIdConflictError as e:
+                raise InferenceRequestRejected(
+                    409, e.client_message, reason="request_id_conflict"
+                ) from e
             except Exception as e:
                 e = await self._get_model_last_error(model.uid, e)
                 logger.error(e, exc_info=True)
@@ -2918,6 +3190,7 @@ class RESTfulAPI(CancelMixin):
             401: "authentication_error",
             403: "permission_error",
             404: "not_found_error",
+            409: "invalid_request_error",
             413: "request_too_large",
             429: "rate_limit_error",
             504: "timeout_error",
@@ -2937,7 +3210,14 @@ class RESTfulAPI(CancelMixin):
     ) -> JSONResponse:
         from ..model.llm.context_length import CONTEXT_LENGTH_EXCEEDED_DETAIL
 
-        if exc is not None and cls._is_context_length_error(exc):
+        request_error = (
+            cls._model_request_error_detail(exc) if exc is not None else None
+        )
+        if request_error is not None:
+            status_code = 400
+            message = request_error
+            error_type = "invalid_request_error"
+        elif exc is not None and cls._is_context_length_error(exc):
             status_code = 400
             message = CONTEXT_LENGTH_EXCEEDED_DETAIL
             error_type = "invalid_request_error"
@@ -3039,11 +3319,13 @@ class RESTfulAPI(CancelMixin):
             canonical = await asyncio.to_thread(parse_anthropic_request, body)
             self._set_trace_model(canonical.requested_model)
             self._set_trace_model_type("llm")
-            supervisor = await self._get_supervisor_ref()
-            if (
-                await supervisor.resolve_token_router_runtime(canonical.requested_model)
-                is not None
-            ):
+            token_router_runtime = None
+            if XINFERENCE_TOKEN_ROUTER_ENABLED:
+                supervisor = await self._get_supervisor_ref()
+                token_router_runtime = await supervisor.resolve_token_router_runtime(
+                    canonical.requested_model
+                )
+            if token_router_runtime is not None:
                 raise NotImplementedError(
                     "Token counting for Token Router virtual models is not available"
                 )
@@ -3151,11 +3433,13 @@ class RESTfulAPI(CancelMixin):
         self._set_trace_model(model_uid)
         self._set_trace_model_type("llm")
 
+        token_router_runtime = None
         try:
-            supervisor_ref = await self._get_supervisor_ref()
-            token_router_runtime = await supervisor_ref.resolve_token_router_runtime(
-                model_uid
-            )
+            if XINFERENCE_TOKEN_ROUTER_ENABLED:
+                supervisor_ref = await self._get_supervisor_ref()
+                token_router_runtime = (
+                    await supervisor_ref.resolve_token_router_runtime(model_uid)
+                )
         except Exception:
             logger.exception("Failed to resolve Anthropic model target: %s", model_uid)
             return self._anthropic_error(
@@ -3449,10 +3733,13 @@ class RESTfulAPI(CancelMixin):
                     exc = await self._get_model_last_error(model.uid, exc)
                     logger.exception("Anthropic physical model stream failed")
                     await self._report_error_event(model_uid, str(exc))
+                    request_error = self._model_request_error_detail(exc)
                     yield {
                         "error": {
-                            "type": self._anthropic_error_type(500, exc),
-                            "message": str(exc),
+                            "type": self._anthropic_error_type(
+                                400 if request_error is not None else 500, exc
+                            ),
+                            "message": request_error or str(exc),
                         }
                     }
                 finally:
@@ -3505,6 +3792,8 @@ class RESTfulAPI(CancelMixin):
             async def start_streaming_response() -> Response:
                 nonlocal iterator
                 iterator = await model.chat(messages, kwargs, **model_call_kwargs)
+                if abort_controller is not None:
+                    abort_controller.bind_model_iterator(iterator)
                 return response
 
             # Commit SSE headers only after model admission/startup succeeds.
@@ -3524,6 +3813,8 @@ class RESTfulAPI(CancelMixin):
                 return await start_streaming_response()
             except NotImplementedError as exc:
                 return self._anthropic_error(501, str(exc), request_id)
+            except RequestIdConflictError as exc:
+                return self._anthropic_error(409, exc.client_message, request_id)
             except Exception as exc:
                 exc = await self._get_model_last_error(model.uid, exc)
                 logger.error(exc, exc_info=True)
@@ -3568,6 +3859,8 @@ class RESTfulAPI(CancelMixin):
             )
         except NotImplementedError as exc:
             return self._anthropic_error(501, str(exc), request_id)
+        except RequestIdConflictError as exc:
+            return self._anthropic_error(409, exc.client_message, request_id)
         except Exception as exc:
             exc = await self._get_model_last_error(model.uid, exc)
             logger.error(exc, exc_info=True)
@@ -3589,6 +3882,7 @@ class RESTfulAPI(CancelMixin):
             401: "authentication_error",
             403: "permission_error",
             404: "not_found_error",
+            409: "invalid_request_error",
             429: "rate_limit_error",
         }.get(status_code, "server_error")
         return JSONResponse(
@@ -3599,6 +3893,11 @@ class RESTfulAPI(CancelMixin):
 
     @classmethod
     def _responses_model_error(cls, exc: Exception) -> JSONResponse:
+        if isinstance(exc, RequestIdConflictError):
+            return cls._responses_error(409, exc.client_message)
+        request_error = cls._model_request_error_detail(exc)
+        if request_error is not None:
+            return cls._responses_error(400, request_error)
         message = str(exc)
         code = responses_error_code(message, exc)
         # A 400 keeps clients from retrying a request that can never fit.
@@ -3611,14 +3910,18 @@ class RESTfulAPI(CancelMixin):
         try:
             raw_body = await request.json()
         except Exception:
+            mark_inference_rejection(request, "invalid_json")
             return self._responses_error(400, "Request body must be valid JSON")
+        note_inference_request_identity(request, raw_body)
         try:
             req = parse_responses_request(raw_body)
         except ResponsesProtocolError as exc:
+            mark_inference_rejection(request, "responses_protocol")
             return self._responses_error(
                 exc.status_code, exc.message, param=exc.param, code=exc.code
             )
         except (AttributeError, KeyError, TypeError) as exc:
+            mark_inference_rejection(request, "invalid_request")
             return self._responses_error(400, f"Invalid request: {exc}")
 
         model_uid = req.model
@@ -3628,15 +3931,18 @@ class RESTfulAPI(CancelMixin):
             self._check_model_access(request, model_uid, "LLM")
             self._apply_cache_salt(request, raw_body, req.chat_body)
         except HTTPException as exc:
+            mark_inference_rejection(request, getattr(exc, "reason", "untagged"))
             return self._responses_error(
                 exc.status_code, str(exc.detail), headers=exc.headers
             )
 
+        token_router_runtime = None
         try:
-            supervisor_ref = await self._get_supervisor_ref()
-            token_router_runtime = await supervisor_ref.resolve_token_router_runtime(
-                model_uid
-            )
+            if XINFERENCE_TOKEN_ROUTER_ENABLED:
+                supervisor_ref = await self._get_supervisor_ref()
+                token_router_runtime = (
+                    await supervisor_ref.resolve_token_router_runtime(model_uid)
+                )
         except Exception:
             logger.exception("Failed to resolve Responses model target: %s", model_uid)
             return self._responses_error(500, "Failed to resolve the requested model")
@@ -3650,6 +3956,7 @@ class RESTfulAPI(CancelMixin):
                 self._get_supervisor_ref, model_uid, self._report_error_event
             )
         except HTTPException as exc:
+            mark_inference_rejection(request, getattr(exc, "reason", "untagged"))
             return self._responses_error(
                 exc.status_code, str(exc.detail), headers=exc.headers
             )
@@ -3672,31 +3979,33 @@ class RESTfulAPI(CancelMixin):
                     data = data.decode("utf-8")
                 chat = json.loads(data) if isinstance(data, str) else data
                 return JSONResponse(content=chat_to_response(chat, req))
+            except RequestIdConflictError as exc:
+                return self._responses_model_error(exc)
             except Exception as exc:
                 exc = await self._get_model_last_error(model.uid, exc)
                 logger.error(exc, exc_info=True)
                 await self._report_error_event(model_uid, str(exc))
                 return self._responses_model_error(exc)
 
-        iterator = None
+        model_request_id = uuid.uuid4().hex
         try:
-            iterator = await model.chat(messages, kwargs, raw_params=raw_kwargs)
+            iterator = await model.chat(
+                messages, kwargs, raw_params=raw_kwargs, request_id=model_request_id
+            )
+        except RequestIdConflictError as exc:
+            return self._responses_model_error(exc)
         except Exception as exc:
             exc = await self._get_model_last_error(model.uid, exc)
             logger.error(exc, exc_info=True)
             await self._report_error_event(model_uid, str(exc))
             return self._responses_model_error(exc)
 
-        async def release_serve_count() -> None:
-            from xoscar.api import IteratorWrapper
-
-            if (
-                inspect.isasyncgen(iterator)
-                or inspect.isgenerator(iterator)
-                or isinstance(iterator, IteratorWrapper)
-            ):
-                await _release_model_stream(model, iterator)
-
+        abort_controller = _SSERequestAbortController(
+            model, model_request_id, request, "responses", abort_timeout=5
+        )
+        abort_controller.bind_model_iterator(iterator)
+        model_chunks: Optional[AsyncIterator[Any]] = None
+        completed = False
         cleanup_task: asyncio.Task[None] | None = None
 
         # Also run as the response's background task: a client that disconnects
@@ -3704,10 +4013,35 @@ class RESTfulAPI(CancelMixin):
         async def release_resources() -> None:
             nonlocal cleanup_task
             if cleanup_task is None:
-                cleanup_task = asyncio.create_task(release_serve_count())
-            await asyncio.shield(cleanup_task)
+                cleanup_task = asyncio.create_task(
+                    _cleanup_model_stream(
+                        abort_controller=abort_controller,
+                        interrupted=not completed,
+                        observed_iterator=(
+                            model_chunks if model_chunks is not None else iterator
+                        ),
+                        model_iterator=iterator,
+                        model=model,
+                        request_id=model_request_id,
+                        kind="responses",
+                    )
+                )
+            cancellation = None
+            with anyio.CancelScope(shield=True):
+                while True:
+                    try:
+                        await asyncio.shield(cleanup_task)
+                        break
+                    except asyncio.CancelledError as exc:
+                        cancellation = exc
+                        if cleanup_task.cancelled():
+                            break
+            if cancellation is not None:
+                raise cancellation
 
         async def physical_chunks() -> AsyncIterator[Dict[str, Any]]:
+            nonlocal model_chunks, completed
+            abort_controller.bind_stream_task()
             reporter = get_stream_outcome_reporter(request)
             model_chunks = observe_stream(
                 iterator, reporter, failure_origin=FailureOrigin.MODEL_GENERATOR
@@ -3719,10 +4053,9 @@ class RESTfulAPI(CancelMixin):
             )
             try:
                 async for chunk in protocol_chunks:
-                    if await request.is_disconnected():
-                        report_client_disconnect(request)
-                        break
                     yield chunk
+                completed = True
+                abort_controller.mark_completed()
             except asyncio.CancelledError as exc:
                 report_client_disconnect(request, exc)
                 raise
@@ -3731,19 +4064,29 @@ class RESTfulAPI(CancelMixin):
                 exc = await self._get_model_last_error(model.uid, exc)
                 logger.exception("Responses physical model stream failed")
                 await self._report_error_event(model_uid, str(exc))
-                yield {"error": exc}
+                yield {"error": self._model_request_error_detail(exc) or exc}
             finally:
                 await release_resources()
 
-        return EventSourceResponse(
-            observe_stream(
-                responses_stream_events(physical_chunks(), req),
-                get_stream_outcome_reporter(request),
-                failure_origin=FailureOrigin.PROTOCOL,
-            ),
+        async def handle_disconnect(message: Dict[str, Any]) -> None:
+            try:
+                await abort_controller.handle_disconnect(message)
+            finally:
+                await release_resources()
+
+        body_iterator = observe_stream(
+            responses_stream_events(physical_chunks(), req),
+            get_stream_outcome_reporter(request),
+            failure_origin=FailureOrigin.PROTOCOL,
+        )
+        response = EventSourceResponse(
+            body_iterator,
             ping=XINFERENCE_SSE_PING_ATTEMPTS_SECONDS,
             background=BackgroundTask(release_resources),
         )
+        abort_controller.bind_body_iterator(body_iterator)
+        _observe_sse_disconnect(response, handle_disconnect)
+        return response
 
     async def _create_response_via_token_router(
         self,
@@ -3860,25 +4203,81 @@ class RESTfulAPI(CancelMixin):
             "input",
             "user",
             "encoding_format",
+            "_embedding_reservation_id",
+            "_embedding_admitted",
+            "_embedding_queue_budget",
+            "_replica_queue_budget",
+            "_batch_queue_budget",
         }
         kwargs = {key: value for key, value in payload.items() if key not in exclude}
 
-        model = await require_model(
-            self._get_supervisor_ref, model_uid, self._report_error_event
-        )
+        from ..extensions import resolve_replica_policy_provider
 
+        provider = resolve_replica_policy_provider()
+
+        embedding_input = body.input
+        if (
+            isinstance(embedding_input, list)
+            and len(embedding_input) > 0
+            and all(
+                isinstance(t, int) and not isinstance(t, bool) for t in embedding_input
+            )
+        ):
+            # A flat list of ints is ONE token array (OpenAI ``input: [1, 2]``).
+            # Wrap it before batching, which would merge it with other requests.
+            embedding_input = [embedding_input]
+
+        async def serve():
+            model = await require_model(
+                self._get_supervisor_ref, model_uid, self._report_error_event
+            )
+            try:
+                kwargs["model_uid"] = model_uid
+                embedding = await model.create_embedding(embedding_input, **kwargs)
+                if payload.get("encoding_format") == "base64":
+                    embedding = _encode_embeddings_base64(embedding)
+                return Response(embedding, media_type="application/json")
+            except InvalidModelRequestError as e:
+                raise HTTPException(status_code=400, detail=e.client_message) from e
+            except RequestQueueFullError as e:
+                raise HTTPException(
+                    status_code=429, detail=e.args[0], headers={"Retry-After": "1"}
+                ) from None
+            except ModelNotReadyError as e:
+                raise HTTPException(
+                    status_code=503, detail=str(e), headers={"Retry-After": "1"}
+                ) from None
+            except Exception as e:
+                e = await self._get_model_last_error(model.uid, e)
+                logger.error(e, exc_info=True)
+                await self._report_error_event(model_uid, str(e))
+                self.handle_request_limit_error(e)
+                raise HTTPException(status_code=500, detail=str(e))
+
+        if provider is None:
+            return await serve()
+
+        async def wait_for_disconnect():
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+
+        generation = asyncio.create_task(serve())
+        listener = asyncio.create_task(wait_for_disconnect())
         try:
-            kwargs["model_uid"] = model_uid
-            embedding = await model.create_embedding(body.input, **kwargs)
-            if payload.get("encoding_format") == "base64":
-                embedding = _encode_embeddings_base64(embedding)
-            return Response(embedding, media_type="application/json")
-        except Exception as e:
-            e = await self._get_model_last_error(model.uid, e)
-            logger.error(e, exc_info=True)
-            await self._report_error_event(model_uid, str(e))
-            self.handle_request_limit_error(e)
-            raise HTTPException(status_code=500, detail=str(e))
+            await asyncio.wait(
+                (generation, listener), return_when=asyncio.FIRST_COMPLETED
+            )
+            if generation.done():
+                return generation.result()
+            listener.result()
+            report_client_disconnect(request)
+            return Response(status_code=499)
+        finally:
+            for task in (generation, listener):
+                if not task.done():
+                    task.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(generation, listener, return_exceptions=True)
 
     async def convert_ids_to_tokens(self, request: Request) -> Response:
         try:
@@ -4004,8 +4403,10 @@ class RESTfulAPI(CancelMixin):
                 **parsed_kwargs,
             )
             return Response(content=transcription, media_type="application/json")
-        except InvalidAudioInputError as e:
-            logger.warning("Invalid transcription audio for model %s: %s", model_uid, e)
+        except (InvalidAudioInputError, InvalidModelRequestError) as e:
+            logger.warning(
+                "Invalid transcription request for model %s: %s", model_uid, e
+            )
             raise HTTPException(status_code=400, detail=e.client_message) from e
         except Exception as e:
             e = await self._get_model_last_error(model_ref.uid, e)
@@ -4077,6 +4478,15 @@ class RESTfulAPI(CancelMixin):
         self._set_trace_model_type("audio")
         self._check_model_access(request, model_uid, "audio")
         parsed_kwargs = _parse_kwargs(body.kwargs)
+        for field in ("source_audio_path", "prompt_audio_path"):
+            if field in f or field in parsed_kwargs:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"{field} is not allowed in speech requests. "
+                        "Upload reference audio with prompt_speech instead."
+                    ),
+                )
         model = await require_model(
             self._get_supervisor_ref, model_uid, self._report_error_event
         )
@@ -4095,39 +4505,7 @@ class RESTfulAPI(CancelMixin):
                 **parsed_kwargs,
             )
             if body.stream:
-                cleanup_task: Optional[asyncio.Task[None]] = None
-
-                async def release_speech():
-                    nonlocal cleanup_task
-                    if cleanup_task is None:
-                        cleanup_task = asyncio.create_task(
-                            _close_speech_stream(model, out)
-                        )
-                    await asyncio.shield(cleanup_task)
-
-                async def stream_results():
-                    try:
-                        async for item in observe_stream(
-                            out,
-                            get_stream_outcome_reporter(request),
-                            failure_origin=FailureOrigin.MODEL_GENERATOR,
-                        ):
-                            yield item
-                    finally:
-                        await release_speech()
-
-                response = EventSourceResponse(
-                    media_type="application/octet-stream",
-                    content=stream_results(),
-                    ping=XINFERENCE_SSE_PING_ATTEMPTS_SECONDS,
-                )
-
-                async def disconnected(message):
-                    report_client_disconnect(request)
-                    await release_speech()
-
-                _observe_sse_disconnect(response, disconnected)
-                return response
+                return _SpeechStreamResponse(request, model, out)
             else:
                 return Response(
                     media_type=_audio_response_media_type(body.response_format),
@@ -4174,6 +4552,8 @@ class RESTfulAPI(CancelMixin):
             logger.error(err_str)
             await self._report_error_event(model_uid, err_str)
             raise HTTPException(status_code=409, detail=err_str)
+        except InvalidModelRequestError as e:
+            raise HTTPException(status_code=400, detail=e.client_message) from e
         except Exception as e:
             e = await self._get_model_last_error(model.uid, e)
             logger.error(e, exc_info=True)
@@ -4368,6 +4748,8 @@ class RESTfulAPI(CancelMixin):
             logger.error(err_str)
             await self._report_error_event(model_uid, err_str)
             raise HTTPException(status_code=409, detail=err_str)
+        except InvalidModelRequestError as e:
+            raise HTTPException(status_code=400, detail=e.client_message) from e
         except Exception as e:
             e = await self._get_model_last_error(model_ref.uid, e)
             logger.error(e, exc_info=True)
@@ -4422,6 +4804,8 @@ class RESTfulAPI(CancelMixin):
             logger.error(err_str)
             await self._report_error_event(model_uid, err_str)
             raise HTTPException(status_code=409, detail=err_str)
+        except InvalidModelRequestError as e:
+            raise HTTPException(status_code=400, detail=e.client_message) from e
         except Exception as e:
             e = await self._get_model_last_error(model_ref.uid, e)
             logger.error(e, exc_info=True)
@@ -4610,6 +4994,8 @@ class RESTfulAPI(CancelMixin):
         size: Optional[str] = Form("original"),
         response_format: Optional[str] = Form("url"),
         stream: Optional[bool] = Form(False),
+        use_lightning: Optional[bool] = Form(None),
+        kwargs: Optional[str] = Form(None),
     ) -> Response:
         """OpenAI-compatible image edit endpoint.
 
@@ -4641,6 +5027,7 @@ class RESTfulAPI(CancelMixin):
             raise HTTPException(
                 status_code=400, detail="response_format must be 'url' or 'b64_json'"
             )
+        parsed_kwargs = _parse_kwargs(kwargs)
 
         # Resolve model when the caller didn't specify one.
         if not model:
@@ -4679,10 +5066,11 @@ class RESTfulAPI(CancelMixin):
 
         request_id = None
         try:
+            request_id = parsed_kwargs.get("request_id")
             self._add_running_task(request_id)
 
             description = await (await self._get_supervisor_ref()).describe_model(
-                model_uid
+                model_uid, selected_replica_uid=model_ref.uid.decode()
             )
             preserve_alpha = description.get("model_name", "").lower() in {
                 "qwen-image-2.1",
@@ -4717,16 +5105,27 @@ class RESTfulAPI(CancelMixin):
             else:
                 model_size = ""
 
+            # The uploaded files are passed as image and mask_image below, and
+            # the form's n becomes num_images_per_prompt in the model, so the
+            # same names in the extra options must not reach the model.
+            extra_options = {
+                k: v
+                for k, v in parsed_kwargs.items()
+                if k not in ("image", "mask_image", "num_images_per_prompt")
+            }
             model_params: dict[str, Any] = {
+                "denoising_strength": 0.75,
+                "negative_prompt": " ",
+                **extra_options,
                 "prompt": prompt,
                 "n": n or 1,
                 "size": model_size,
                 "response_format": response_format,
-                "denoising_strength": 0.75,
-                "negative_prompt": " ",
             }
             if reference_images:
                 model_params["reference_images"] = reference_images
+            if use_lightning is not None:
+                model_params["use_lightning"] = use_lightning
 
             # DEBUG: Log the number of files and model params before processing
             logger.debug(
@@ -4768,6 +5167,8 @@ class RESTfulAPI(CancelMixin):
             logger.error(err_str)
             await self._report_error_event(model_uid, err_str)
             raise HTTPException(status_code=409, detail=err_str)
+        except InvalidModelRequestError as e:
+            raise HTTPException(status_code=400, detail=e.client_message) from e
         except Exception as e:
             e = await self._get_model_last_error(model_ref.uid, e)
             logger.error(e, exc_info=True)
@@ -5123,9 +5524,16 @@ class RESTfulAPI(CancelMixin):
         return {}
 
     async def create_chat_completion(self, request: Request) -> Response:
-        raw_body = await request.json()
+        async with AsyncExitStack() as reservations:
+            return await self._create_chat_completion(request, reservations)
+
+    async def _create_chat_completion(
+        self, request: Request, reservations: AsyncExitStack
+    ) -> Response:
+        raw_body = await _read_llm_request_body(request)
         routing_key = raw_body.pop("routing_key", None)
         cache_session = raw_body.pop("cache_session", None)
+        priority_hint = raw_body.pop(CHAT_PRIORITY_HINT, None)
         body = _parse_llm_request(CreateChatCompletion, raw_body)
         raw_body = _normalize_token_router_chat_payload(raw_body)
         exclude = {
@@ -5141,6 +5549,12 @@ class RESTfulAPI(CancelMixin):
 
         raw_kwargs = {k: v for k, v in raw_body.items() if k not in exclude}
         kwargs = body.dict(exclude_unset=True, exclude=exclude)
+        # pydantic validates the OpenAI ``Iterable[...]`` tools field lazily:
+        # ``body.tools`` and the dumped value share one single-use iterator.
+        # Materialize it once and use only ``kwargs`` from here on.
+        if kwargs.get("tools") is not None:
+            kwargs["tools"] = list(kwargs["tools"])
+        has_tools = bool(kwargs.get("tools"))
         request_id = str(kwargs.get("request_id") or uuid.uuid4().hex)
 
         enable_thinking = raw_body.get("enable_thinking")
@@ -5180,8 +5594,10 @@ class RESTfulAPI(CancelMixin):
         messages = body.messages and list(body.messages) or None
 
         if not messages:
-            raise HTTPException(
-                status_code=400, detail="Invalid input. Please specify the prompt."
+            raise InferenceRequestRejected(
+                400,
+                "Invalid input. Please specify the prompt.",
+                reason="empty_messages",
             )
 
         has_tool_message = messages[-1].get("role") == "tool"
@@ -5197,9 +5613,10 @@ class RESTfulAPI(CancelMixin):
                 or len(routing_key) > 128
                 or not routing_key.strip()
             ):
-                raise HTTPException(
-                    status_code=400,
-                    detail="routing_key must be a non-blank string of at most 128 characters",
+                raise InferenceRequestRejected(
+                    400,
+                    "routing_key must be a non-blank string of at most 128 characters",
+                    reason="invalid_routing_key",
                 )
             scope = json.dumps([_request_credential(request), routing_key])
             routing_options["routing_key"] = hashlib.sha256(scope.encode()).hexdigest()
@@ -5233,7 +5650,9 @@ class RESTfulAPI(CancelMixin):
             try:
                 template_kwargs = normalize_chat_template_kwargs(raw_body)
             except TokenizationError as exc:
-                raise HTTPException(400, str(exc)) from exc
+                raise InferenceRequestRejected(
+                    400, str(exc), reason="chat_template_kwargs"
+                ) from exc
             if template_kwargs:
                 raw_body["chat_template_kwargs"] = template_kwargs
             return await self._proxy_token_router_chat_completion(
@@ -5244,12 +5663,48 @@ class RESTfulAPI(CancelMixin):
 
         for config in (kwargs, raw_kwargs):
             config.pop(CACHE_SESSION_ARG, None)
-        model = await require_model(
-            self._get_supervisor_ref,
-            model_uid,
-            self._report_error_event,
-            **routing_options,
+        reserved = False
+        interactive = kwargs.get("priority") is None and is_interactive_priority_hint(
+            priority_hint
         )
+        if routing_options or interactive:
+            reservation_id = uuid.uuid4().hex
+            routing_request: Dict[str, Any] = {"interactive": interactive}
+            # Reuse normalized, tenant-scoped prompt settings. Bulk prefill
+            # requests with explicit priority keep their requested placement.
+            if routing_options and not interactive and not kwargs.get("priority"):
+                routing_request.update(messages=messages, config=kwargs)
+            model, reserved = await require_chat_model(
+                self._get_supervisor_ref,
+                model_uid,
+                self._report_error_event,
+                routing_key=routing_options.get("routing_key"),
+                reservation_id=reservation_id,
+                routing_request=(
+                    routing_request
+                    if interactive or "messages" in routing_request
+                    else None
+                ),
+            )
+            if reserved:
+
+                async def release_reservation() -> None:
+                    with anyio.CancelScope(shield=True):
+                        try:
+                            await xo.wait_for(
+                                model.release_chat_reservation(reservation_id),
+                                timeout=1,
+                            )
+                        except Exception:
+                            logger.debug(
+                                "Chat reservation cleanup failed", exc_info=True
+                            )
+
+                reservations.push_async_callback(release_reservation)
+        else:
+            model = await require_model(
+                self._get_supervisor_ref, model_uid, self._report_error_event
+            )
         is_vllm_backend = await model.is_vllm_backend()
         if cache_session is not None:
             tag = self._cache_session_tag(request, cache_session)
@@ -5269,20 +5724,21 @@ class RESTfulAPI(CancelMixin):
             "raw_params": raw_kwargs,
             "request_id": request_id,
         }
+        reservation_options = (
+            {"_chat_reservation_id": reservation_id} if reserved else {}
+        )
+        model_call_kwargs.update(reservation_options)
         if is_vllm_backend:
             kwargs.pop("request_id", None)
             raw_kwargs.pop("request_id", None)
 
         try:
-            description_options = (
-                {"selected_replica_uid": model.uid.decode()} if routing_options else {}
-            )
             try:
                 desc = await supervisor_ref.describe_model(
-                    model_uid, **description_options
+                    model_uid, selected_replica_uid=model.uid.decode()
                 )
             except ModelNotReadyError:
-                if not description_options:
+                if not (routing_options or interactive):
                     raise
                 # Scaling may remove the selected replica after lookup. Model
                 # metadata is still available from another live replica.
@@ -5296,13 +5752,16 @@ class RESTfulAPI(CancelMixin):
         except ValueError as ve:
             logger.error(str(ve), exc_info=True)
             await self._report_error_event(model_uid, str(ve))
-            raise HTTPException(status_code=400, detail=str(ve))
+            raise InferenceRequestRejected(
+                400, str(ve), reason="describe_model"
+            ) from ve
         except Exception as e:
             logger.error(e, exc_info=True)
             await self._report_error_event(model_uid, str(e))
             raise HTTPException(status_code=500, detail=str(e))
 
         from ..model.llm.reasoning_controls import (
+            TEMPLATE_THINKING_BUDGET_FAMILIES,
             ReasoningEffortConfig,
             has_reasoning_controls,
             normalize_reasoning_controls,
@@ -5333,6 +5792,8 @@ class RESTfulAPI(CancelMixin):
                 kwargs = normalize_reasoning_controls(
                     control_config,
                     ReasoningEffortConfig.parse_obj(capability) if capability else None,
+                    template_zero_budget=desc.get("model_family")
+                    in TEMPLATE_THINKING_BUDGET_FAMILIES,
                 )
                 raw_kwargs.pop("reasoning_effort", None)
                 raw_kwargs.pop("thinking_budget", None)
@@ -5340,7 +5801,9 @@ class RESTfulAPI(CancelMixin):
         except NotImplementedError as exc:
             raise HTTPException(501, str(exc))
         except (ValueError, TypeError) as exc:
-            raise HTTPException(400, str(exc))
+            raise InferenceRequestRejected(
+                400, str(exc), reason="reasoning_controls"
+            ) from exc
 
         model_family = desc.get("model_family", "")
         RESTfulAPI._apply_multiple_choice_count(
@@ -5349,7 +5812,7 @@ class RESTfulAPI(CancelMixin):
             desc.get("model_engine"),
             is_vllm_backend,
             stream=bool(body.stream),
-            tools=bool(body.tools),
+            tools=has_tools,
         )
 
         total_call_family = (
@@ -5363,15 +5826,17 @@ class RESTfulAPI(CancelMixin):
             | MINICPM5_TOOL_CALL_FAMILY
         )
         if model_family not in total_call_family:
-            if body.tools:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Only {total_call_family} support tool calls",
+            if has_tools:
+                raise InferenceRequestRejected(
+                    400,
+                    f"Only {total_call_family} support tool calls",
+                    reason="tools_unsupported",
                 )
             if has_tool_message:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Only {total_call_family} support tool messages",
+                raise InferenceRequestRejected(
+                    400,
+                    f"Only {total_call_family} support tool messages",
+                    reason="tool_messages_unsupported",
                 )
 
         # Reject misplaced ``system`` messages before entering the worker for
@@ -5385,7 +5850,9 @@ class RESTfulAPI(CancelMixin):
             try:
                 check_system_role_order(messages)
             except MessageRoleOrderError as ve:
-                raise HTTPException(status_code=400, detail=str(ve))
+                raise InferenceRequestRejected(
+                    400, str(ve), reason="system_role_order"
+                ) from ve
 
         media_counts = {
             item_type: self._count_multimodal_items(messages, item_type)
@@ -5395,7 +5862,7 @@ class RESTfulAPI(CancelMixin):
         if is_vllm_backend and any(media_counts.values()):
             try:
                 raw_preflight = await model.preflight_multimodal_request(
-                    messages, kwargs
+                    messages, kwargs, **reservation_options
                 )
                 if isinstance(raw_preflight, (str, bytes)):
                     try:
@@ -5432,10 +5899,11 @@ class RESTfulAPI(CancelMixin):
                     type(exc).__module__ == "vllm.exceptions"
                     and type(exc).__name__ == "VLLMValidationError"
                 ):
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Invalid multimodal input or processing parameters.",
-                    )
+                    raise InferenceRequestRejected(
+                        400,
+                        "Invalid multimodal input or processing parameters.",
+                        reason="multimodal_input",
+                    ) from exc
                 logger.error(
                     "Multimodal preflight is temporarily unavailable; rejecting "
                     "the request before generation.",
@@ -5452,12 +5920,13 @@ class RESTfulAPI(CancelMixin):
                 continue
             count = media_counts.get(item_type, 0)
             if count > limit:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
+                raise InferenceRequestRejected(
+                    400,
+                    (
                         f"At most {limit} {item_type}(s) may be provided in one prompt; "
                         f"received {count}."
                     ),
+                    reason="multimodal_limit",
                 )
         if isinstance(preflight, dict):
             effective_max_tokens = preflight.get("effective_max_tokens")
@@ -5487,7 +5956,9 @@ class RESTfulAPI(CancelMixin):
             is not None
         ):
             try:
-                prepared = await model.prepare_reasoning_request(kwargs)
+                prepared = await model.prepare_reasoning_request(
+                    kwargs, **reservation_options
+                )
                 if isinstance(prepared, (str, bytes)):
                     prepared = json.loads(prepared)
                 if not isinstance(prepared, dict):
@@ -5500,7 +5971,11 @@ class RESTfulAPI(CancelMixin):
                         or not isinstance(error.get("message"), str)
                     ):
                         raise ValueError("Invalid reasoning preflight error")
-                    raise HTTPException(error["status"], error["message"])
+                    raise InferenceRequestRejected(
+                        error["status"],
+                        error["message"],
+                        reason="reasoning_preflight",
+                    )
             except HTTPException:
                 raise
             except ModelNotReadyError as exc:
@@ -5520,10 +5995,17 @@ class RESTfulAPI(CancelMixin):
 
         if "skip_special_tokens" in raw_kwargs and is_vllm_backend:
             kwargs["skip_special_tokens"] = raw_kwargs["skip_special_tokens"]
+        if is_interactive_priority_hint(priority_hint):
+            # Older ModelActors discard raw_params. Only the selected actor
+            # translates a hint, after checking its own scheduling support.
+            raw_kwargs[CHAT_PRIORITY_HINT] = priority_hint
         if body.stream:
             abort_controller = _SSERequestAbortController(
                 model, request_id, request, "chat"
             )
+
+            async def release_stream_reservation() -> None:
+                await stream_reservations.aclose()
 
             async def stream_results():
                 abort_controller.bind_stream_task()
@@ -5536,6 +6018,9 @@ class RESTfulAPI(CancelMixin):
                         kwargs,
                         **model_call_kwargs,
                     )
+                    # Admission consumed the reservation before returning the iterator.
+                    stream_reservations.pop_all()
+                    abort_controller.bind_model_iterator(iterator)
                     observed_iterator = observe_stream(
                         iterator,
                         get_stream_outcome_reporter(request),
@@ -5546,6 +6031,12 @@ class RESTfulAPI(CancelMixin):
                     completed = True
                     abort_controller.mark_completed()
                     yield "[DONE]"
+                except RequestIdConflictError as ex:
+                    if iterator is None:
+                        abort_controller.mark_completed()
+                    report_stream_failure(request, ex, FailureOrigin.MODEL_GENERATOR)
+                    yield dict(data=json.dumps({"error": ex.client_message}))
+                    return
                 # Note that asyncio.CancelledError does not inherit from Exception.
                 # When the user uses ctrl+c to cancel the streaming chat, asyncio.CancelledError would be triggered.
                 # See https://github.com/sysid/sse-starlette/blob/main/examples/example.py#L48
@@ -5560,6 +6051,9 @@ class RESTfulAPI(CancelMixin):
                     # TODO: Cannot yield here. Yield here would leads to error for the next streaming request.
                     return
                 except Exception as ex:
+                    if iterator is None:
+                        # Failed setup did not acquire a stream to abort.
+                        abort_controller.mark_completed()
                     report_stream_failure(request, ex, FailureOrigin.MODEL_GENERATOR)
                     ex = await self._get_model_last_error(model.uid, ex)
                     logger.exception("Chat completion stream got an error: %s", ex)
@@ -5574,24 +6068,40 @@ class RESTfulAPI(CancelMixin):
                     yield dict(data=json.dumps({"error": detail}))
                     return
                 finally:
-                    await _cleanup_model_stream(
-                        abort_controller=abort_controller,
-                        interrupted=not completed,
-                        observed_iterator=observed_iterator,
-                        model_iterator=iterator,
-                        model=model,
-                        request_id=request_id,
-                        kind="chat",
-                    )
+                    try:
+                        await _cleanup_model_stream(
+                            abort_controller=abort_controller,
+                            interrupted=not completed,
+                            observed_iterator=observed_iterator,
+                            model_iterator=iterator,
+                            model=model,
+                            request_id=request_id,
+                            kind="chat",
+                        )
+                    finally:
+                        await release_stream_reservation()
 
             body_iterator = stream_results()
             response = EventSourceResponse(
-                body_iterator, ping=XINFERENCE_SSE_PING_ATTEMPTS_SECONDS
+                body_iterator,
+                ping=XINFERENCE_SSE_PING_ATTEMPTS_SECONDS,
+                background=(
+                    BackgroundTask(release_stream_reservation) if reserved else None
+                ),
             )
             abort_controller.bind_body_iterator(body_iterator)
             _observe_sse_disconnect(response, abort_controller.handle_disconnect)
+            stream_reservations = reservations.pop_all()
             return response
         else:
+
+            async def run_chat():
+                result = await model.chat(messages, kwargs, **model_call_kwargs)
+                # Admission consumed the reservation. Only failed or abandoned
+                # calls need the cleanup RPC.
+                reservations.pop_all()
+                return result
+
             try:
                 if is_vllm_backend:
                     return await _run_non_streaming_request(
@@ -5599,14 +6109,14 @@ class RESTfulAPI(CancelMixin):
                         model,
                         request_id,
                         "chat",
-                        model.chat(messages, kwargs, **model_call_kwargs),
+                        run_chat(),
                     )
-                data = await model.chat(
-                    messages,
-                    kwargs,
-                    **model_call_kwargs,
-                )
+                data = await run_chat()
                 return Response(content=data, media_type="application/json")
+            except RequestIdConflictError as e:
+                raise InferenceRequestRejected(
+                    409, e.client_message, reason="request_id_conflict"
+                ) from e
             except Exception as e:
                 e = await self._get_model_last_error(model.uid, e)
                 logger.error(e, exc_info=True)
@@ -5628,19 +6138,22 @@ class RESTfulAPI(CancelMixin):
         if n is None or n == 1:
             return
         if n < 1:
-            raise HTTPException(status_code=400, detail="n must be at least 1")
+            raise InferenceRequestRejected(
+                400, "n must be at least 1", reason="invalid_n"
+            )
         if stream:
-            raise HTTPException(
-                status_code=400, detail="n > 1 is not supported with streaming"
+            raise InferenceRequestRejected(
+                400, "n > 1 is not supported with streaming", reason="invalid_n"
             )
         if tools:
-            raise HTTPException(
-                status_code=400, detail="n > 1 is not supported with tools"
+            raise InferenceRequestRejected(
+                400, "n > 1 is not supported with tools", reason="invalid_n"
             )
         if not (is_vllm_backend or model_engine in {"llama.cpp", "llama_cpp"}):
-            raise HTTPException(
-                status_code=400,
-                detail="n > 1 is not supported by this model backend",
+            raise InferenceRequestRejected(
+                400,
+                "n > 1 is not supported by this model backend",
+                reason="invalid_n",
             )
         kwargs["n"] = n
 
@@ -5735,9 +6248,7 @@ class RESTfulAPI(CancelMixin):
             ModelCatalogUnavailableError,
             ModelCatalogUpdateError,
         )
-        from ..extensions import resolve_model_catalog_credentials
 
-        # Parse client input before invoking any credential provider.
         try:
             schema = UpdateModelSpecRequest if single_model else UpdateModelRequest
             body = schema.parse_obj(await request.json())
@@ -5749,22 +6260,8 @@ class RESTfulAPI(CancelMixin):
         )
 
         try:
-            credentials = resolve_model_catalog_credentials(request, model_type)
-        except StarletteHTTPException:
-            raise
-        except Exception as e:
-            logger.error(
-                "Model catalog credential provider failed (%s)", type(e).__name__
-            )
-            raise HTTPException(
-                500, "Failed to resolve model catalog credentials"
-            ) from None
-
-        try:
             supervisor_ref = await self._get_supervisor_ref()
             options: Dict[str, Any] = {}
-            if credentials is not None:
-                options["credentials"] = credentials
             if model_name is not None:
                 options["model_name"] = model_name
             await supervisor_ref.update_model_type(model_type, **options)

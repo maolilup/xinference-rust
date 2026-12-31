@@ -1,12 +1,15 @@
 # CI: linux
 
+from types import SimpleNamespace
 from typing import Dict, Union
 
+import pynvml
 import pytest
 
+from xinference import device_utils
 from xinference.core import supervisor as supervisor_module
 from xinference.core.otel import ClusterMetricsCollector
-from xinference.core.resource import GPUStatus, ResourceStatus
+from xinference.core.resource import GPUStatus, ResourceStatus, gather_node_info
 from xinference.core.supervisor import SupervisorActor, WorkerStatus
 
 
@@ -172,6 +175,78 @@ async def test_supervisor_cluster_device_info_includes_gpu_utilization_average()
     assert worker_without_gpu["gpu_count"] == 0
     assert worker_without_gpu["gpu_utilization"] is None
     assert supervisor_info["gpu_utilization"] is None
+
+
+@pytest.mark.parametrize("has_memory_v2", [True, False])
+def test_unsupported_nvml_memory_preserves_gpu_status(
+    monkeypatch, caplog, has_memory_v2
+):
+    mib = 1024**2
+    memory = SimpleNamespace(total=8192 * mib, used=2048 * mib, free=6144 * mib)
+
+    def get_memory(handle, version=None):
+        if handle == 0:
+            raise pynvml.NVMLError_NotSupported()
+        return memory
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(
+        device_utils,
+        "_find_device",
+        lambda: SimpleNamespace(get_gpu_info_fn=device_utils.get_nvidia_gpu_info),
+    )
+    monkeypatch.setattr(pynvml, "nvmlInit", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlShutdown", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetCount", lambda: 2)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetHandleByIndex", lambda index: index)
+    monkeypatch.setattr(
+        pynvml,
+        "nvmlDeviceGetName",
+        lambda handle: ("NVIDIA GB10", "Discrete GPU")[handle],
+    )
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetMemoryInfo", get_memory)
+    monkeypatch.setattr(
+        pynvml, "nvmlDeviceGetUtilizationRates", lambda handle: SimpleNamespace(gpu=37)
+    )
+    if not has_memory_v2:
+        monkeypatch.delattr(pynvml, "nvmlMemory_v2", raising=False)
+
+    info = device_utils.get_gpu_info()
+    assert info["gpu-0"] == {
+        "name": "NVIDIA GB10",
+        "total": 0,
+        "used": 0,
+        "free": 0,
+        "util": 37,
+    }
+    assert info["gpu-1"]["free_memory_mib"] == 6144
+    assert info["gpu-1"]["total_memory_mib"] == 8192
+    assert gather_node_info()["gpu-0"] == GPUStatus("NVIDIA GB10", 0, 0, 0, 0, 37)
+    assert "Fail to get GPU info" not in caplog.text
+
+
+def test_nvml_memory_v2_used_when_v1_is_unsupported(monkeypatch):
+    mib = 1024**2
+    memory = SimpleNamespace(total=8192 * mib, used=2048 * mib, free=6144 * mib)
+    memory_v2 = object()
+
+    def get_memory(handle, version=None):
+        if version is None:
+            raise pynvml.NVMLError_NotSupported()
+        assert version is memory_v2
+        return memory
+
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetHandleByIndex", lambda index: index)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetName", lambda handle: "Discrete GPU")
+    monkeypatch.setattr(pynvml, "nvmlMemory_v2", memory_v2, raising=False)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetMemoryInfo", get_memory)
+    monkeypatch.setattr(
+        pynvml, "nvmlDeviceGetUtilizationRates", lambda handle: SimpleNamespace(gpu=37)
+    )
+
+    info = device_utils._get_info_by_pynvml(0)
+    assert info["free_memory_mib"] == 6144
+    assert info["total_memory_mib"] == 8192
 
 
 @pytest.mark.asyncio
@@ -432,3 +507,204 @@ async def test_token_router_feature_disabled_hides_cluster_and_virtual_models(
     assert virtual_models == {}
     assert resolution["available"] is False
     assert resolution["error_code"] == "TOKEN_ROUTER_DISABLED"
+
+
+def test_models_loaded_total_drops_a_type_with_no_loaded_models():
+    from xinference.core import metrics
+
+    labels = {"model_type": "embedding"}
+    metrics.update_cluster_metrics(
+        {}, {"emb": {"model_type": "embedding", "model_name": "bge"}}
+    )
+    assert metrics.models_loaded_total.get(labels) == 1
+
+    metrics.update_cluster_metrics({}, {})
+    with pytest.raises(KeyError):
+        metrics.models_loaded_total.get(labels)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [0, 1, 2, 4, 8, 16])
+async def test_cluster_per_gpu_metrics(count):
+    supervisor = DummySupervisor(
+        "127.0.0.1:9999",
+        {
+            "worker": WorkerStatus(
+                update_time=0,
+                failure_remaining_count=3,
+                status=_build_worker_status(gpu_utils=list(range(count))),
+            )
+        },
+    )
+    detailed = await supervisor.get_cluster_device_info(detailed=True)
+    worker = next(item for item in detailed if item["node_type"] == "Worker")
+    assert len(worker["gpus"]) == count
+    for index, gpu in enumerate(worker["gpus"]):
+        assert gpu == {
+            "index": f"gpu-{index}",
+            "name": f"GPU-{index}",
+            "utilization": index,
+            "memory_used": None,
+            "memory_total": None,
+            "memory_available": None,
+        }
+    compact = await supervisor.get_cluster_device_info(detailed=False)
+    assert all("gpus" not in item for item in compact)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["ascend", "nvidia"])
+async def test_collected_device_memory_is_projected_in_bytes(monkeypatch, backend):
+    mib = 1024**2
+    used_mib, total_mib = 8192, 65536
+    free_mib = total_mib - used_mib
+    if backend == "ascend":
+        import subprocess
+
+        def npu_smi(command, **kwargs):
+            assert command == ["npu-smi", "info"]
+            return SimpleNamespace(
+                stdout=(
+                    "| 0 Ascend 910B | OK | 0 |\n"
+                    "| 0 | 0000:01:00.0 | 8192 / 65536 |\n"
+                )
+            )
+
+        monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
+        monkeypatch.setattr(subprocess, "run", npu_smi)
+        collect = device_utils.get_npu_info
+        index = "gpu-0-0"
+        name = "Ascend 910B"
+        legacy_scale = 1
+    else:
+        # Reserved memory means total - free is not necessarily used memory.
+        free_mib -= 4096
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        monkeypatch.setattr(pynvml, "nvmlInit", lambda: None)
+        monkeypatch.setattr(pynvml, "nvmlShutdown", lambda: None)
+        monkeypatch.setattr(pynvml, "nvmlDeviceGetCount", lambda: 1)
+        monkeypatch.setattr(pynvml, "nvmlDeviceGetHandleByIndex", lambda index: index)
+        monkeypatch.setattr(pynvml, "nvmlDeviceGetName", lambda handle: "NVIDIA H100")
+        monkeypatch.setattr(
+            pynvml,
+            "nvmlDeviceGetMemoryInfo",
+            lambda handle: SimpleNamespace(
+                total=total_mib * mib, used=used_mib * mib, free=free_mib * mib
+            ),
+        )
+        monkeypatch.setattr(
+            pynvml,
+            "nvmlDeviceGetUtilizationRates",
+            lambda handle: SimpleNamespace(gpu=0),
+        )
+        collect = device_utils.get_nvidia_gpu_info
+        index = "gpu-0"
+        name = "NVIDIA H100"
+        legacy_scale = mib
+    monkeypatch.setattr(
+        device_utils,
+        "_find_device",
+        lambda: SimpleNamespace(get_gpu_info_fn=collect),
+    )
+    status = gather_node_info()
+    gpu = status[index]
+    assert isinstance(gpu, GPUStatus)
+    assert (gpu.mem_used, gpu.mem_total, gpu.mem_free) == (
+        used_mib * legacy_scale,
+        total_mib * legacy_scale,
+        free_mib * legacy_scale,
+    )
+    supervisor = DummySupervisor(
+        "127.0.0.1:9999",
+        {
+            "worker": WorkerStatus(
+                update_time=0, failure_remaining_count=3, status=status
+            )
+        },
+    )
+    detailed = await supervisor.get_cluster_device_info(detailed=True)
+    worker = next(item for item in detailed if item["node_type"] == "Worker")
+    assert worker["gpus"] == [
+        {
+            "index": index,
+            "name": name,
+            "utilization": 0,
+            "memory_used": used_mib * mib,
+            "memory_total": total_mib * mib,
+            "memory_available": free_mib * mib,
+        }
+    ]
+    assert worker["gpu_vram_total"] == total_mib * legacy_scale
+    assert worker["gpu_vram_available"] == free_mib * legacy_scale
+    compact = await supervisor.get_cluster_device_info(detailed=False)
+    assert next(item for item in compact if item["node_type"] == "Worker") == {
+        "node_type": "Worker",
+        "ip_address": "worker",
+        "gpu_count": 1,
+        "gpu_vram_total": f"{int(total_mib * legacy_scale / mib)}MiB",
+    }
+    assert all("gpus" not in item for item in compact)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["rocm", "torch", "gcu", "legacy-ascend"])
+async def test_device_memory_without_normalized_measurements_is_unknown(
+    monkeypatch, backend
+):
+    if backend == "rocm":
+        sample = device_utils._get_rocm_gpu_mem_info(0)
+    elif backend == "torch":
+        sample = device_utils._get_info_by_torch(0)
+    else:
+        sample = {
+            "name": backend,
+            "total": 65536,
+            "used": 8192,
+            "free": 57344,
+            "util": 0,
+        }
+    monkeypatch.setattr(
+        "xinference.core.resource.get_gpu_info", lambda: {"gpu-0": sample}
+    )
+    status = gather_node_info()
+    supervisor = DummySupervisor(
+        "127.0.0.1:9999",
+        {
+            "worker": WorkerStatus(
+                update_time=0, failure_remaining_count=3, status=status
+            )
+        },
+    )
+    detailed = await supervisor.get_cluster_device_info(detailed=True)
+    worker = next(item for item in detailed if item["node_type"] == "Worker")
+    assert worker["gpus"][0] == {
+        "index": "gpu-0",
+        "name": sample["name"],
+        "utilization": sample["util"],
+        "memory_used": None,
+        "memory_total": None,
+        "memory_available": None,
+    }
+    assert worker["gpu_vram_total"] == sample["total"]
+    assert worker["gpu_vram_available"] == sample["free"]
+
+
+@pytest.mark.asyncio
+async def test_device_memory_uses_independent_normalized_values_and_preserves_zero():
+    status = _build_worker_status(gpu_utils=[0])
+    gpu = status["gpu-0"]
+    assert isinstance(gpu, GPUStatus)
+    gpu.mem_total_bytes = 1000
+    gpu.mem_free_bytes = 0
+    supervisor = DummySupervisor(
+        "127.0.0.1:9999",
+        {
+            "worker": WorkerStatus(
+                update_time=0, failure_remaining_count=3, status=status
+            )
+        },
+    )
+    worker = (await supervisor.get_cluster_device_info(detailed=True))[1]
+    assert worker["gpus"][0]["memory_total"] == 1000
+    assert worker["gpus"][0]["memory_available"] == 0
+    assert worker["gpus"][0]["memory_used"] is None

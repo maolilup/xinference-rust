@@ -134,7 +134,7 @@ pub fn resolve_model_dir(
         candidates.push(e.join("../../..").join("xinference").join("model"));
     }
     for cand in candidates {
-        // The v4.2.0 catalog loader reads individual specs from `<type>/models/`.
+        // The upstream catalog loader reads individual specs from `<type>/models/`.
         let llm_specs = cand.join(ModelType::Llm.dir_name()).join("models");
         if fs::read_dir(llm_specs).is_ok_and(|mut entries| {
             entries.any(|entry| {
@@ -294,9 +294,9 @@ mod tests {
         let metadata = site.join("xinference-4.3.0.dist-info");
         fs::create_dir_all(&metadata).unwrap();
         fs::write(metadata.join("METADATA"), "Version: 4.3.0\n").unwrap();
-        assert_eq!(managed_bases(dir.path(), "4.2.0"), vec![path.clone()]);
+        assert_eq!(managed_bases(dir.path(), "4.3.0"), vec![path.clone()]);
         fs::create_dir_all(site.join("xinference-4.2.0.dist-info")).unwrap();
-        assert!(managed_bases(dir.path(), "4.2.0").is_empty());
+        assert!(managed_bases(dir.path(), "4.3.0").is_empty());
     }
 
     #[test]

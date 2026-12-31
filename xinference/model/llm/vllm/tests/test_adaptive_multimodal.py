@@ -3,10 +3,11 @@
 # CI: linux
 """Request-level multimodal limits and expanded-token budgeting for vLLM."""
 
+import asyncio
 import copy
 import sys
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from packaging.version import Version
@@ -61,6 +62,21 @@ def test_unset_limit_is_not_forwarded_to_engine(model):
             "than the maximum model length of 4096.",
             (4096, 4096),
         ),
+        (
+            "This model's maximum context length is 4096 tokens. However, "
+            "your prompt contains 5000 input tokens, which exceeds this limit "
+            "even without any output tokens. Please reduce the length of the "
+            "input prompt.",
+            (5000, 4096),
+        ),
+        (
+            "[address=worker:1234, pid=5678] This model's maximum context "
+            "length is 1048576 tokens. However, your prompt contains at least "
+            "1048577 input tokens, which exceeds this limit even without any "
+            "output tokens. Please reduce the length of the input prompt. "
+            "(parameter=input_tokens, value=1048577)",
+            (1048577, 1048576),
+        ),
     ],
 )
 def test_parse_vllm_prompt_length_error(message, expected):
@@ -74,6 +90,9 @@ def test_parse_vllm_prompt_length_error(message, expected):
         "CUDA out of memory while allocating context cache",
         "The decoder prompt is invalid",
         "The decoder prompt (length 5000) is longer than 4096.",
+        "This model's maximum context length is 4096 tokens.",
+        "max_tokens=8192 cannot be greater than max_model_len=4096. "
+        "Please request fewer output tokens.",
     ],
 )
 def test_parse_vllm_prompt_length_error_does_not_guess(message):
@@ -137,6 +156,129 @@ def test_classify_vllm_context_error_checks_worker_local_exception_chain():
     wrapper.__cause__ = engine_error
 
     assert classify_vllm_context_error(wrapper) == (263175, 262144)
+
+
+def test_classify_vllm_context_error_recognizes_renderer_rejection():
+    error_type = type(
+        "VLLMValidationError",
+        (ValueError,),
+        {"__module__": "vllm.exceptions"},
+    )
+    engine_error = error_type(
+        "This model's maximum context length is 1048576 tokens. However, your "
+        "prompt contains at least 1048577 input tokens, which exceeds this "
+        "limit even without any output tokens. Please reduce the length of "
+        "the input prompt."
+    )
+    engine_error.parameter = "input_tokens"
+    engine_error.value = 1048577
+    wrapper = RuntimeError("worker wrapper")
+    wrapper.__cause__ = engine_error
+
+    assert classify_vllm_context_error(wrapper) == (1048577, 1048576)
+
+
+_RENDERER_CONTEXT_ERROR = (
+    "This model's maximum context length is 4096 tokens. However, your prompt "
+    "contains at least 4097 input tokens, which exceeds this limit even without "
+    "any output tokens. Please reduce the length of the input prompt."
+)
+
+
+@pytest.fixture
+def model_process_vllm_error(monkeypatch):
+    """A vLLM exception type importable only in the model process."""
+
+    exceptions = ModuleType("vllm.exceptions")
+    error_type = type(
+        "VLLMValidationError", (ValueError,), {"__module__": "vllm.exceptions"}
+    )
+    exceptions.VLLMValidationError = error_type
+    package = ModuleType("vllm")
+    package.exceptions = exceptions
+    monkeypatch.setitem(sys.modules, "vllm", package)
+    monkeypatch.setitem(sys.modules, "vllm.exceptions", exceptions)
+    return error_type
+
+
+async def _cross_actor_boundary_without_vllm(error: BaseException):
+    """Serialize like a model actor, then decode where vLLM is not importable."""
+
+    import xoscar.backends.message  # noqa: F401  (installs tblib chain pickling)
+    from xoscar.serialization import deserialize, serialize
+
+    serialized = serialize(error)
+    if asyncio.iscoroutine(serialized):
+        serialized = await serialized
+    with patch.dict(sys.modules, {"vllm": None, "vllm.exceptions": None}):
+        result = deserialize(*serialized)
+        if asyncio.iscoroutine(result):
+            result = await result
+    return result
+
+
+def _tracking_model(context_length=4096):
+    model = object.__new__(core.VLLMModel)
+    model._engine = SimpleNamespace(abort=AsyncMock())
+    model._active_request_ids = set()
+    model._context_length = context_length
+    return model
+
+
+@pytest.mark.asyncio
+async def test_engine_error_requires_vllm_on_the_caller(model_process_vllm_error):
+    # Guard the regression below: the raw engine error cannot cross.
+    with pytest.raises(ModuleNotFoundError):
+        await _cross_actor_boundary_without_vllm(
+            model_process_vllm_error(_RENDERER_CONTEXT_ERROR)
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outputs_before_error", [0, 1])
+async def test_renderer_context_error_is_normalized_in_model_process(
+    model_process_vllm_error, outputs_before_error
+):
+    # 0: rejected before any output (the non-streaming call fails);
+    # 1: rejected while a stream is being iterated.
+    async def engine_results():
+        for index in range(outputs_before_error):
+            yield f"output-{index}"
+        raise model_process_vllm_error(_RENDERER_CONTEXT_ERROR)
+
+    model = _tracking_model()
+    stream = model._track_engine_request("request-1", engine_results())
+    received = []
+    with pytest.raises(ContextLengthExceeded) as raised:
+        async for output in stream:
+            received.append(output)
+
+    assert len(received) == outputs_before_error
+    error = raised.value
+    assert (error.input_tokens, error.max_model_len) == (4097, 4096)
+    assert error.diagnostic_code == "VLLM_PROMPT_LENGTH_REJECTED"
+    assert error.__cause__ is None and error.__context__ is None
+    model._engine.abort.assert_awaited_once_with("request-1")
+    assert not model._active_request_ids
+
+    crossed = await _cross_actor_boundary_without_vllm(error)
+    assert isinstance(crossed, ContextLengthExceeded)
+    assert (crossed.input_tokens, crossed.max_model_len) == (4097, 4096)
+
+
+@pytest.mark.asyncio
+async def test_other_engine_errors_are_not_normalized(model_process_vllm_error):
+    engine_error = model_process_vllm_error("invalid sampling parameters")
+
+    async def engine_results():
+        raise engine_error
+        yield  # pragma: no cover
+
+    model = _tracking_model()
+    with pytest.raises(model_process_vllm_error) as raised:
+        async for _ in model._track_engine_request("request-1", engine_results()):
+            pass
+    assert raised.value is engine_error
 
 
 @pytest.mark.parametrize(
@@ -231,6 +373,96 @@ async def test_count_tokens_omits_tools_disabled_by_tool_choice(model):
     assert "tools" not in observed["config"]
     assert "tool_choice" in config
     assert "tools" in config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("anthropic", [False, True])
+async def test_forced_tool_preflight_counts_the_generation_prompt(
+    model, monkeypatch, anthropic
+):
+    from .....types import CreateChatCompletion
+
+    tool = {
+        "type": "function",
+        "function": {
+            "name": "describe_image",
+            "parameters": {
+                "type": "object",
+                "properties": {"caption": {"type": "string"}},
+            },
+        },
+    }
+    # Build kwargs exactly like the REST handler: pydantic dumps the OpenAI
+    # ``Iterable[...]`` tools field as a one-shot list_iterator, not a list.
+    body = CreateChatCompletion.parse_obj(
+        {
+            "model": "test",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Describe it"},
+                        {"type": "image_url", "image_url": {"url": "unused"}},
+                    ],
+                }
+            ],
+            "tools": [tool],
+            "tool_choice": "required",
+            "max_tokens": 64,
+        }
+    )
+    messages = list(body.messages)
+    config = body.dict(exclude_unset=True, exclude={"model", "messages"})
+    if anthropic:
+        config["_anthropic_request"] = True
+    forced = Mock(side_effect=core.prepare_forced_tools)
+    monkeypatch.setattr(core, "prepare_forced_tools", forced)
+    observed = {}
+
+    async def prepare_inputs(messages, config):
+        observed["messages"] = copy.deepcopy(messages)
+        # Mirrors VLLMMultiModel._prepare_chat_inputs.
+        observed["tools"] = list(config.pop("tools", []))
+        observed["config"] = copy.deepcopy(config)
+        prompt = {"prompt": "rendered", "multi_modal_data": {"image": [object()]}}
+        return prompt, observed["tools"], {}, config
+
+    structured = Mock(side_effect=lambda prompt, config, context: prompt)
+    model._prepare_chat_inputs = prepare_inputs
+    model._prepare_structured_reasoning_prompt = structured
+    model._get_tokenizer = AsyncMock(return_value=object())
+    model._gen_tokens_prompt = AsyncMock(
+        return_value={
+            "prompt_token_ids": list(range(100)),
+            "multi_modal_data": {"image": [object()]},
+        }
+    )
+    model._count_prompt_tokens = AsyncMock(return_value=100)
+    model._context_length = 512
+
+    result = await model.async_preflight_multimodal_request(messages, config)
+
+    assert result["input_tokens"] == 100
+    assert result["effective_max_tokens"] == 64
+    assert "tool_choice" not in observed["config"]
+    # The private marker is restored for prompt post-processing only, as in
+    # async_chat, and never reaches template rendering.
+    assert "_anthropic_request" not in observed["config"]
+    assert structured.call_args.args[1].get("_anthropic_request", False) is anthropic
+    if anthropic:
+        # Anthropic generation goes through _forced_tool_chat: constrained JSON
+        # output with tool definitions injected into the system prompt.
+        forced.assert_called_once()
+        assert observed["tools"] == []
+        assert observed["messages"][0]["role"] == "system"
+        assert "describe_image" in observed["messages"][0]["content"]
+        assert observed["config"]["response_format"]["type"] == "json_schema"
+    else:
+        # OpenAI generation renders tools natively, even for "required".
+        forced.assert_not_called()
+        assert observed["tools"] == [tool]
+        assert observed["messages"] == messages
+        assert "response_format" not in observed["config"]
 
 
 @pytest.mark.asyncio
@@ -450,8 +682,13 @@ async def test_counting_uses_cache_isolated_processor_copy(model, monkeypatch):
     original_cache = object()
     original_stats = object()
     mm_processor = SimpleNamespace(cache=original_cache)
+    original_sender_cache = object()
+    original_processor_only_cache = object()
     renderer = SimpleNamespace(
-        mm_processor=mm_processor, _mm_cache_stats=original_stats
+        mm_processor=mm_processor,
+        _mm_cache_stats=original_stats,
+        _mm_processor_cache=original_sender_cache,
+        _mm_processor_only_cache=original_processor_only_cache,
     )
     preprocessor = SimpleNamespace(renderer=renderer)
     observed = {}
@@ -494,3 +731,7 @@ async def test_counting_uses_cache_isolated_processor_copy(model, monkeypatch):
     assert observed["processor"].input_preprocessor.renderer is observed["renderer"]
     assert mm_processor.cache is original_cache
     assert renderer._mm_cache_stats is original_stats
+    assert observed["renderer"]._mm_processor_cache is None
+    assert observed["renderer"]._mm_processor_only_cache is None
+    assert renderer._mm_processor_cache is original_sender_cache
+    assert renderer._mm_processor_only_cache is original_processor_only_cache

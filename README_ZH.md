@@ -2,11 +2,11 @@
 
 [English](./README.md) · [简体中文](./README_ZH.md)
 
-基于上游 [Xorbits Inference (Xinference) `v4.2.0`](https://github.com/xorbitsai/inference)（`02e362e3`）的单机控制平面 Rust 重写版本，主要面向 Windows 本地部署。
+基于上游 [Xorbits Inference (Xinference) `v4.3.0`](https://github.com/xorbitsai/inference)（`7bba5e5d`）的单机控制平面 Rust 重写版本，主要面向 Windows 本地部署。
 
-这个项目没有额外加新功能，目标很单纯：**尽量 1:1 兼容原版 v4.2.0 的单机接口、Web UI、Python SDK 和本地数据**，把原来常驻后台的 Python 控制平面换成 Rust，解决单机使用时的几个痛点：启动慢、空载占内存高、卸载模型慢、偶尔残留子进程。
+这个项目没有额外加新功能，目标很单纯：**尽量 1:1 兼容原版 v4.3.0 的单机接口、Web UI、Python SDK 和本地数据**，把原来常驻后台的 Python 控制平面换成 Rust，解决单机使用时的几个痛点：启动慢、空载占内存高、卸载模型慢、偶尔残留子进程。
 
-## 和原版 Xinference v4.2.0 的区别
+## 和原版 Xinference v4.3.0 的区别
 
 ### 主要改动
 
@@ -100,7 +100,7 @@ xf-control/
 准备 Rust 1.91 或更新版本，以及支持 `--torch-backend` 的 [uv](https://docs.astral.sh/uv/getting-started/installation/)。在仓库根目录运行以下命令。
 
 ```text
-uv tool install --python 3.12 --torch-backend auto "xinference==4.2.0"
+uv tool install --python 3.12 --torch-backend auto "xinference==4.3.0"
 cargo install --path xf-control/crates/xf-server --locked
 ```
 
@@ -122,7 +122,7 @@ xf-server
 - `-H`、`-p`、`--log-level` 与上游 `xinference-local` 对应。服务就绪后，启动终端会显示鉴权状态。待初始化时会同时显示 `setup_token=` 和管理员设置页面的地址。
 - 如需在另一台机器上使用自己的构建，可在仓库根目录用 `.\xf-control\scripts\build-portable.ps1` 编译，重映射构建机的源码和依赖路径。迁移时显式配置目标机器的 `--model-dir`、`--adapter-dir` 和 Python 环境，或让程序从源码检出及已激活的环境发现这些资源。
 - `--xinference-home` / `XINFERENCE_HOME`：指定数据根目录（默认 `~/.xinference`）。
-- `--fallback-venv <VENV_DIR>`：显式覆盖安装时准备的 Python 底座，需要是兼容的 Xinference `v4.2.0` 环境。
+- `--fallback-venv <VENV_DIR>`：显式覆盖安装时准备的 Python 底座，需要是兼容的 Xinference `v4.3.0` 环境。
 - `--cache-dir <EXISTING_CACHE_V2_DIR>` 与 `XINFERENCE_VIRTUAL_ENV_DIR=<EXISTING_V4_VENV_DIR>`：指定用于只读复用的模型缓存与虚拟环境。安装版默认从 `XINFERENCE_HOME` 下原有的 `cache/v2` 和 `virtualenv/v4` 读取，新缓存和虚拟环境写入 `XINFERENCE_HOME/xf-server/`。
 - `--hosted`：启用受管子进程自重启。`xf-server build-info` 查看构建信息。
 - 切换前备份与恢复：

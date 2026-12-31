@@ -22,7 +22,17 @@ export interface ClusterUIConfig {
   oidc_enabled: boolean;
   token_router_enabled?: boolean;
 }
+export interface ClusterGPUInfo {
+  index: string;
+  name: string;
+  utilization: number | null;
+  memory_used: number | null;
+  memory_total: number | null;
+  memory_available: number | null;
+}
+
 export interface ClusterInfo {
+  gpus?: ClusterGPUInfo[];
   node_type: 'Supervisor' | 'Worker';
   ip_address: string;
   ip?: string;
@@ -283,6 +293,7 @@ export interface ReasoningEffortCapability {
 }
 
 export interface RunningModelDetail {
+  lightning_inference_steps?: number | null;
   reasoning_effort?: ReasoningEffortCapability | null;
   supports_thinking_budget?: boolean;
   n_worker?: number;

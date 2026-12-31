@@ -50,6 +50,7 @@ from ....types import (
     CompletionLogprobs,
     CompletionUsage,
 )
+from ....utils import dependency_import_guard, dependency_import_message
 from ...utils import check_dependency_available
 from .. import LLMFamilyV2, LLMSpecV1
 from ..core import LLM, chat_context_var, get_model_speculative_tokens_default
@@ -71,7 +72,9 @@ from ..utils import (
     QWEN_TOOL_CALL_FAMILY,
     QWEN_TOOL_CALL_SYMBOLS,
     ChatModelMixin,
+    continuous_usage_requested,
     generate_completion_chunk,
+    with_continuous_usage,
 )
 from ..weight_cache import WeightCachedModel
 from .gc_lifecycle import InitializationGCFreeze
@@ -137,12 +140,16 @@ class SGLANGGenerateConfig(TypedDict, total=False):
     mm_processor_kwargs: Dict[str, Any]
 
 
+_SGLANG_IMPORT_ERROR: Optional[str] = None
 try:
     import sglang  # noqa: F401
 
     SGLANG_INSTALLED = True
-except ImportError:
+except ImportError as exc:
     SGLANG_INSTALLED = False
+    _SGLANG_IMPORT_ERROR = dependency_import_message(
+        "sglang", exc, install_hint="Install with `pip install 'sglang[all]'`."
+    )
 
 
 def _virtual_env_allows_missing_sglang() -> bool:
@@ -204,10 +211,34 @@ SGLANG_SUPPORTED_VISION_MODEL_LIST = [
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
     "MiniMaxM3SparseForConditionalGeneration",
+    "DeepseekV41ForCausalLM",
 ]
 
 LING3_FLASH_SGLANG_LAUNCH_TIMEOUT = 900.0
+# Loading the 552B DeepSeek-V4.1-Flash checkpoint takes far longer than the
+# generic five-minute server wait, especially for replicas loading together.
+DEEPSEEK_V41_SGLANG_LAUNCH_TIMEOUT = 3600.0
 MINICPMV47_MIN_SGLANG_VERSION = Version("0.5.23")
+# deepseek-recipe rendering (sglang.srt.parser.deepseek_recipe_renderer).
+DEEPSEEK_V41_MIN_SGLANG_VERSION = Version("0.5.23")
+
+
+def _prompt_payload(prompt: Union[str, List[int]], input_ids=None) -> Dict[str, Any]:
+    """SGLang takes either text or token IDs; native renderers produce IDs."""
+    if input_ids is not None:
+        return {"input_ids": input_ids}
+    if isinstance(prompt, list):
+        return {"input_ids": prompt}
+    return {"text": prompt}
+
+
+def _image_data_url(path: str) -> str:
+    import base64
+    import mimetypes
+
+    mime = mimetypes.guess_type(path)[0] or "image/png"
+    with open(path, "rb") as stream:
+        return f"data:{mime};base64," + base64.b64encode(stream.read()).decode()
 
 
 def _get_sglang_version() -> Optional[Version]:
@@ -243,6 +274,13 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
     allow_batch = True
     support_draft_model = True
     supports_tool_controls = True
+
+    def supports_chat_priority(self) -> bool:
+        return bool(
+            (getattr(self, "_model_config", None) or {}).get(
+                "enable_priority_scheduling", False
+            )
+        )
 
     @classmethod
     def validate_launch(cls, model_family: "LLMFamilyV2") -> None:
@@ -281,7 +319,9 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
         return self._driver_info
 
     def load(self):
-        try:
+        with dependency_import_guard(
+            "sglang", install_hint="Install with `pip install 'sglang[all]'`."
+        ):
             venv_bin = os.path.dirname(sys.executable)
             if venv_bin:
                 path_entries = os.environ.get("PATH", "").split(os.pathsep)
@@ -290,21 +330,9 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
                         [venv_bin] + ([p for p in path_entries if p] or [])
                     )
             import sglang as sgl
-        except ImportError:
-            error_message = "Failed to import module 'sglang'"
-            installation_guide = [
-                "Please make sure 'sglang' is installed. ",
-                "You can install it by `pip install 'sglang[all]'`\n",
-            ]
-
-            raise ImportError(f"{error_message}\n\n{''.join(installation_guide)}")
 
         cache_config = self._model_config.pop("_xavier_cache_config", None)  # type: ignore[typeddict-item]
         nixl_config = self._model_config.pop("_nixl_config", None)  # type: ignore[typeddict-item]
-        if cache_config is not None:
-            self._model_config.setdefault(
-                "dtype", cache_config.get("logical_dtype", "float16")
-            )
         self._model_config = self._sanitize_model_config(self._model_config)
         if nixl_config is not None:
             from .pd import configure_nixl
@@ -321,6 +349,12 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
                 raise ValueError("SGLang Xavier requires SGLang >= 0.5.21")
             if self._n_worker != 1:
                 raise ValueError("SGLang Xavier requires one worker per replica")
+            # Names the writing replica in transfer logs and statistics. The
+            # worker tags each replica's process with its replica model UID.
+            cache_config.setdefault(
+                "replica", os.environ.get("XINFERENCE_MODEL_UID") or self.model_uid
+            )
+            cache_config["sglang_version"] = sgl.__version__
             configure_xavier(self.model_path, self._model_config, cache_config)
             self._xavier_cache_config = cache_config
             if cache_config.get("role"):
@@ -467,6 +501,8 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
     def _get_launch_timeout(self) -> float:
         if self.model_family.has_architecture("BailingMoeV3ForCausalLM"):
             return LING3_FLASH_SGLANG_LAUNCH_TIMEOUT
+        if self.model_family.has_architecture("DeepseekV41ForCausalLM"):
+            return DEEPSEEK_V41_SGLANG_LAUNCH_TIMEOUT
         return 300.0
 
     def wait_for_load(self):
@@ -706,7 +742,13 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
 
     def supports_agent_cache_lifecycle(self) -> bool:
         config = getattr(self, "_xavier_cache_config", None)
-        return bool(self._engine is not None and config and not config.get("role"))
+        # Session pinning addresses single-pool pages by their prompt keys.
+        return bool(
+            self._engine is not None
+            and config
+            and not config.get("role")
+            and not config.get("pools")
+        )
 
     def _get_tokenizer(self, lora_request: Any = None) -> Any:
         if self._engine is None:
@@ -752,7 +794,7 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
         if "generate" not in llm_family.model_ability:
             return False, "SGLang base engine requires generate ability"
         if not SGLANG_INSTALLED and not _virtual_env_allows_missing_sglang():
-            return False, "sglang library is not installed"
+            return False, _SGLANG_IMPORT_ERROR or "SGLang could not be loaded"
         return True
 
     @staticmethod
@@ -989,7 +1031,7 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
 
     async def _stream_generate(
         self,
-        prompt: str,
+        prompt: Union[str, List[int]],
         image_data: Optional[Union[List[str], str]] = None,
         request_id: Optional[str] = None,
         **sampling_params,
@@ -999,7 +1041,7 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
         input_ids = sampling_params.pop("_xavier_input_ids", None)
         sampling_params = self._filter_sampling_params(sampling_params)
         json_data = {
-            **({"input_ids": input_ids} if input_ids is not None else {"text": prompt}),
+            **_prompt_payload(prompt, input_ids),
             "rid": request_id,
             "image_data": image_data,
             "sampling_params": sampling_params,
@@ -1062,7 +1104,7 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
 
     async def _non_stream_generate(
         self,
-        prompt: str,
+        prompt: Union[str, List[int]],
         image_data: Optional[Union[List[str], str]] = None,
         request_id: Optional[str] = None,
         **sampling_params,
@@ -1072,7 +1114,7 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
         input_ids = sampling_params.pop("_xavier_input_ids", None)
         sampling_params = self._filter_sampling_params(sampling_params)
         json_data = {
-            **({"input_ids": input_ids} if input_ids is not None else {"text": prompt}),
+            **_prompt_payload(prompt, input_ids),
             "rid": request_id,
             "image_data": image_data,
             "sampling_params": sampling_params,
@@ -1139,18 +1181,37 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
     async def abort_request(self, request_id: str) -> str:
         import aiohttp
 
+        # Explicit abort and interrupted-stream cleanup share one native operation.
+        pending = self.__dict__.setdefault("_abort_request_futures", {})
+        if request_id in pending:
+            return await asyncio.shield(pending[request_id])
         if request_id not in self._active_request_ids:
             return "NO_OP"
         assert self._engine is not None
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=5), trust_env=True
-        ) as session:
-            async with session.post(
-                self._engine.url + "/abort_request",
-                json={"rid": request_id},
-                headers=self._engine_headers(),
-            ) as response:
-                response.raise_for_status()
+        future = pending[request_id] = asyncio.get_running_loop().create_future()
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=5), trust_env=True
+            ) as session:
+                async with session.post(
+                    self._engine.url + "/abort_request",
+                    json={"rid": request_id},
+                    headers=self._engine_headers(),
+                ) as response:
+                    response.raise_for_status()
+        except BaseException as exc:
+            pending.pop(request_id, None)
+            # A joined stream cleanup was not cancelled itself: give it a plain error.
+            future.set_exception(
+                exc
+                if isinstance(exc, Exception)
+                else RuntimeError(
+                    f"Abort of SGLang request {request_id} was interrupted"
+                )
+            )
+            future.exception()  # Also consume failures when there are no joiners.
+            raise
+        future.set_result("DONE")  # Retain success until the active stream is released.
         return "DONE"
 
     def _validate_structured_reasoning(self, thinking: bool) -> None:
@@ -1255,6 +1316,8 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
                 max_new_tokens=0,
             )
             return int(result["meta_info"]["prompt_tokens"])
+        if isinstance(prompt, list):
+            return len(prompt)
         return len(tokenizer.encode(prompt))
 
     def _apply_thinking_budget(self, config: Dict) -> None:
@@ -1269,7 +1332,8 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
             or {}
         )
         budget = context.get("thinking_budget")
-        if budget is None or not context.get("enable_thinking"):
+        # 0 is a template-level budget (Seed-OSS), never an engine budget.
+        if not budget or not context.get("enable_thinking"):
             return
         parser = getattr(self, "reasoning_parser", None)
         if parser is None or not (
@@ -1326,7 +1390,9 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
 
     async def _prepare_chat_inputs(
         self, messages: List[Dict], generate_config: Dict
-    ) -> Tuple[str, Optional[List[str]], Optional[List[Dict]], Dict, Dict]:
+    ) -> Tuple[
+        Union[str, List[int]], Optional[List[str]], Optional[List[Dict]], Dict, Dict
+    ]:
         raise NotImplementedError("This SGLang model does not support chat")
 
     async def async_chat(
@@ -1336,6 +1402,7 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
         request_id: Optional[str] = None,
     ) -> Union[ChatCompletion, AsyncGenerator[ChatCompletionChunk, None]]:
         config = dict(generate_config or {})
+        continuous_usage = continuous_usage_requested(config)
         anthropic = config.get("_anthropic_request", False)
         self._apply_thinking_budget(config)
         if anthropic and is_forced_tool_choice(config):
@@ -1363,13 +1430,14 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
         )
         if config.get("stream"):
             assert isinstance(completion, AsyncGenerator)
+            stream_ctx = with_continuous_usage(context, continuous_usage)
             if tools:
                 chunks = self._async_to_tool_completion_chunks(
-                    completion, context, tools
+                    completion, stream_ctx, tools
                 )
             else:
                 chunks = self._async_to_chat_completion_chunks(
-                    completion, parser, context
+                    completion, parser, stream_ctx
                 )
             return (
                 cast(
@@ -1397,7 +1465,7 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
 
     async def async_generate(
         self,
-        prompt: str,
+        prompt: Union[str, List[int]],
         generate_config: Optional[SGLANGGenerateConfig] = None,
         *,
         image_data: Optional[Union[List[str], str]] = None,
@@ -1405,10 +1473,11 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
         request_id: Optional[str] = None,
     ) -> Union[Completion, AsyncGenerator[CompletionChunk, None]]:
         config = dict(generate_config or {})
+        config_request_id = config.pop("request_id", None)
+        if request_id is None and config_request_id is not None:
+            request_id = str(config_request_id)
         priority = validate_request_priority(config.get("priority", 0))
-        priority_enabled = (getattr(self, "_model_config", None) or {}).get(
-            "enable_priority_scheduling", False
-        )
+        priority_enabled = self.supports_chat_priority()
         if priority and not priority_enabled:
             raise ValueError(SGLANG_PRIORITY_DISABLED)
         if priority_enabled:
@@ -1565,16 +1634,21 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
                 completed = True
                 return result
             finally:
-                if not completed:
-                    try:
-                        await self.abort_request(request_id)
-                    except Exception:
-                        logger.warning(
-                            "Failed to abort SGLang request %s",
-                            request_id,
-                            exc_info=True,
-                        )
-                self._active_request_ids.discard(request_id)
+                try:
+                    if not completed:
+                        try:
+                            await self.abort_request(request_id)
+                        except Exception:
+                            logger.warning(
+                                "Failed to abort SGLang request %s",
+                                request_id,
+                                exc_info=True,
+                            )
+                finally:
+                    self._active_request_ids.discard(request_id)
+                    self.__dict__.get("_abort_request_futures", {}).pop(
+                        request_id, None
+                    )
                 if handoff is not None:
                     await release_handoff(handoff, failed=not completed)
                 if pending_handoff is not None:
@@ -1621,7 +1695,11 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
                         # Keep terminal metadata without replacing buffered tool text.
                         continue
                     chunk = new_chunk
-                    if tools:
+                    if tools and not getattr(
+                        getattr(self, "tool_parser", None),
+                        "handles_tool_call_marker",
+                        False,
+                    ):
                         """
                         The qwen2 tool call returns format like this:
                         <tool_call>
@@ -1709,16 +1787,21 @@ class SGLANGModel(WeightCachedModel, LLM, ChatModelMixin):
                         yield chunk
                     completed = True
                 finally:
-                    if not completed:
-                        try:
-                            await self.abort_request(request_id)
-                        except Exception:
-                            logger.warning(
-                                "Failed to abort SGLang request %s",
-                                request_id,
-                                exc_info=True,
-                            )
-                    self._active_request_ids.discard(request_id)
+                    try:
+                        if not completed:
+                            try:
+                                await self.abort_request(request_id)
+                            except Exception:
+                                logger.warning(
+                                    "Failed to abort SGLang request %s",
+                                    request_id,
+                                    exc_info=True,
+                                )
+                    finally:
+                        self._active_request_ids.discard(request_id)
+                        self.__dict__.get("_abort_request_futures", {}).pop(
+                            request_id, None
+                        )
                     if handoff is not None:
                         await release_handoff(handoff, failed=not completed)
 
@@ -1755,7 +1838,7 @@ class SGLANGChatModel(SGLANGModel):
         if "chat" not in llm_family.model_ability:
             return False, "SGLang chat engine requires chat ability"
         if not SGLANG_INSTALLED and not _virtual_env_allows_missing_sglang():
-            return False, "sglang library is not installed"
+            return False, _SGLANG_IMPORT_ERROR or "SGLang could not be loaded"
         return True
 
     def _sanitize_chat_config(
@@ -1780,7 +1863,9 @@ class SGLANGChatModel(SGLANGModel):
 
     async def _prepare_chat_inputs(
         self, messages: List[Dict], generate_config: Dict
-    ) -> Tuple[str, Optional[List[str]], Optional[List[Dict]], Dict, Dict]:
+    ) -> Tuple[
+        Union[str, List[int]], Optional[List[str]], Optional[List[Dict]], Dict, Dict
+    ]:
         # Handle empty chat_template by using empty string (sglang server will use model's default)
         chat_template: str = (
             self.model_family.chat_template if self.model_family.chat_template else ""
@@ -1829,6 +1914,80 @@ class SGLANGChatModel(SGLANGModel):
 
 
 class SGLANGVisionModel(SGLANGModel):
+    _deepseek_recipe: Any = None
+
+    async def _prepare_deepseek_v41_inputs(
+        self, messages: List[Dict], generate_config: Dict
+    ) -> Tuple[List[int], Optional[List[str]], Optional[List[Dict]], Dict, Dict]:
+        """Render through deepseek-recipe, as SGLang's own OpenAI server does.
+
+        The checkpoint ships no Jinja template. The renderer returns prompt IDs
+        with one image token per image and the images in placeholder order;
+        SGLang's processor expands each image token for the vision tower.
+        """
+        from sglang.srt.parser.deepseek_recipe_renderer import (
+            DeepSeekRecipe,
+            parse_effort_budget,
+        )
+
+        generate_config = dict(generate_config or {})
+        tools = list(generate_config.pop("tools", None) or []) or None
+        context = (
+            self._get_chat_template_kwargs_from_generate_config(
+                generate_config, self.reasoning_parser
+            )
+            or {}
+        )
+        effort = context.get("reasoning_effort")
+        thinking = bool(context.get("enable_thinking", context.get("thinking")))
+        if effort == "none":
+            # As in vLLM's V4.1 renderer: no effort overrides both flags.
+            thinking = False
+        context["enable_thinking"] = context["thinking"] = thinking
+        chat_context_var.set(context)
+        if self._deepseek_recipe is None:
+            self._deepseek_recipe = DeepSeekRecipe.from_hf_tokenizer(
+                "dsv41", self._get_tokenizer()
+            )
+        body: Dict[str, Any] = {"thinking": thinking}
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+        budget = (
+            parse_effort_budget(effort)
+            if thinking and isinstance(effort, int) and not isinstance(effort, bool)
+            else None
+        )
+        image_urls: List[str] = []
+        with media_workspace("xinference-sglang-") as temp_dir:
+            messages = copy.deepcopy(messages)
+            # Fetch remote media here; SGLang receives data URLs only.
+            await asyncio.to_thread(materialize_messages_media, messages, temp_dir)
+            for message in messages:
+                content = message.get("content")
+                if not isinstance(content, list):
+                    continue
+                for part in content:
+                    if not isinstance(part, dict) or part.get("type") == "text":
+                        continue
+                    if part.get("type") != "image_url":
+                        raise ValueError("DeepSeek-V4.1 accepts text and image input")
+                    image = part["image_url"]
+                    url = image["url"] if isinstance(image, dict) else image
+                    if not url.startswith("data:"):
+                        url = await asyncio.to_thread(_image_data_url, url)
+                    part["image_url"] = {"url": url}
+            body["messages"] = messages
+            prompt_ids = await asyncio.to_thread(
+                self._deepseek_recipe.encode,
+                body,
+                effort_budget=budget,
+                image_urls=image_urls,
+            )
+        generate_config = self._sanitize_chat_config(generate_config)
+        generate_config.pop("chat_template_kwargs", None)
+        return prompt_ids, image_urls or None, tools, context, generate_config
+
     @classmethod
     def match_json(
         cls, llm_family: "LLMFamilyV2", llm_spec: "LLMSpecV1", quantization: str
@@ -1849,6 +2008,17 @@ class SGLANGVisionModel(SGLANGModel):
                 return (
                     False,
                     f"MiniCPM-V-4.7 requires SGLang >= {MINICPMV47_MIN_SGLANG_VERSION}; found {installed or 'not installed'}",
+                )
+        if (
+            llm_family.has_architecture("DeepseekV41ForCausalLM")
+            and not _virtual_env_allows_missing_sglang()
+        ):
+            installed = _get_sglang_version()
+            if installed is None or installed < DEEPSEEK_V41_MIN_SGLANG_VERSION:
+                return (
+                    False,
+                    "DeepSeek-V4.1 requires SGLang >= "
+                    f"{DEEPSEEK_V41_MIN_SGLANG_VERSION}; found {installed or 'not installed'}",
                 )
         if (
             llm_family.has_architecture("Qwen4ExpForConditionalGeneration")
@@ -1893,7 +2063,7 @@ class SGLANGVisionModel(SGLANGModel):
         # missing local install must not hide the engine. GPU/OS checks above
         # stay unconditional because virtualenv cannot add a GPU or change the OS.
         if not SGLANG_INSTALLED and not _virtual_env_allows_missing_sglang():
-            return False, "sglang library is not installed"
+            return False, _SGLANG_IMPORT_ERROR or "SGLang could not be loaded"
         return True
 
     def _sanitize_chat_config(
@@ -1909,10 +2079,19 @@ class SGLANGVisionModel(SGLANGModel):
 
     async def _prepare_chat_inputs(
         self, messages: List[Dict], generate_config: Dict
-    ) -> Tuple[str, Optional[List[str]], Optional[List[Dict]], Dict, Dict]:
+    ) -> Tuple[
+        Union[str, List[int]], Optional[List[str]], Optional[List[Dict]], Dict, Dict
+    ]:
         import base64
         import copy
         from io import BytesIO
+
+        has_architecture = getattr(self.model_family, "has_architecture", None)
+        if (
+            has_architecture is not None
+            and has_architecture("DeepseekV41ForCausalLM") is True
+        ):
+            return await self._prepare_deepseek_v41_inputs(messages, generate_config)
 
         from PIL import Image
         from qwen_vl_utils import process_vision_info

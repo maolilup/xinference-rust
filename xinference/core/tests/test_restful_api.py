@@ -1321,7 +1321,7 @@ async def test_chat_completion_enable_thinking_injected(monkeypatch, payload, ex
     api._get_supervisor_ref = AsyncMock(return_value=mock_supervisor)
 
     model = AsyncMock()
-    model.uid = "test-model"
+    model.uid = b"test-rep0"
     model.chat = AsyncMock(return_value="{}")
     mock_supervisor.get_model = AsyncMock(return_value=model)
     mock_supervisor.describe_model = AsyncMock(return_value={"model_family": "qwen3"})
@@ -1350,7 +1350,7 @@ def _build_mock_chat_api(monkeypatch, desc):
     api._get_supervisor_ref = AsyncMock(return_value=mock_supervisor)
 
     model = AsyncMock()
-    model.uid = "test-model"
+    model.uid = b"test-rep0"
     model.chat = AsyncMock(return_value="{}")
     model.preflight_multimodal_request = AsyncMock(
         return_value={
@@ -1447,7 +1447,7 @@ def _build_mock_completion_api(monkeypatch, desc, is_vllm):
     supervisor = AsyncMock()
     api._get_supervisor_ref = AsyncMock(return_value=supervisor)
     model = AsyncMock()
-    model.uid = "test-model"
+    model.uid = b"test-rep0"
     model.generate = AsyncMock(return_value=b"{}")
     model.is_vllm_backend = AsyncMock(return_value=is_vllm)
     model.is_transformers_batching_enabled = AsyncMock(return_value=False)
@@ -1764,7 +1764,7 @@ async def test_chat_completion_preflights_multimodal_limit(monkeypatch):
     api._get_supervisor_ref = AsyncMock(return_value=mock_supervisor)
     mock_supervisor.resolve_token_router_runtime = AsyncMock(return_value=None)
     model = AsyncMock()
-    model.uid = "test-model"
+    model.uid = b"test-rep0"
     mock_supervisor.get_model = AsyncMock(return_value=model)
     mock_supervisor.describe_model = AsyncMock(
         return_value={"model_family": "qwen3.8", "limit_mm_per_prompt": {"image": 1}}
@@ -1939,6 +1939,147 @@ async def test_chat_completion_preflight_omits_tools_disabled_by_none(
     assert "tool_choice" not in rendered_configs[0]
     assert "tools" not in rendered_configs[0]
     model.chat.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_chat_completion_preflight_with_required_tool_choice(monkeypatch):
+    from unittest.mock import Mock
+
+    from ...model.llm.vllm import core as vllm_core
+
+    api, model = _build_mock_chat_api(monkeypatch, {"model_family": "qwen3"})
+    model.is_vllm_backend = AsyncMock(return_value=True)
+    backend = object.__new__(vllm_core.VLLMMultiModel)
+    backend._context_length = 512
+    backend._explicit_limit_mm_per_prompt = None
+    backend.model_family = SimpleNamespace(model_ability=["vision"])
+    backend.lora_requests = []
+    forced = Mock(side_effect=AssertionError("OpenAI requests render tools natively"))
+    monkeypatch.setattr(vllm_core, "prepare_forced_tools", forced)
+    rendered = []
+
+    async def prepare_inputs(messages, config):
+        tools = list(config.pop("tools", []))
+        rendered.append((messages, tools, dict(config)))
+        return (
+            {"prompt": "rendered", "multi_modal_data": {"image": [object()]}},
+            tools,
+            {},
+            config,
+        )
+
+    backend._prepare_chat_inputs = prepare_inputs
+    backend._get_tokenizer = AsyncMock(return_value=object())
+    backend._gen_tokens_prompt = AsyncMock(
+        return_value={
+            "prompt_token_ids": list(range(100)),
+            "multi_modal_data": {"image": [object()]},
+        }
+    )
+    backend._count_prompt_tokens = AsyncMock(return_value=100)
+    model.preflight_multimodal_request.side_effect = (
+        backend.async_preflight_multimodal_request
+    )
+    tool = {
+        "type": "function",
+        "function": {
+            "name": "describe_image",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+
+    response = await api.create_chat_completion(
+        _DummyRequest(
+            {
+                "model": "test",
+                "max_tokens": 128,
+                "tool_choice": "required",
+                "tools": [tool],
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "image", "image": "unused"}],
+                    }
+                ],
+            }
+        )
+    )
+
+    assert response.status_code == 200
+    forced.assert_not_called()
+    assert len(rendered) == 1
+    messages, tools, config = rendered[0]
+    assert tools == [tool]
+    assert messages[0]["role"] == "user"
+    assert "tool_choice" not in config
+    # The handler materializes the tools iterator, so generation still sees them
+    # after preflight consumed its own copy.
+    chat_config = model.chat.await_args.args[1]
+    assert chat_config["tools"] == [tool]
+    assert chat_config["max_tokens"] == 128
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_request",
+    [
+        {"tool_choice": "required"},
+        {
+            "tool_choice": {"type": "function", "function": {"name": "missing"}},
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "describe_image",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ],
+        },
+    ],
+    ids=["required-without-tools", "named-choice-not-declared"],
+)
+async def test_chat_completion_preflight_rejects_unmatched_forced_tool_choice(
+    monkeypatch, tool_request
+):
+    from fastapi import HTTPException
+
+    from ...model.llm.vllm import core as vllm_core
+
+    api, model = _build_mock_chat_api(monkeypatch, {"model_family": "qwen3"})
+    model.is_vllm_backend = AsyncMock(return_value=True)
+    backend = object.__new__(vllm_core.VLLMMultiModel)
+    backend._context_length = 512
+    backend._explicit_limit_mm_per_prompt = None
+    backend.model_family = SimpleNamespace(model_ability=["vision"])
+    backend.lora_requests = []
+    backend._prepare_chat_inputs = AsyncMock(
+        side_effect=AssertionError("Invalid tool choices must not be rendered")
+    )
+    model.preflight_multimodal_request.side_effect = (
+        backend.async_preflight_multimodal_request
+    )
+
+    with pytest.raises(HTTPException) as error:
+        await api.create_chat_completion(
+            _DummyRequest(
+                {
+                    "model": "test",
+                    "max_tokens": 128,
+                    **tool_request,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [{"type": "image", "image": "unused"}],
+                        }
+                    ],
+                }
+            )
+        )
+
+    assert error.value.status_code == 400
+    backend._prepare_chat_inputs.assert_not_awaited()
+    model.chat.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -2244,7 +2385,7 @@ async def test_chat_completion_stream_sanitizes_worker_error(monkeypatch):
     api._get_supervisor_ref = AsyncMock(return_value=mock_supervisor)
     mock_supervisor.resolve_token_router_runtime = AsyncMock(return_value=None)
     model = AsyncMock()
-    model.uid = "test-model"
+    model.uid = b"test-rep0"
 
     async def stream_error():
         yield "ignored"
@@ -2284,7 +2425,7 @@ async def test_chat_completion_does_not_apply_strict_role_validation_to_other_mo
     api._get_supervisor_ref = AsyncMock(return_value=mock_supervisor)
     mock_supervisor.resolve_token_router_runtime = AsyncMock(return_value=None)
     model = AsyncMock()
-    model.uid = "test-model"
+    model.uid = b"test-rep0"
     model.chat = AsyncMock(return_value="{}")
     mock_supervisor.get_model = AsyncMock(return_value=model)
     mock_supervisor.describe_model = AsyncMock(return_value={"model_family": "other"})
@@ -2310,7 +2451,7 @@ async def test_chat_completion_sanitizes_worker_error(monkeypatch):
     api._get_supervisor_ref = AsyncMock(return_value=mock_supervisor)
     mock_supervisor.resolve_token_router_runtime = AsyncMock(return_value=None)
     model = AsyncMock()
-    model.uid = "test-model"
+    model.uid = b"test-rep0"
     model.chat = AsyncMock(
         side_effect=RuntimeError("[address=10.0.0.1:12345, pid=6789] invalid request")
     )
@@ -2392,6 +2533,11 @@ async def test_chat_completion_limit_errors_do_not_expose_worker_metadata(
             "Request exceeds the model's configured context length.",
             400,
         ),
+        (
+            "This model's maximum context length is 4096 tokens. However, your prompt contains at least 4097 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.",
+            "Request exceeds the model's configured context length.",
+            400,
+        ),
         ("Invalid base64 data URI", "Invalid media data URI.", 400),
         ("Invalid base64 data URI for video_url", "Invalid media data URI.", 400),
         (
@@ -2459,9 +2605,23 @@ async def test_chat_completion_worker_validation_errors(
 @pytest.mark.parametrize(
     "stream,during_iteration", [(False, False), (True, False), (True, True)]
 )
-@pytest.mark.parametrize("context_error", [False, True])
+@pytest.mark.parametrize(
+    "reason,context_error",
+    [
+        ("Unknown validation failure with secret-token", False),
+        (
+            "The decoder prompt (length 5000) is longer than the maximum model length of 4096.",
+            True,
+        ),
+        # vLLM >= 0.32 rejects overlong prompts in its renderer.
+        (
+            "This model's maximum context length is 4096 tokens. However, your prompt contains at least 4097 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt. (parameter=input_tokens, value=4097)",
+            True,
+        ),
+    ],
+)
 async def test_chat_completion_native_vllm_validation_error(
-    monkeypatch, stream, during_iteration, context_error
+    monkeypatch, stream, during_iteration, reason, context_error
 ):
     # vLLM >= 0.31 uses its own Exception subclass instead of ValueError.
     # Keep this API regression independent of the optional GPU engine install.
@@ -2469,11 +2629,6 @@ async def test_chat_completion_native_vllm_validation_error(
         "VLLMValidationError", (Exception,), {"__module__": "vllm.exceptions"}
     )
     api, model = _build_mock_chat_api(monkeypatch, {"model_family": "other"})
-    reason = (
-        "The decoder prompt (length 5000) is longer than the maximum model length of 4096."
-        if context_error
-        else "Unknown validation failure with secret-token"
-    )
     error = validation_type(f"[address=10.0.0.1:12345, pid=6789] {reason}")
     api._report_error_event = AsyncMock()
     detail = (
@@ -3349,7 +3504,12 @@ async def test_anthropic_models_include_original_fields(
     "name,effort,expected",
     [
         ("glm-5.3", "high", "high"),
+        # OpenAI clients send "medium" by default; it resolves through the
+        # declared alias instead of failing with HTTP 400.
+        ("glm-5.3", "medium", "high"),
         ("DeepSeek-V4.1-Flash-1017", "high", 75),
+        ("DeepSeek-V4.1-Flash-1017", "medium", 62),
+        ("DeepSeek-V4.1-Flash", "medium", 62),
         ("DeepSeek-V4.1-Flash-1017", 37, 37),
     ],
 )
@@ -3387,7 +3547,7 @@ async def test_glm_invalid_effort_fails_before_stream(monkeypatch, stream):
                 {
                     "model": "test",
                     "messages": [{"role": "user", "content": "hi"}],
-                    "reasoning_effort": "medium",
+                    "reasoning_effort": "xhigh",
                     "stream": stream,
                 }
             )

@@ -16,19 +16,36 @@ import concurrent.futures
 import logging
 import os
 import platform
-import pprint
 import queue
 import sys
 from typing import Any, Optional, Tuple, Union
 
 from packaging import version
 
+from ....core.replica_load import EngineLoad
 from ....types import Embedding
+from ....utils import dependency_import_guard
+from ..._llamacpp import configure_gpu_layers
 from ...batch import BatchMixin
+from ...llama_cpp_load import LlamaCppSchedulerLoad
+from ...llm.context_length import ContextLengthExceeded
 from ...utils import check_dependency_available
 from ..core import EmbeddingModel, EmbeddingModelFamilyV2, EmbeddingSpecV1
 
 logger = logging.getLogger(__name__)
+
+
+def _gguf_declares_pooling(model_path: Optional[str]) -> bool:
+    if not model_path:
+        return False
+    from ...llm.gguf_model_metadata import read_gguf_config
+
+    try:
+        with open(model_path, "rb") as stream:
+            config, _, _ = read_gguf_config(stream, limit=64 * 1024**2)
+    except (OSError, ValueError):
+        return False
+    return "pooling_type" in config
 
 
 class _Done:
@@ -59,8 +76,22 @@ def _get_error_payload(response: Any) -> Optional[Any]:
     return None
 
 
+def _context_length_error(error: Any) -> Optional[ContextLengthExceeded]:
+    if isinstance(error, dict) and error.get("type") == "exceed_context_size_error":
+        return ContextLengthExceeded(
+            _error_message(error),
+            input_tokens=error.get("n_prompt_tokens"),
+            max_model_len=error.get("n_ctx"),
+            diagnostic_code="LLAMA_CPP_PROMPT_LENGTH_REJECTED",
+        )
+    return None
+
+
 class XllamaCppEmbeddingModel(EmbeddingModel, BatchMixin):
+    replica_autoscaling = "native"
+
     supports_dimensions = False
+    _scheduler_load: Optional[LlamaCppSchedulerLoad] = None
 
     def __init__(self, *args, **kwargs) -> None:
         EmbeddingModel.__init__(self, *args, **kwargs)
@@ -102,11 +133,15 @@ class XllamaCppEmbeddingModel(EmbeddingModel, BatchMixin):
     def _is_linux(self):
         return sys.platform.startswith("linux")
 
-    def _configure_params(self, params: Any) -> None:
+    def _configure_params(self, params: Any, model_path: Optional[str] = None) -> None:
         from xllamacpp import llama_pooling_type
 
         params.n_parallel = min(8, os.cpu_count() or 1)
-        params.pooling_type = llama_pooling_type.LLAMA_POOLING_TYPE_LAST
+        # llama.cpp applies the pooling a GGUF declares (e.g. CLS for bge-m3).
+        # GGUFs that declare none (e.g. the pinned Qwen3-Embedding files) would
+        # get no pooling at all, so keep last-token pooling for those.
+        if not _gguf_declares_pooling(model_path):
+            params.pooling_type = llama_pooling_type.LLAMA_POOLING_TYPE_LAST
 
     def load(self):
         # add truncate_dim args hint
@@ -114,15 +149,8 @@ class XllamaCppEmbeddingModel(EmbeddingModel, BatchMixin):
             raise NotImplementedError(
                 "LlamaCpp embedder does not support dimensions argument now."
             )
-        try:
-            from xllamacpp import (
-                CommonParams,
-                Server,
-                __version__,
-                estimate_gpu_layers,
-                get_device_info,
-                ggml_backend_dev_type,
-            )
+        with dependency_import_guard("xllamacpp"):
+            from xllamacpp import CommonParams, Server, __version__
 
             try:
                 if version.parse(__version__) < version.parse("0.2.0"):
@@ -131,11 +159,6 @@ class XllamaCppEmbeddingModel(EmbeddingModel, BatchMixin):
                     )
             except version.InvalidVersion:
                 pass  # If the version parse failed, we just skip the version check.
-        except ImportError:
-            error_message = "Failed to import module 'xllamacpp'"
-            installation_guide = ["Please make sure 'xllamacpp' is installed. "]
-
-            raise ImportError(f"{error_message}\n\n{''.join(installation_guide)}")
 
         # handle legacy cache.
         if (
@@ -173,7 +196,7 @@ class XllamaCppEmbeddingModel(EmbeddingModel, BatchMixin):
             if projector_path:
                 params.mmproj.path = projector_path
             # Defaults may be overwritten by _llamacpp_model_config.
-            self._configure_params(params)
+            self._configure_params(params, model_path)
             for k, v in self._llamacpp_model_config.items():
                 try:
                     if "." in k:
@@ -186,69 +209,57 @@ class XllamaCppEmbeddingModel(EmbeddingModel, BatchMixin):
                         setattr(params, k, v)
                 except Exception as e:
                     logger.error("Failed to set the param %s = %s, error: %s", k, v, e)
+            if self._scheduler_load is not None:
+                params.endpoint_metrics = True
             n_threads = self._llamacpp_model_config.get("n_threads", os.cpu_count())
             params.cpuparams.n_threads = n_threads
             params.cpuparams_batch.n_threads = n_threads
-            if params.n_gpu_layers == -1:
-                # Number of layers to offload to GPU (-ngl). If -1, all layers are offloaded.
-                # 0x7FFFFFFF is INT32 max, will be auto set to all layers
-                params.n_gpu_layers = 0x7FFFFFFF
-                try:
-                    device_info = get_device_info()
-                    gpus = [
-                        info
-                        for info in device_info
-                        if info["type"]
-                        == ggml_backend_dev_type.GGML_BACKEND_DEVICE_TYPE_GPU
-                    ]
-                    if gpus:
-                        logger.info(
-                            "Try to estimate num gpu layers, n_ctx: %s, n_batch: %s, n_parallel: %s, gpus:\n%s",
-                            params.n_ctx,
-                            params.n_batch,
-                            params.n_parallel,
-                            pprint.pformat(gpus),
-                        )
-                        estimate = estimate_gpu_layers(
-                            gpus=gpus,
-                            model_path=model_path,
-                            projectors=[projector_path] if projector_path else [],
-                            context_length=params.n_ctx,
-                            batch_size=params.n_batch,
-                            num_parallel=params.n_parallel,
-                            kv_cache_type="",
-                        )
-                        logger.info("Estimate num gpu layers: %s", estimate)
-                        if estimate.tensor_split:
-                            for i in range(len(estimate.tensor_split)):
-                                params.tensor_split[i] = estimate.tensor_split[i]
-                        else:
-                            params.n_gpu_layers = estimate.layers
-                except Exception as e:
-                    logger.exception(
-                        "Estimate num gpu layers for llama.cpp backend failed: %s", e
-                    )
+            configure_gpu_layers(
+                params, model_path, [projector_path] if projector_path else []
+            )
 
             self._llm = Server(params)
-            self._executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=max(10, n_threads)
-            )
+            if self._scheduler_load is None:
+                self._executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=max(10, n_threads)
+                )
         except AssertionError:
             raise RuntimeError(f"Load model {self._model_name} failed")
+
+    def enable_engine_load_reporting(self) -> None:
+        self._scheduler_load = LlamaCppSchedulerLoad()
+
+    async def get_engine_load(self) -> Optional[EngineLoad]:
+        load = self._scheduler_load
+        return await load.get_engine_load(self._llm) if load is not None else None
 
     def _create_embedding(self, sentences: Any, **kwargs) -> Embedding:
         if self._llm is None:
             raise RuntimeError("Model is not loaded.")
 
-        q: queue.Queue = queue.Queue()
         if isinstance(sentences, str):
             sentences = [sentences]
 
+        data = {"input": sentences}
+        if model_uid := kwargs.get("model_uid"):
+            data["model"] = model_uid
+
+        load = self._scheduler_load
+        if load is not None:
+            # BatchMixin runs one native call at a time off the actor loop.
+            with load.request():
+                result = self._llm.handle_embeddings(data)
+            error = _get_error_payload(result)
+            if error:
+                if context_error := _context_length_error(error):
+                    raise context_error
+                raise RuntimeError(_error_message(error))
+            result["model_replica"] = self._model_uid
+            return Embedding(**result)
+
+        q: queue.Queue = queue.Queue()
+
         def _handle_embedding():
-            data = {"input": sentences}
-            model_uid: Optional[str] = kwargs.pop("model_uid", None)
-            if model_uid:
-                data["model"] = model_uid
             try:
                 res = self._llm.handle_embeddings(data)
                 error = _get_error_payload(res)
@@ -262,6 +273,8 @@ class XllamaCppEmbeddingModel(EmbeddingModel, BatchMixin):
 
         r = q.get()
         if type(r) is _Error:
+            if context_error := _context_length_error(r.msg):
+                raise context_error
             raise Exception(_error_message(r.msg))
         r["model_replica"] = self._model_uid
         return Embedding(**r)  # type: ignore

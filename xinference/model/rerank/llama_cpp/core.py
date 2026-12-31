@@ -17,14 +17,18 @@ import importlib.util
 import logging
 import os
 import platform
-import pprint
 import sys
 import uuid
+from contextlib import nullcontext
 from typing import Any, List, Optional
 
 from packaging import version
 
+from ....core.replica_load import EngineLoad
 from ....types import Document, DocumentObj, Meta, Rerank, RerankTokens
+from ....utils import dependency_import_guard
+from ..._llamacpp import configure_gpu_layers
+from ...llama_cpp_load import LlamaCppSchedulerLoad
 from ..core import RerankModel, RerankModelFamilyV2, RerankSpecV1
 
 logger = logging.getLogger(__name__)
@@ -59,6 +63,9 @@ def _get_error_payload(response: Any) -> Optional[Any]:
 
 
 class XllamaCppRerankModel(RerankModel):
+    replica_autoscaling = "native"
+    _scheduler_load: Optional[LlamaCppSchedulerLoad] = None
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._llm = None
@@ -103,16 +110,8 @@ class XllamaCppRerankModel(RerankModel):
         return sys.platform.startswith("linux")
 
     def load(self):
-        try:
-            from xllamacpp import (
-                CommonParams,
-                Server,
-                __version__,
-                estimate_gpu_layers,
-                get_device_info,
-                ggml_backend_dev_type,
-                llama_pooling_type,
-            )
+        with dependency_import_guard("xllamacpp"):
+            from xllamacpp import CommonParams, Server, __version__, llama_pooling_type
 
             try:
                 if version.parse(__version__) < version.parse("0.2.2"):
@@ -121,11 +120,6 @@ class XllamaCppRerankModel(RerankModel):
                     )
             except version.InvalidVersion:
                 pass  # If the version parse failed, we just skip the version check.
-        except ImportError:
-            error_message = "Failed to import module 'xllamacpp'"
-            installation_guide = ["Please make sure 'xllamacpp' is installed. "]
-
-            raise ImportError(f"{error_message}\n\n{''.join(installation_guide)}")
 
         # handle legacy cache.
         if (
@@ -175,48 +169,13 @@ class XllamaCppRerankModel(RerankModel):
                     logger.warning(
                         "Failed to set the param %s = %s, error: %s", k, v, e
                     )
+            if self._scheduler_load is not None:
+                params.endpoint_metrics = True
             n_threads = self._llamacpp_model_config.get("n_threads", os.cpu_count())
             params.cpuparams.n_threads = n_threads
             params.cpuparams_batch.n_threads = n_threads
-            if params.n_gpu_layers == -1:
-                # Number of layers to offload to GPU (-ngl). If -1, all layers are offloaded.
-                # 0x7FFFFFFF is INT32 max, will be auto set to all layers
-                params.n_gpu_layers = 0x7FFFFFFF
-                try:
-                    device_info = get_device_info()
-                    gpus = [
-                        info
-                        for info in device_info
-                        if info["type"]
-                        == ggml_backend_dev_type.GGML_BACKEND_DEVICE_TYPE_GPU
-                    ]
-                    if gpus:
-                        logger.info(
-                            "Try to estimate num gpu layers, n_ctx: %s, n_batch: %s, n_parallel: %s, gpus:\n%s",
-                            params.n_ctx,
-                            params.n_batch,
-                            params.n_parallel,
-                            pprint.pformat(gpus),
-                        )
-                        estimate = estimate_gpu_layers(
-                            gpus=gpus,
-                            model_path=model_path,
-                            projectors=[],
-                            context_length=params.n_ctx,
-                            batch_size=params.n_batch,
-                            num_parallel=params.n_parallel,
-                            kv_cache_type="",
-                        )
-                        logger.info("Estimate num gpu layers: %s", estimate)
-                        if estimate.tensor_split:
-                            for i in range(len(estimate.tensor_split)):
-                                params.tensor_split[i] = estimate.tensor_split[i]
-                        else:
-                            params.n_gpu_layers = estimate.layers
-                except Exception as e:
-                    logger.exception(
-                        "Estimate num gpu layers for llama.cpp backend failed: %s", e
-                    )
+            configure_gpu_layers(params, model_path, [])
+
             self._llm = Server(params)
             self._executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=max(10, n_threads)
@@ -225,6 +184,13 @@ class XllamaCppRerankModel(RerankModel):
         except AssertionError:
             raise RuntimeError(f"Load model {self._model_name} failed")
         pass
+
+    def enable_engine_load_reporting(self) -> None:
+        self._scheduler_load = LlamaCppSchedulerLoad()
+
+    async def get_engine_load(self) -> Optional[EngineLoad]:
+        load = self._scheduler_load
+        return await load.get_engine_load(self._llm) if load is not None else None
 
     def rerank(
         self,
@@ -239,7 +205,9 @@ class XllamaCppRerankModel(RerankModel):
         if kwargs:
             raise RuntimeError("Unexpected keyword arguments: {}".format(kwargs))
         assert self._llm is not None
-        result = self._llm.handle_rerank({"query": query, "documents": documents})
+        load = self._scheduler_load
+        with load.request() if load is not None else nullcontext():
+            result = self._llm.handle_rerank({"query": query, "documents": documents})
         error = _get_error_payload(result)
         if error:
             raise Exception(_error_message(error))

@@ -9,8 +9,8 @@ use crate::app_state::SharedState;
 use crate::auth_guard::{require_auth, MaybePeerAddr};
 use crate::hardware_probe::{collect_hardware_snapshot, format_cluster_info};
 
-pub const CONTRACT_VERSION: &str = "4.2.0";
-pub const CONTRACT_REVISION: &str = "02e362e3c1710bf4d20f915c23fc98ac5b20ef4c";
+pub const CONTRACT_VERSION: &str = "4.3.0";
+pub const CONTRACT_REVISION: &str = "7bba5e5d320c38fc81c1825b7e2d249cdeb6444a";
 
 pub async fn get_status(State(state): State<SharedState>) -> impl IntoResponse {
     let uptime = state.started_at.elapsed().as_secs();

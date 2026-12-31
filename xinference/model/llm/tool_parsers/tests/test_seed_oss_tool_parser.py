@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from ...core import LLM
+from ...core import LLM, chat_context_var
 from ...llm_family import BUILTIN_LLM_FAMILIES
 from ...utils import QWEN_TOOL_CALL_FAMILY, ChatModelMixin
 from .. import TOOL_PARSERS
@@ -141,16 +141,27 @@ async def _stream_response(model, text, finish_reason):
                 yield _completion_fields({"text": piece, "finish_reason": None})
         yield _completion_fields({"text": "", "finish_reason": finish_reason})
 
-    content, calls, reason = "", [], None
+    content, reason = "", None
+    calls = {}
     async for chunk in model._async_to_tool_completion_chunks(chunks(), tools=TOOLS):
         for choice in chunk["choices"]:
             content += choice["delta"].get("content") or ""
-            calls += [
-                (call["function"]["name"], json.loads(call["function"]["arguments"]))
-                for call in choice["delta"].get("tool_calls") or []
-            ]
+            for call in choice["delta"].get("tool_calls") or []:
+                function = call["function"]
+                assembled = calls.setdefault(call["index"], {"arguments": ""})
+                if "name" in function:
+                    assembled["name"] = function["name"]
+                assembled["arguments"] += function["arguments"]
             reason = choice["finish_reason"] or reason
-    return content, calls, reason
+    complete = []
+    for call in calls.values():
+        try:
+            arguments = json.loads(call["arguments"])
+        except json.JSONDecodeError:
+            assert reason == "length"
+        else:
+            complete.append((call["name"], arguments))
+    return content, complete, reason
 
 
 RESPONSE_MODES = [_complete, _stream_response]
@@ -215,11 +226,20 @@ async def test_call_cut_off_before_its_closing_tag_keeps_length(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reasoning_content", [None, False, True])
 @pytest.mark.parametrize("respond", RESPONSE_MODES)
-async def test_a_call_from_output_without_reasoning_is_emitted(respond):
+async def test_a_call_from_output_without_reasoning_is_emitted(
+    respond, reasoning_content
+):
     # thinking_budget=0 closes reasoning in the prompt, so the output has no tag.
     text = _call("get_weather", location="Beijing")
-    content, calls, finish_reason = await respond(_model(False), text, "stop")
+    token = chat_context_var.set({"thinking_budget": 0})
+    try:
+        content, calls, finish_reason = await respond(
+            _model(reasoning_content), text, "stop"
+        )
+    finally:
+        chat_context_var.reset(token)
     assert calls == [("get_weather", {"location": "Beijing"})]
     assert finish_reason == "tool_calls"
     assert "seed:think" not in content
