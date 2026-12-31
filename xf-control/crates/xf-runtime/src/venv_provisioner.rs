@@ -360,7 +360,7 @@ impl VenvProvisioner {
             && target_dir.join("Scripts").join("python.exe").is_file()
         {
             let resolved = resolve_configured_venv(&target_dir, &self.abi_config)?;
-            if (!repair_dependencies && llama_gpu.is_none()) || self.existing_dependencies_compatible(&resolved, llama_gpu).await? {
+            if (!repair_dependencies && llama_gpu.is_none()) || self.existing_dependencies_compatible(&resolved, llama_gpu, cancel_flag, &req.model_name).await? {
                 return Ok(resolved);
             }
             // The completed replacement may still be in use. Keep it intact.
@@ -488,7 +488,7 @@ impl VenvProvisioner {
             }
 
             let resolved = resolve_for_validation(&target_dir, &self.abi_config).inspect_err(|_| reap())?;
-            let compatible = self.existing_dependencies_compatible(&resolved, llama_gpu).await.inspect_err(|_| reap())?;
+            let compatible = self.existing_dependencies_compatible(&resolved, llama_gpu, cancel_flag, &req.model_name).await.inspect_err(|_| reap())?;
             if cancel_flag.load(Ordering::SeqCst) {
                 reap();
                 return Err(SupervisorError::Cancelled(req.model_name.clone()));
@@ -524,6 +524,8 @@ impl VenvProvisioner {
         &self,
         venv: &ResolvedVenv,
         llama_gpu: Option<&str>,
+        cancel_flag: &AtomicBool,
+        model_uid: &str,
     ) -> Result<bool, SupervisorError> {
         let site_packages = venv.venv_root.join("Lib").join("site-packages");
         let has_dedicated_diffusers = std::fs::read_dir(site_packages).is_ok_and(|entries| {
@@ -551,8 +553,9 @@ impl VenvProvisioner {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
         let unavailable = || dependency_setup_failed("launch_environment_setup");
-        let output = tokio::time::timeout(DEPENDENCY_PROBE_TIMEOUT, cmd.output())
-            .await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
+        let output = cancellable_probe(cancel_flag, async { cmd.output().await }).await
+            .ok_or_else(|| SupervisorError::Cancelled(model_uid.to_string()))?
+            .map_err(|_| unavailable())?.map_err(|_| unavailable())?;
         if !output.status.success() {
             return Err(unavailable());
         }
@@ -561,9 +564,37 @@ impl VenvProvisioner {
     }
 }
 
+// Shared by fallback, lock-wait reuse and post-install verification. Dropping
+// Command::output with kill_on_drop stops a pending native import on cancel.
+async fn cancellable_probe<F: std::future::Future>(
+    flag: &AtomicBool,
+    probe: F,
+) -> Option<Result<F::Output, tokio::time::error::Elapsed>> {
+    tokio::select! {
+        biased;
+        _ = crate::replica_supervisor::wait_until_cancelled(flag) => None,
+        output = tokio::time::timeout(DEPENDENCY_PROBE_TIMEOUT, probe) => Some(output),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_probe_never_starts_and_pending_probe_is_dropped() {
+        let flag = AtomicBool::new(true);
+        assert!(cancellable_probe(&flag, async { panic!("cancelled probe started") }).await.is_none());
+        flag.store(false, Ordering::SeqCst);
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(1), cancellable_probe(&flag, std::future::pending::<()>())),
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                flag.store(true, Ordering::SeqCst);
+            }
+        );
+        assert!(result.unwrap().is_none());
+    }
 
     #[test]
     fn plan_summary_handles_old_and_malformed_environments() {

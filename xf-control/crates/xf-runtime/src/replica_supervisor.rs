@@ -804,9 +804,9 @@ impl ReplicaSupervisor {
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<(Vec<ActiveReplica>, Value, ResolvedVenv, String, bool), SupervisorError> {
         let (adapter_mode, require_v420) = self.resolve_adapter_mode(req)?;
+        let devices = assigned_cuda_devices(gpu_plans, &req.extra_kwargs);
         let resolved_venv = self
-            .resolve_or_provision_model_venv(model_uid, req, &adapter_mode, cancel_flag, false,
-                assigned_cuda_devices(gpu_plans))
+            .resolve_or_provision_model_venv(model_uid, req, &adapter_mode, cancel_flag, false, devices)
             .await?;
 
         let mut replicas: Vec<ActiveReplica> = Vec::with_capacity(gpu_plans.len());
@@ -924,9 +924,21 @@ impl ReplicaSupervisor {
         let override_engine = effective_model_engine(&req.model_type, plan.model_engine.as_deref());
         let eff_engine = override_engine.or(requested_engine);
         if adapter_mode != "mock" && is_llama_backend(eff_engine, req.model_format.as_deref()) {
-            // Windows upstream does not set a layer default. Keep explicit user values.
-            merged_kwargs.entry("n_gpu_layers".to_string())
-                .or_insert_with(|| json!(if plan.gpu_indices.is_empty() { 0 } else { -1 }));
+            // Use the same effective per-replica options as wheel selection.
+            if replica_cuda_devices(plan, &req.extra_kwargs).is_none() {
+                let device = merged_kwargs.get("device").and_then(Value::as_str).unwrap_or("");
+                let layers = merged_kwargs.get("n_gpu_layers").and_then(Value::as_i64);
+                if layers != Some(0) && !device.eq_ignore_ascii_case("cpu")
+                    && (device.to_ascii_lowercase().starts_with("cuda") || layers.is_some_and(|n| n > 0))
+                {
+                    return Err(SupervisorError::BadRequest(
+                        "llama.cpp requested CUDA offload but this replica has no assigned GPU".into(),
+                    ));
+                }
+                merged_kwargs.insert("n_gpu_layers".into(), json!(0));
+            } else {
+                merged_kwargs.entry("n_gpu_layers".to_string()).or_insert(json!(-1));
+            }
         }
         let override_venv = if let Some(engine) = override_engine.filter(|engine| {
             adapter_mode != "mock" && !requested_engine.is_some_and(|base| base.eq_ignore_ascii_case(engine))
@@ -934,7 +946,7 @@ impl ReplicaSupervisor {
             let mut replica_request = req.clone();
             replica_request.model_engine = Some(engine.to_owned());
             replica_request.extra_kwargs = merged_kwargs.clone();
-            Some(self.resolve_or_provision_model_venv(model_uid, &mut replica_request, adapter_mode, cancel_flag, true, plan.cuda_visible_devices.as_deref()).await?)
+            Some(self.resolve_or_provision_model_venv(model_uid, &mut replica_request, adapter_mode, cancel_flag, true, replica_cuda_devices(plan, &req.extra_kwargs)).await?)
         } else {
             None
         };
@@ -1276,7 +1288,6 @@ impl ReplicaSupervisor {
         let llama_gpu = cuda_devices.filter(|devices| {
             adapter_mode != "mock" && !devices.is_empty() && *devices != "-1"
                 && is_llama_backend(req.model_engine.as_deref(), req.model_format.as_deref())
-                && req.extra_kwargs.get("n_gpu_layers").and_then(Value::as_i64) != Some(0)
         });
         // Follow the request override or the server default before any per-model venv lookup.
         let enabled = req.enable_virtual_env.unwrap_or_else(|| self.model_virtualenv_enabled());
@@ -1285,7 +1296,7 @@ impl ReplicaSupervisor {
                 let resolved = resolve_configured_venv(fallback, &self.abi_config)?;
                 self.validate_resolved_venv(&resolved)?;
                 if llama_gpu.is_some() && !self.venv_provisioner
-                    .existing_dependencies_compatible(&resolved, llama_gpu).await? {
+                    .existing_dependencies_compatible(&resolved, llama_gpu, cancel_flag, model_uid).await? {
                     return Err(SupervisorError::BadRequest(
                         "Selected Python environment has no CUDA-capable xllamacpp. Enable the model virtualenv or install a compatible GPU wheel.".into()));
                 }
@@ -1317,11 +1328,8 @@ impl ReplicaSupervisor {
         let repair_abi = if let Some(resolved) =
             self.try_resolve_existing_model_venv(req, require_matching_engine)?
         {
-            let compatible = adapter_mode == "mock" || tokio::select! {
-                biased;
-                _ = wait_until_cancelled(cancel_flag) => return Err(SupervisorError::Cancelled(model_uid.into())),
-                result = self.venv_provisioner.existing_dependencies_compatible(&resolved, llama_gpu) => result?,
-            };
+            let compatible = adapter_mode == "mock" || self.venv_provisioner
+                .existing_dependencies_compatible(&resolved, llama_gpu, cancel_flag, model_uid).await?;
             if compatible {
                 return Ok(resolved);
             }
@@ -1830,12 +1838,13 @@ impl ReplicaSupervisor {
             &self.coordinator,
         )?;
         // Scaling a CPU-only deployment onto CUDA cannot reuse its CPU wheel.
+        let devices = assigned_cuda_devices(&plans, &base_launch_req.extra_kwargs);
         let resolved_venv = if adapter_mode != "mock"
             && is_llama_backend(base_launch_req.model_engine.as_deref(), base_launch_req.model_format.as_deref())
-            && plans.iter().any(|p| !p.gpu_indices.is_empty())
+            && devices.is_some()
         {
             self.resolve_or_provision_model_venv(model_uid, &mut base_launch_req, &adapter_mode,
-                &self.stopping, false, assigned_cuda_devices(&plans)).await?
+                &self.stopping, false, devices).await?
         } else {
             resolved_venv
         };
@@ -2263,8 +2272,9 @@ impl ReplicaSupervisor {
                         model_engine: snap.model_engine.clone(),
                         engine_config: rep_cfg,
                     };
+                    let devices = replica_cuda_devices(&plan, &rep_req.extra_kwargs);
                     match sup
-                        .resolve_or_provision_model_venv(&uid, &mut rep_req, &adapter_mode, &cancel_flag, exact_engine_override, plan.cuda_visible_devices.as_deref())
+                        .resolve_or_provision_model_venv(&uid, &mut rep_req, &adapter_mode, &cancel_flag, exact_engine_override, devices)
                         .await
                     {
                         Ok(new_venv) => {
@@ -2540,9 +2550,25 @@ impl ReplicaSupervisor {
     }
 }
 
-fn assigned_cuda_devices(plans: &[ReplicaGpuPlan]) -> Option<&str> {
-    plans.iter().filter(|plan| !plan.gpu_indices.is_empty())
-        .find_map(|plan| plan.cuda_visible_devices.as_deref())
+fn replica_cuda_devices<'a>(plan: &'a ReplicaGpuPlan, base: &Map<String, Value>) -> Option<&'a str> {
+    let option = |key: &str| plan.engine_config.get(key).or_else(|| base.get(key));
+    if plan.gpu_indices.is_empty()
+        || option("device").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("cpu"))
+        || option("n_gpu_layers").and_then(Value::as_i64) == Some(0)
+    {
+        return None;
+    }
+    plan.cuda_visible_devices.as_deref().filter(|d| !d.is_empty() && *d != "-1")
+}
+
+fn assigned_cuda_devices<'a>(plans: &'a [ReplicaGpuPlan], base: &Map<String, Value>) -> Option<&'a str> {
+    plans.iter().find_map(|plan| {
+        // A different explicit engine is provisioned separately at spawn.
+        if plan.model_engine.as_deref().is_some_and(|name| !is_llama_backend(Some(name.trim()), None)) {
+            return None;
+        }
+        replica_cuda_devices(plan, base)
+    })
 }
 
 fn is_llama_backend(engine: Option<&str>, format: Option<&str>) -> bool {
@@ -2611,8 +2637,22 @@ mod tests {
             model_engine: None,
             engine_config: Default::default(),
         };
-        assert_eq!(assigned_cuda_devices(&[plan(false)]), None);
-        assert_eq!(assigned_cuda_devices(&[plan(false), plan(true)]), Some("0"));
+        assert_eq!(assigned_cuda_devices(&[plan(false)], &Map::new()), None);
+        assert_eq!(assigned_cuda_devices(&[plan(false), plan(true)], &Map::new()), Some("0"));
+        let mut base = Map::new();
+        let mut gpu = plan(true);
+        base.insert("n_gpu_layers".into(), json!(0));
+        assert_eq!(replica_cuda_devices(&gpu, &base), None);
+        gpu.engine_config.insert("n_gpu_layers".into(), json!(-1));
+        assert_eq!(replica_cuda_devices(&gpu, &base), Some("0"));
+        base.insert("device".into(), json!("CPU"));
+        assert_eq!(replica_cuda_devices(&gpu, &base), None);
+        gpu.engine_config.insert("device".into(), json!("cuda"));
+        gpu.model_engine = Some("vllm".into());
+        assert_eq!(assigned_cuda_devices(&[gpu.clone()], &base), None);
+        gpu.model_engine = None;
+        gpu.engine_config.insert("n_gpu_layers".into(), json!(0));
+        assert_eq!(assigned_cuda_devices(&[gpu], &Map::new()), None);
     }
 
     #[tokio::test]
