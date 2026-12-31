@@ -27,10 +27,19 @@ struct ProvisionDiagnostics {
     uv_venv_failed: bool,
     uv_install_failed: bool,
     drained: bool,
+    step: Option<&'static str>,
 }
 
 impl ProvisionDiagnostics {
     fn record(&mut self, record: &Record) {
+        if record.status == "started" && matches!(record.stage,
+            "dependency_plan" | "cuda_select" | "uv_venv" | "uv_replay" |
+            "uv_install" | "uv_cuda_install" | "uv_build_dependencies")
+        {
+            self.step = Some(record.stage);
+        } else if self.step == Some(record.stage) && record.status != "started" {
+            self.step = None;
+        }
         match (record.stage, record.status, record.error_class) {
             // An offline miss is recoverable. Classify a subsequent normal
             // installation solely from its own output.
@@ -43,7 +52,7 @@ impl ProvisionDiagnostics {
             ("native", "failed", "uv_package_build") => self.build_failed = true,
             ("native", "failed", "uv_flash_attention_build") => self.flash_attention_build_failed = true,
             ("uv_venv", "failed", "uv_exit" | "uv_start") => self.uv_venv_failed = true,
-            ("uv_install" | "uv_build_dependencies", "failed", "uv_exit" | "uv_start") => self.uv_install_failed = true,
+            ("uv_install" | "uv_cuda_install" | "uv_build_dependencies", "failed", "uv_exit" | "uv_start") => self.uv_install_failed = true,
             _ => {}
         }
     }
@@ -137,6 +146,11 @@ impl WorkerDiagnostics {
             }),
             Err(_) => self.event("exit", "failed", "process_wait", None),
         }
+    }
+
+    pub(crate) fn provision_step(&self) -> Option<&'static str> {
+        let (state, _) = self.provision.as_deref()?;
+        state.lock().unwrap().step
     }
 
     /// Call after reaping the provisioner's Job so its redirected stderr can drain.
@@ -268,6 +282,9 @@ fn parse_record(line: &[u8]) -> Option<Record> {
             "inference",
             "download",
             "venv_provision",
+            "dependency_plan",
+            "cuda_select",
+            "uv_cuda_install",
             "uv_venv",
             "uv_replay",
             "uv_install",
@@ -364,6 +381,22 @@ fn read_diagnostics(mut input: impl Read, mut report: impl FnMut(Record)) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cuda_timeout_context_is_bounded_and_does_not_leak_between_steps() {
+        let mut state = ProvisionDiagnostics::default();
+        for stage in ["dependency_plan", "cuda_select", "uv_install", "uv_cuda_install"] {
+            let line = format!("XF_DIAGNOSTIC_V1 {stage} started none -");
+            state.record(&parse_record(line.as_bytes()).unwrap());
+            assert_eq!(state.step, Some(stage));
+            let line = format!("XF_DIAGNOSTIC_V1 {stage} succeeded none 0");
+            state.record(&parse_record(line.as_bytes()).unwrap());
+            assert_eq!(state.step, None);
+        }
+        assert!(parse_record(b"XF_DIAGNOSTIC_V1 uv_cuda_install started none - private").is_none());
+        state.record(&parse_record(b"XF_DIAGNOSTIC_V1 uv_cuda_install failed uv_exit 1").unwrap());
+        assert_eq!(state.failure(), Some("launch_environment_setup"));
+    }
 
     #[test]
     fn replay_miss_does_not_mask_normal_install_failure() {

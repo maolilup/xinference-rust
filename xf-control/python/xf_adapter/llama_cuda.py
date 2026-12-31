@@ -9,7 +9,7 @@ from typing import Any
 # distribution names AND versions, so index priority alone cannot disambiguate.
 _SOURCE_KEYS = {
     "INDEX", "DEFAULT_INDEX", "INDEX_URL", "EXTRA_INDEX_URL", "NO_INDEX",
-    "FIND_LINKS", "CONFIG_FILE", "INDEX_STRATEGY", "TORCH_BACKEND",
+    "FIND_LINKS", "CONFIG_FILE", "INDEX_STRATEGY", "TORCH_BACKEND", "OVERRIDE", "CONSTRAINT",
 }
 
 
@@ -36,9 +36,10 @@ def has_cuda_backend() -> bool:
 def exclusive_index(payload: dict[str, Any], cuda_version: str | None) -> str | None:
     if not payload.get("llama_cuda_devices"):
         return None
-    if str(payload.get("index_url") or "").strip() or payload.get("extra_index_urls"):
+    if str(payload.get("index_url") or "").strip() or payload.get("extra_index_urls") or payload.get("find_links"):
         return None
-    if os.getenv("XINFERENCE_VIRTUAL_ENV_OFFLINE_INSTALL") == "1" or os.getenv("UV_OFFLINE", "").lower() in {"1", "true"}:
+    if any(os.getenv(k, "").strip().lower() in {"1", "true", "yes", "on"}
+           for k in ("XINFERENCE_VIRTUAL_ENV_OFFLINE_INSTALL", "UV_OFFLINE", "UV_NO_INDEX", "PIP_NO_INDEX")):
         return None
     from xinference.core import virtual_env_manager
 
@@ -62,9 +63,12 @@ def exclusive_index(payload: dict[str, Any], cuda_version: str | None) -> str | 
             os.environ["CUDA_VISIBLE_DEVICES"] = old
 
 
-def install_gpu_wheel(uv, python, index, specs, run):
+def install_gpu_wheel(uv, python, index, specs, run, *, fresh=False):
     env = {k: v for k, v in os.environ.items()
            if k.removeprefix("UV_").removeprefix("PIP_") not in _SOURCE_KEYS}
+    # --reinstall-package implies --refresh-package. A pristine venv cannot
+    # contain a CPU wheel. Keep the forced replacement after a mixed install.
+    replace = [] if fresh else ["--reinstall-package", "xllamacpp"]
     run([uv, "pip", "install", "--no-config", "--python", python,
          "--index-url", index, "--only-binary", ":all:", "--no-deps",
-         "--reinstall-package", "xllamacpp", *specs], "uv_install", env=env)
+         *replace, *specs], "uv_cuda_install", env=env)

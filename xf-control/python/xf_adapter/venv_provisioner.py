@@ -263,8 +263,14 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
     if os.path.exists(target_dir) and os.listdir(target_dir):
         raise RuntimeError(f"Target virtualenv directory already exists and is non-empty: {target_dir}")
 
+    report("dependency_plan", "started")
     install_specs, excludes, constraints, source_options = _resolve_packages_from_v420(payload)
-    gpu_index = llama_cuda.exclusive_index(payload, _detect_cuda_version())
+    report("dependency_plan", "succeeded")
+    gpu_index = None
+    if payload.get("llama_cuda_devices"):
+        report("cuda_select", "started")
+        gpu_index = llama_cuda.exclusive_index(payload, _detect_cuda_version())
+        report("cuda_select", "succeeded")
     gpu_specs = []
     if gpu_index:
         from packaging.requirements import InvalidRequirement, Requirement
@@ -285,7 +291,7 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
         create = [uv_bin, "venv", "--python", base_python, target_dir]
         _run_uv(create, "uv_venv")
         created = True
-        venv_python = os.path.join(target_dir, "Scripts", "python.exe")
+        venv_python = os.path.join(target_dir, "Scripts", "python.exe") if os.name == "nt" else os.path.join(target_dir, "bin", "python")
         if install_specs:
             install_env = None
             if _NO_BUILD_ISOLATION in source_options:
@@ -323,13 +329,13 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
                             f.write(f"{item}\n")
                     cmd.extend(["--constraints", c_file])
                 cmd.extend(source_options)
-                key = dependency_plan.fingerprint(
-                    payload, install_specs, excludes, constraints, source_options
-                )
-                # Never replay a CPU lock into a CUDA environment. uv can reuse
-                # the wheel from its own index-scoped cache.
-                if payload.get("llama_cuda_devices"):
-                    key = None
+                # A version-only CPU lock cannot prove CUDA support. Avoid
+                # enumerating the entire ABI base for a key we cannot reuse.
+                key = None
+                if not payload.get("llama_cuda_devices"):
+                    key = dependency_plan.fingerprint(
+                        payload, install_specs, excludes, constraints, source_options
+                    )
                 pins = dependency_plan.find_plan(payload.get("plan_root"), target_dir, key)
                 if not dependency_plan.replay(target_dir, cmd, key, pins, _run_uv):
                     if pins:
@@ -340,9 +346,15 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
                     dependency_plan.save_plan(target_dir, key, False)
 
         if gpu_specs:
-            llama_cuda.install_gpu_wheel(uv_bin, venv_python, gpu_index, gpu_specs, _run_uv)
+            # Preserve the legacy 4.2 constraint even in the isolated solve.
+            pins = [c for c in constraints if c.startswith("xllamacpp==")]
+            llama_cuda.install_gpu_wheel(
+                uv_bin, venv_python, gpu_index, [*gpu_specs, *pins], _run_uv,
+                fresh=not install_specs,
+            )
 
-        sp = os.path.join(target_dir, "Lib", "site-packages")
+        lib = "Lib" if os.name == "nt" else f"lib/python{sys.version_info.major}.{sys.version_info.minor}"
+        sp = os.path.join(target_dir, lib, "site-packages")
         if os.path.isdir(sp):
             shadow_torch = [
                 fn
@@ -359,7 +371,7 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
             "status": "ok",
             "target_dir": target_dir,
             "venv_python": venv_python,
-            "installed_specs": install_specs,
+            "installed_specs": [*install_specs, *gpu_specs],
             "excluded_abi_pkgs": excludes,
             "constraints": constraints,
         }

@@ -93,7 +93,7 @@ class VenvProvisionerTests(unittest.TestCase):
                     llama_cuda, "cuda_available", return_value=True
                 ):
                     venv_provisioner._provision(payload)
-                commands = [call.args[0] for call in run.call_args_list if call.args[1] == "uv_install"]
+                commands = [call.args[0] for call in run.call_args_list if call.args[1] in ("uv_install", "uv_cuda_install")]
                 self.assertEqual(len(commands), 2)
                 normal, cuda = commands
                 self.assertFalse(any(spec.startswith("xllamacpp") for spec in normal))
@@ -110,7 +110,7 @@ class VenvProvisionerTests(unittest.TestCase):
                                  "https://xorbitsai.github.io/xllamacpp/whl/" + channel)
             for version in (None, "12.7", "11.8"):
                 self.assertIsNone(llama_cuda.exclusive_index(payload, version))
-            for override in ({}, dict(payload, index_url="private"), dict(payload, extra_index_urls=["private"])):
+            for override in ({}, dict(payload, find_links=["local"]), dict(payload, index_url="private"), dict(payload, extra_index_urls=["private"])):
                 self.assertIsNone(llama_cuda.exclusive_index(override, "13.0"))
             with patch.dict(llama_cuda.os.environ, XINFERENCE_VIRTUAL_ENV_OFFLINE_INSTALL="1"):
                 self.assertIsNone(llama_cuda.exclusive_index(payload, "13.0"))
@@ -129,6 +129,31 @@ class VenvProvisionerTests(unittest.TestCase):
         self.assertEqual(command[command.index("--index-url") + 1], "cuda")
         self.assertIn("--reinstall-package", command)
         self.assertEqual(run.call_args.kwargs["env"], {"UV_CACHE_DIR": "cache"})
+
+    def test_cuda_fresh_venv_reuses_index_cache_and_keeps_legacy_pin(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(
+            venv_provisioner, "_resolve_packages_from_v420",
+            return_value=(["xllamacpp>=0.2.6"], [], ["xllamacpp==2026.10.11549"], []),
+        ), patch.object(llama_cuda, "cuda_available", return_value=True), patch.object(
+            venv_provisioner, "_run_uv"
+        ) as run:
+            receipt = venv_provisioner._provision(dict(
+                target_dir=str(Path(root, "child")), base_python=sys.executable, llama_cuda_devices="0"))
+        self.assertEqual(run.call_args.args[1], "uv_cuda_install")
+        self.assertNotIn("--reinstall-package", run.call_args.args[0])
+        self.assertIn("xllamacpp==2026.10.11549", run.call_args.args[0])
+        self.assertEqual(receipt["installed_specs"], ["xllamacpp>=0.2.6"])
+
+    def test_cuda_mask_restored_on_driver_error(self):
+        def broken():
+            self.assertEqual(llama_cuda.os.environ["CUDA_VISIBLE_DEVICES"], "2")
+            raise RuntimeError("driver")
+        with patch.dict(llama_cuda.os.environ, CUDA_VISIBLE_DEVICES="4"), patch.object(
+            llama_cuda, "cuda_available", side_effect=broken
+        ):
+            with self.assertRaisesRegex(RuntimeError, "driver"):
+                llama_cuda.exclusive_index({"llama_cuda_devices": "2"}, "12.8")
+            self.assertEqual(llama_cuda.os.environ["CUDA_VISIBLE_DEVICES"], "4")
 
     def test_llama_cuda_checks_actual_backend(self):
         stub = SimpleNamespace(ggml_backend_dev_type=SimpleNamespace(GGML_BACKEND_DEVICE_TYPE_GPU=1))

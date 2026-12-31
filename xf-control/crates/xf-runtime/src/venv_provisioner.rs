@@ -457,10 +457,11 @@ impl VenvProvisioner {
                     return Err(SupervisorError::Cancelled(req.model_name.clone()));
                 }
                 if started.elapsed() > PROVISION_TIMEOUT {
-                    diagnostics.event("venv_provision", "failed", "timeout", None);
+                    let step = diagnostics.provision_step().unwrap_or("venv_provision");
+                    diagnostics.event(step, "failed", "timeout", None);
                     reap();
                     return Err(SupervisorError::BadRequest(format!(
-                        "Timed out auto-creating virtualenv for `{}` after {}s",
+                        "Timed out auto-creating virtualenv for `{}` after {}s (stage {step})",
                         req.model_name,
                         PROVISION_TIMEOUT.as_secs()
                     )));
