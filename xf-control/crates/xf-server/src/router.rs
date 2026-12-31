@@ -14,7 +14,7 @@ use crate::routes::{
     admin_user_routes, api_key_update_routes, audio_routes, audit_routes, auth_routes, autostart_routes,
     benchmark_routes, cache_download_routes, cluster_routes, embedding_rerank_routes,
     image_routes, llm_routes, metrics_routes, model_lifecycle_routes, model_routes,
-    monitor_routes, oidc_routes, ops_routes, realtime_routes, request_routes,
+    monitor_routes, observability_routes, oidc_routes, ops_routes, realtime_routes, request_routes,
     runtime_log_routes, sdapi_routes, security_routes, settings_routes,
     video_world_flexible_routes, virtualenv_routes,
 };
@@ -514,6 +514,14 @@ pub fn build_router(state: SharedState) -> Router {
             get(settings_routes::list_model_favorites)
                 .put(settings_routes::add_model_favorite)
                 .delete(settings_routes::remove_model_favorite),
+        )
+        .route(
+            "/v1/cluster/observability_settings",
+            get(observability_routes::get_observability_settings).put(observability_routes::put_observability_settings),
+        )
+        .route(
+            "/v1/cluster/observability_settings/reset",
+            post(observability_routes::reset_observability_settings),
         )
         .route(
             "/v1/cluster/system_settings",

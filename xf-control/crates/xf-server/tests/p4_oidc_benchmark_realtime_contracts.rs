@@ -387,6 +387,24 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
         .await
         .unwrap();
     let admin_jwt = admin_login["access_token"].as_str().unwrap().to_string();
+    let obs_url = format!("{base_url}/v1/cluster/observability_settings");
+    let get = client.get(&obs_url).bearer_auth(&admin_jwt).send().await.unwrap();
+    assert_eq!(get.status(), 200);
+    let mut body: Value = get.json().await.unwrap();
+    let original = body.clone();
+    body["opentelemetry"]["otlp_api_key"] = json!("abcd_dummy_efgh");
+    body["opentelemetry"]["otel_sampling_rate"] = json!(1.5);
+    let bad = client.put(&obs_url).bearer_auth(&admin_jwt).json(&body).send().await.unwrap();
+    assert_eq!(bad.status(), 422);
+    body["opentelemetry"]["otel_sampling_rate"] = json!(0.25);
+    let saved: Value = client.put(&obs_url).bearer_auth(&admin_jwt).json(&body)
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(saved["opentelemetry"]["otlp_api_key"], "abcd********efgh");
+    assert_eq!(saved["restart_required"], true);
+    let reset: Value = client.post(format!("{obs_url}/reset")).bearer_auth(&admin_jwt)
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(reset, original);
+
 
     // Invalid state rejected -> 400
     let bad_st_resp = client
@@ -552,6 +570,16 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
         .await
         .unwrap();
     assert_eq!(launch_llm.status(), reqwest::StatusCode::OK);
+
+    for stream in [false, true] {
+        let rejected = client.post(format!("{base_url}/v1/chat/completions"))
+            .bearer_auth(&admin_jwt)
+            .json(&json!({"model":"p4-bench-llm","stream":stream,"thinking_budget":12,
+                          "messages":[{"role":"user","content":"test"}]}))
+            .send().await.unwrap();
+        assert_eq!(rejected.status(), 501);
+        assert!(rejected.headers()["content-type"].to_str().unwrap().starts_with("application/json"));
+    }
 
     // Invalid config -> 422
     let bad_bench = client
@@ -722,6 +750,8 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
         .bearer_auth(&admin_jwt)
         .json(&json!({
             "model_uid": "p4-audio",
+            "replica": 2,
+            "n_gpu": null,
             "model_name": "whisper-small",
             "model_type": "audio",
             "adapter_mode": "mock",
@@ -834,25 +864,31 @@ async fn p4_oidc_benchmark_and_realtime_contracts() {
         "Authorization",
         format!("Bearer {admin_jwt}").parse().unwrap(),
     );
-    let (mut ws_ok, _) = tokio_tungstenite::connect_async(good_req).await.unwrap();
-    ws_ok
-        .send(WsMsg::Text(
-            json!({
-                "event": "session.start",
-                "protocol_version": 1,
-                "task": "audio.transcription",
-                "input": { "format": "pcm16", "sample_rate": 16000 },
-                "parameters": {}
-            })
-            .to_string()
-            .into(),
-        ))
-        .await
-        .unwrap();
+    let start_event = WsMsg::Text(json!({
+        "event": "session.start", "protocol_version": 1,
+        "task": "audio.transcription",
+        "input": { "format": "pcm16", "sample_rate": 16000 },
+        "parameters": {}
+    }).to_string().into());
+    let (mut ws_ok, _) = tokio_tungstenite::connect_async(good_req.clone()).await.unwrap();
+    ws_ok.send(start_event.clone()).await.unwrap();
 
     let started_msg = ws_ok.next().await.unwrap().unwrap();
     let started_ev: Value = serde_json::from_str(started_msg.to_text().unwrap()).unwrap();
     assert_eq!(started_ev["event"], "session.started");
+
+    // Advance one turn so the busy replica is tried first. Only fallback can succeed.
+    assert_eq!(state.supervisor.realtime_candidates("p4-audio").len(), 2);
+    let (mut second, _) = tokio_tungstenite::connect_async(good_req.clone()).await.unwrap();
+    second.send(start_event.clone()).await.unwrap();
+    let started = tokio::time::timeout(Duration::from_secs(10), second.next())
+        .await.unwrap().unwrap().unwrap();
+    let event: Value = serde_json::from_str(started.to_text().unwrap()).unwrap();
+    assert_eq!(event["event"], "session.started");
+    let (mut third, _) = tokio_tungstenite::connect_async(good_req).await.unwrap();
+    third.send(start_event).await.unwrap();
+    assert_realtime_error(&mut third, "capacity_exceeded", "Realtime capacity unavailable", 1013).await;
+    second.close(None).await.unwrap();
 
     ws_ok.send(WsMsg::Binary(vec![1u8; 320].into())).await.unwrap();
     let mut saw_delta = false;

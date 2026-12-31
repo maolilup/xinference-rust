@@ -173,10 +173,32 @@ pub async fn create_chat_completion(
             gen_cfg.insert(k.clone(), v.clone());
         }
     }
+    // Preflight on the selected replica before committing SSE headers.
+    let mut config = Value::Object(gen_cfg);
+    let controls = match reasoning_requested(&config) {
+        Ok(requested) => requested,
+        Err(detail) => return (StatusCode::BAD_REQUEST, Json(json!({"detail":detail}))).into_response(),
+    };
+    if controls {
+        let prepared = match session.invoke_inference_unary(
+            model_uid, "prepare_reasoning_request", json!({"generate_config":config}), INFERENCE_TIMEOUT,
+        ).await {
+            Ok(v) => v,
+            Err(e) => return supervisor_error_to_response(e.into()),
+        };
+        if let Some(status @ (400 | 501)) = prepared["status"].as_u64() {
+            let status = if status == 400 { StatusCode::BAD_REQUEST } else { StatusCode::NOT_IMPLEMENTED };
+            return (status, Json(json!({"detail":prepared["detail"]}))).into_response();
+        }
+        if !prepared["generate_config"].is_object() {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        config = prepared["generate_config"].clone();
+    }
     let params = json!({
         "model": model_uid,
         "messages": messages,
-        "generate_config": Value::Object(gen_cfg),
+        "generate_config": config,
     });
 
     let mut guard = state
@@ -589,4 +611,26 @@ fn chat_count_respects_engine_stream_and_tools() {
     assert!(validate_chat_count(Some(&n), false, false, "Transformers").is_err());
     assert!(validate_chat_count(Some(&json!(0)), false, false, "vLLM").is_err());
     assert!(validate_chat_count(None, true, true, "Transformers").is_ok());
+}
+
+fn reasoning_requested(config: &Value) -> Result<bool, &'static str> {
+    let has_control = |v: &Value| v.get("thinking_budget").is_some() || v.get("reasoning_effort").is_some();
+    let nested = &config["chat_template_kwargs"];
+    let parsed;
+    let template = if let Some(text) = nested.as_str().filter(|s| !s.is_empty()) {
+        parsed = serde_json::from_str(text).map_err(|_| "Invalid chat_template_kwargs JSON")?;
+        &parsed
+    } else {
+        nested
+    };
+    Ok(has_control(config) || has_control(template))
+}
+
+#[test]
+fn reasoning_request_preserves_explicit_zero_and_none() {
+    assert!(reasoning_requested(&json!({"thinking_budget":0})).unwrap());
+    assert!(reasoning_requested(&json!({"chat_template_kwargs":{"reasoning_effort":"none"}})).unwrap());
+    assert!(reasoning_requested(&json!({"chat_template_kwargs":r#"{"thinking_budget":10}"#})).unwrap());
+    assert!(!reasoning_requested(&json!({"chat_template_kwargs":{"enable_thinking":true}})).unwrap());
+    assert!(reasoning_requested(&json!({"chat_template_kwargs":"{"})).is_err());
 }

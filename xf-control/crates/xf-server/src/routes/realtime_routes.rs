@@ -240,76 +240,49 @@ async fn handle_realtime_socket(
         }
     };
 
-    let Ok((session, _)) = state.supervisor.pick_session(&model_uid, None) else {
-        send_close_with_error(
-            &mut client_ws,
-            1013,
-            "endpoint_unavailable",
-            "Realtime endpoint is not ready",
-        )
-        .await;
-        return;
-    };
-
-    let descriptor = match session
-        .invoke_unary(
+    let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+    let mut busy = false;
+    let mut selected = None;
+    for session in state.supervisor.realtime_candidates(&model_uid) {
+        let request = session.invoke_unary(
             "get_realtime_endpoint",
-            json!({
-                "model_uid": model_uid,
-                "subject": subject,
-                "task": task,
-            }),
+            json!({"model_uid": model_uid, "subject": subject, "task": task}),
             START_TIMEOUT,
-        )
-        .await
-    {
-        Ok(d) => d,
-        Err(RuntimeError::RemoteError { code, message })
-            if matches!(code.as_str(), "unsupported_task" | "endpoint_unavailable" | "capacity_exceeded") =>
-        {
-            send_close_with_error(&mut client_ws, 1008, &code, &message).await;
-            return;
+        );
+        match tokio::time::timeout_at(deadline, request).await {
+            Ok(Ok(d)) if d["readiness"] == true && d["model_uid"] == model_uid => {
+                selected = Some((session, d));
+                break;
+            }
+            Ok(Ok(_)) | Ok(Err(RuntimeError::GenerationInvalidated(_))) => continue,
+            Ok(Err(RuntimeError::RemoteError { code, message })) => match code.as_str() {
+                "capacity_exceeded" | "replica_busy" => busy = true,
+                "endpoint_unavailable" => continue,
+                "unsupported_task" => {
+                    send_close_with_error(&mut client_ws, 1008, &code, &message).await;
+                    return;
+                }
+                _ => {
+                    send_close_with_error(&mut client_ws, 1011, "endpoint_unavailable", SESSION_FAILED).await;
+                    return;
+                }
+            },
+            Err(_) => break,
+            Ok(Err(_)) => {
+                send_close_with_error(&mut client_ws, 1011, "endpoint_unavailable", SESSION_FAILED).await;
+                return;
+            }
         }
-        Err(RuntimeError::RemoteError { code, .. }) if code == "replica_busy" => {
-            send_close_with_error(
-                &mut client_ws,
-                1013,
-                "capacity_exceeded",
-                "Realtime admission failed",
-            )
-            .await;
-            return;
-        }
-        Err(_) => {
-            send_close_with_error(
-                &mut client_ws,
-                1011,
-                "endpoint_unavailable",
-                SESSION_FAILED,
-            )
-            .await;
-            return;
-        }
-    };
-
-    let ready = descriptor
-        .get("readiness")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let desc_uid = descriptor
-        .get("model_uid")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !ready || desc_uid != model_uid {
-        send_close_with_error(
-            &mut client_ws,
-            1013,
-            "endpoint_unavailable",
-            "Realtime endpoint is not ready",
-        )
-        .await;
-        return;
     }
+    let Some((_pinned, descriptor)) = selected else {
+        let (code, detail) = if busy {
+            ("capacity_exceeded", "Realtime capacity unavailable")
+        } else {
+            ("endpoint_unavailable", "Model is not ready")
+        };
+        send_close_with_error(&mut client_ws, 1013, code, detail).await;
+        return;
+    };
     let (Some(endpoint), Some(ticket)) = (
         descriptor.get("endpoint").and_then(Value::as_str),
         descriptor.get("ticket").and_then(Value::as_str),

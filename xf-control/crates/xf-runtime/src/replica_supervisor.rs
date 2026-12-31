@@ -958,6 +958,7 @@ impl ReplicaSupervisor {
                 ipc,
             },
             current_settings.as_ref(),
+            self.system_settings.as_deref(),
             self.local_worker.as_deref(),
         );
         let session = tokio::select! {
@@ -2422,6 +2423,19 @@ impl ReplicaSupervisor {
             .get(model_uid)
             .cloned()
             .unwrap_or_else(|| json!({ "status": "idle" }))
+    }
+
+    /// One round-robin turn per handshake. Never hold model locks across IPC.
+    pub fn realtime_candidates(&self, uid: &str) -> Vec<Arc<MultiplexedSession>> {
+        let models = self.models.read().unwrap();
+        let Some(record) = models.get(uid) else { return Vec::new() };
+        let record = record.read().unwrap();
+        let count = record.replicas.len();
+        if count == 0 { return Vec::new(); }
+        let start = record.rr_cursor.fetch_add(1, Ordering::Relaxed) % count;
+        record.replicas.iter().cycle().skip(start).take(count)
+            .filter(|r| r.session.is_healthy())
+            .map(|r| r.session.clone()).collect()
     }
 
     pub fn pick_session(

@@ -92,12 +92,13 @@ impl DualChannelSession {
         opts: ReplicaStartOptions,
         system_settings: Option<&xf_store::SystemSettings>,
     ) -> Result<Self, RuntimeError> {
-        Self::start_with_worker(opts, system_settings, None).await
+        Self::start_with_worker(opts, system_settings, None, None).await
     }
 
     pub(crate) async fn start_with_worker(
         opts: ReplicaStartOptions,
         system_settings: Option<&xf_store::SystemSettings>,
+        telemetry: Option<&xf_store::SystemSettingsStore>,
         local_worker: Option<&LocalWorker>,
     ) -> Result<Self, RuntimeError> {
         let control_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -126,6 +127,9 @@ impl DualChannelSession {
         let mut spawn_spec = build_adapter_spawn_spec(&opts.venv, &opts.abi_config, &launch_cfg);
         if let Some(ss) = system_settings {
             ss.apply_to_env_map(&mut spawn_spec.env);
+        }
+        if let Some(ss) = telemetry {
+            ss.apply_observability_env(&mut spawn_spec.env);
         }
         let diagnostics =
             WorkerDiagnostics::new("model_adapter", &opts.runtime_id, Some(opts.generation));

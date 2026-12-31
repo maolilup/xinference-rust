@@ -16,6 +16,7 @@ pub mod metrics_routes;
 pub mod model_lifecycle_routes;
 pub mod model_routes;
 pub mod monitor_routes;
+pub mod observability_routes;
 pub mod oidc_routes;
 pub mod ops_routes;
 pub mod realtime_routes;

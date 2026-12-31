@@ -400,6 +400,22 @@ def dispatch_real_inference(
         }
 
     # ---------------- LLM / VLM ----------------
+    if method == "prepare_reasoning_request":
+        prepare = getattr(model, "prepare_reasoning_request", None)
+        if not callable(prepare):
+            return {"status": 501, "detail": "This model has no declared reasoning support"}
+        try:
+            # Use the loaded model's capability, parser and engine hooks. In 4.3
+            # this also handles Seed-OSS template-only zero budgets.
+            config = _resolve_awaitable(prepare(params["generate_config"]))
+        except NotImplementedError as exc:
+            return {"status": 501, "detail": str(exc)}
+        except (TypeError, ValueError) as exc:
+            return {"status": 400, "detail": str(exc)}
+        if not isinstance(config, dict):
+            raise RuntimeError("Invalid reasoning preflight response")
+        return {"generate_config": config}
+
     if method == "llm_chat":
         messages = params.get("messages") or []
         gen_cfg = dict(params.get("generate_config") or {})
@@ -785,6 +801,9 @@ def dispatch_mock_inference(
     emit_binary: EmitBinaryFn,
 ) -> Optional[Dict[str, Any]]:
     """Deterministic zero-GPU mock implementations for M3 contract & multiplexing tests."""
+    if method == "prepare_reasoning_request":
+        return {"status": 501, "detail": "Mock engine has no reasoning support"}
+
     if method == "llm_chat":
         messages = params.get("messages") or []
         last_content = messages[-1].get("content", "") if messages else ""

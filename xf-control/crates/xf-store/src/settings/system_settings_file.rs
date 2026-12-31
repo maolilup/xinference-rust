@@ -261,6 +261,7 @@ pub struct SystemSettingsStore {
     file_path: PathBuf,
     startup: SystemSettings,
     current: Mutex<SystemSettings>,
+    telemetry: Mutex<super::observability::Telemetry>,
 }
 
 impl SystemSettingsStore {
@@ -277,6 +278,7 @@ impl SystemSettingsStore {
             file_path: file_path.to_path_buf(),
             startup,
             current: Mutex::new(current),
+            telemetry: Mutex::new(super::observability::Telemetry::open(file_path)),
         })
     }
 
@@ -316,14 +318,50 @@ impl SystemSettingsStore {
         self.current.lock().unwrap().apply_to_env_map(env);
     }
 
-    fn write_atomic(&self, settings: &SystemSettings) -> Result<(), SystemSettingsError> {
+    pub fn observability_public(&self) -> Value {
+        self.telemetry.lock().unwrap().public()
+    }
+
+    pub fn update_observability(&self, body: Option<&Value>) -> Result<Value, SystemSettingsError> {
+        // Serialize both sections across the entire read/modify/write transaction.
+        let _writer = self.current.lock().unwrap();
+        let mut telemetry = self.telemetry.lock().unwrap();
+        let mut document = self.read_document()?;
+        let next = telemetry.prepare(body, &mut document)?;
+        self.write_document(&document)?;
+        telemetry.current = next;
+        Ok(telemetry.public())
+    }
+
+    pub fn apply_observability_env(&self, env: &mut BTreeMap<String, String>) {
+        self.telemetry.lock().unwrap().apply(env);
+    }
+
+    fn read_document(&self) -> Result<Value, SystemSettingsError> {
+        let raw = match fs::read_to_string(&self.file_path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+                return Ok(json!({"version":SYSTEM_SETTINGS_VERSION,"settings":{}})),
+            Err(e) => return Err(e.into()),
+        };
+        let doc: Value = serde_json::from_str(&raw)?;
+        if doc.get("version") != Some(&json!(SYSTEM_SETTINGS_VERSION))
+            || !doc["settings"].is_object()
+            || doc.get("observability").is_some_and(|v| !v.is_object()) {
+            return Err(SystemSettingsError::Validation("Invalid system settings document".into()));
+        }
+        Ok(doc)
+    }
+
+    fn write_document(&self, payload: &Value) -> Result<(), SystemSettingsError> {
         if let Some(parent) = self.file_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let payload = json!({
-            "version": SYSTEM_SETTINGS_VERSION,
-            "settings": settings,
-        });
+        if payload.as_object().is_some_and(|v| v.len() == 2)
+            && payload["settings"].as_object().is_some_and(Map::is_empty) {
+            if self.file_path.try_exists()? { fs::remove_file(&self.file_path)?; }
+            return Ok(());
+        }
         let serialized = format!("{}\n", serde_json::to_string_pretty(&payload)?);
 
         let parent = self.file_path.parent().unwrap_or_else(|| Path::new("."));
@@ -372,17 +410,19 @@ impl SystemSettingsStore {
         let mut full = incoming.clone();
         full.insert("hf_token".to_string(), Value::String(actual_token));
         let validated = SystemSettings::from_strict_map(&full)?;
-        self.write_atomic(&validated)?;
+        let mut document = self.read_document()?;
+        document["settings"] = serde_json::to_value(&validated)?;
+        self.write_document(&document)?;
         *guard = validated;
         Ok(guard.to_public_json())
     }
 
-    /// Remove persisted `system-settings.json` and restore startup baseline, matching `v4.2.0` `reset()`.
+    /// Reset system settings without deleting other sections.
     pub fn reset(&self) -> Result<Value, SystemSettingsError> {
         let mut guard = self.current.lock().unwrap();
-        if self.file_path.exists() {
-            fs::remove_file(&self.file_path)?;
-        }
+        let mut document = self.read_document()?;
+        document["settings"] = json!({});
+        self.write_document(&document)?;
         *guard = self.startup.clone();
         Ok(guard.to_public_json())
     }

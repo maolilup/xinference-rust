@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import os
 import threading
 from concurrent.futures import Future
@@ -194,7 +195,17 @@ class RealtimeRuntimeHost:
                     self._runtime = None
                     raise
             try:
-                return self._runtime.issue_ticket(subject, task)
+                issue = self._runtime.issue_ticket
+                # 4.3 can account for tickets still awaiting the WebSocket upgrade.
+                # Never retry a failed issue: the first call may already own a slot.
+                if "reserve" in inspect.signature(issue).parameters:
+                    return issue(subject, task, reserve=True)
+                # Earlier runtimes only check capacity during HTTP upgrade. Give
+                # the supervisor a chance to choose another replica beforehand.
+                if (task in self._runtime.capabilities.get("tasks", {})
+                        and self._runtime.active_count >= self._runtime.limits.max_sessions):
+                    raise RealtimeEndpointError("capacity_exceeded", "Realtime capacity unavailable")
+                return issue(subject, task)
             except RealtimeError as exc:
                 raise RealtimeEndpointError(exc.code, str(exc)) from exc
 
