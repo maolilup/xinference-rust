@@ -322,50 +322,58 @@ impl VenvProvisioner {
         llama_gpu: Option<&str>,
     ) -> Result<ResolvedVenv, SupervisorError> {
         let base = self.resolve_base_python(repair_abi)?;
-        let repair_dependencies = repair_abi.is_some();
+        let mut repair_dependencies = repair_abi.is_some();
         let engine_dir = req
             .model_engine
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_else(|| "default".to_string());
-        let version_dir = if repair_dependencies {
-            format!("{}{}", base.python_version, REPAIRED_VENV_SUFFIX)
-        } else {
-            base.python_version.clone()
-        };
-        let target_dir = self.target_venv_dir(&req.model_name, &engine_dir, &version_dir)?;
-
-        let lock = {
-            let mut guard = self.provision_locks.lock().unwrap();
-            guard
-                .entry(target_dir.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
-        let _permit = tokio::select! {
-            biased;
-            _ = crate::replica_supervisor::wait_until_cancelled(cancel_flag) => {
+        // A CPU launch may win the original directory between lookup and
+        // lock acquisition. Retry only the same-ABI side directory, never
+        // overwrite a published environment or hold both locks at once.
+        let (target_dir, _permit) = loop {
+            let version = if repair_dependencies {
+                format!("{}{}", base.python_version, REPAIRED_VENV_SUFFIX)
+            } else {
+                base.python_version.clone()
+            };
+            let target = self.target_venv_dir(&req.model_name, &engine_dir, &version)?;
+            let lock = {
+                let mut locks = self.provision_locks.lock().unwrap();
+                locks.entry(target.clone()).or_default().clone()
+            };
+            let permit = tokio::select! {
+                biased;
+                _ = crate::replica_supervisor::wait_until_cancelled(cancel_flag) => {
+                    return Err(SupervisorError::Cancelled(req.model_name.clone()));
+                }
+                permit = lock.lock_owned() => permit,
+            };
+            if cancel_flag.load(Ordering::SeqCst) {
                 return Err(SupervisorError::Cancelled(req.model_name.clone()));
             }
-            permit = lock.lock() => permit,
-        };
-
-        if cancel_flag.load(Ordering::SeqCst) {
-            return Err(SupervisorError::Cancelled(req.model_name.clone()));
-        }
-
-        // Another concurrent launch may have completed provisioning while we waited on the lock.
-        if is_selectable_venv(&target_dir)
-            && target_dir.join("Scripts").join("python.exe").is_file()
-        {
-            let resolved = resolve_configured_venv(&target_dir, &self.abi_config)?;
-            if (!repair_dependencies && llama_gpu.is_none()) || self.existing_dependencies_compatible(&resolved, llama_gpu, cancel_flag, &req.model_name).await? {
+            if !is_selectable_venv(&target) || !target.join("Scripts/python.exe").is_file() {
+                break (target, permit);
+            }
+            let resolved = resolve_configured_venv(&target, &self.abi_config)?;
+            if !base.python_version.split('.').take(2).eq(resolved.python_abi.split('.')) {
+                return Err(dependency_setup_failed("launch_environment_setup"));
+            }
+            if (!repair_dependencies && llama_gpu.is_none()) || self.existing_dependencies_compatible(
+                &resolved, llama_gpu, cancel_flag, &req.model_name,
+            ).await? {
                 return Ok(resolved);
             }
-            // The completed replacement may still be in use. Keep it intact.
-            return Err(dependency_setup_failed(if llama_gpu.is_some() { "launch_llamacpp_cuda" } else { "launch_dependency_resolution" }));
-        }
+            if repair_dependencies {
+                return Err(dependency_setup_failed(if llama_gpu.is_some() {
+                    "launch_llamacpp_cuda"
+                } else {
+                    "launch_dependency_resolution"
+                }));
+            }
+            repair_dependencies = true;
+        };
 
         let marker = installing_marker(&target_dir);
         let setup_error = |_| dependency_setup_failed("launch_environment_setup");
@@ -782,6 +790,48 @@ print(json.dumps(dict(compatible=not json.loads(receipt.read_text())["reused"]))
         let dir = ready.python_executable.parent().unwrap().parent().unwrap();
         assert!(is_selectable_venv(dir));
         assert_eq!(plan_summary(dir), Some(("resolved", 0)));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires XF_TEST_PLAN_VENV pointing to an existing Python 3.12 venv"]
+    async fn queued_gpu_rechecks_same_abi_side_directory_after_cpu_wins() {
+        let base = PathBuf::from(std::env::var_os("XF_TEST_PLAN_VENV").unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let pkg = root.join("xf_adapter");
+        std::fs::create_dir(&pkg).unwrap();
+        std::fs::write(pkg.join("__init__.py"), "").unwrap();
+        std::fs::write(pkg.join("venv_dependency_probe.py"), r#"
+import json, os, sys
+from pathlib import Path
+assert "--llama-cuda" in sys.argv and os.environ["CUDA_VISIBLE_DEVICES"] == "2"
+print(json.dumps(dict(compatible=Path(sys.executable).parent.parent.name.endswith("+xf-deps1"))))
+"#).unwrap();
+        let abi = AbiBaseConfig::from_env(root.to_owned()).with_abi_base("3.12", vec![root.to_owned()]);
+        let prov = VenvProvisioner::new(root.join("models"), abi, Some(base.clone()));
+        let version = prov.resolve_base_python(None).unwrap().python_version;
+        let original = prov.target_venv_dir("demo", "llama.cpp", &version).unwrap();
+        let side = original.with_file_name(format!("{version}{REPAIRED_VENV_SUFFIX}"));
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        prov.provision_locks.lock().unwrap().insert(original.clone(), lock.clone());
+        let owner = lock.lock().await;
+        let flag = Arc::new(AtomicBool::new(false));
+        let req = sample_req("demo", Some("llama.cpp"));
+        let waiting = prov.provision_model_venv(&req, root, root, &flag, None, Some("2"));
+        let (result, ()) = tokio::join!(waiting, async {
+            for dir in [&original, &side] {
+                std::fs::create_dir_all(dir.join("Scripts")).unwrap();
+                for file in ["Scripts/python.exe", "pyvenv.cfg"] {
+                    std::fs::copy(base.join(file), dir.join(file)).unwrap();
+                }
+            }
+            std::fs::write(original.join("owner"), b"cpu").unwrap();
+            std::fs::write(side.join(REPAIRED_VENV_READY), b"").unwrap();
+            drop(owner);
+        });
+        assert_eq!(result.unwrap().venv_root, side);
+        assert_eq!(std::fs::read(original.join("owner")).unwrap(), b"cpu");
+        assert!(lock.try_lock().is_ok());
     }
 
     #[tokio::test]
