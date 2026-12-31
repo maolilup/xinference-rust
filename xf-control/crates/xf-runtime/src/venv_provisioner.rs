@@ -422,6 +422,11 @@ impl VenvProvisioner {
             (key.to_owned(), path.to_string_lossy().into_owned())
         }));
         env.insert("XINFERENCE_CACHE_DIR".into(), cache_parent.to_string_lossy().into_owned());
+        // Imports during dependency planning can initialize the CUDA runtime
+        // before the wheel selector queries torch. Apply the mask at spawn.
+        if let Some(devices) = llama_gpu {
+            env.insert("CUDA_VISIBLE_DEVICES".into(), devices.to_owned());
+        }
         env.insert("PYTHONUNBUFFERED".into(), "1".into());
         let mut spec = RawProcessSpawn {
             executable: base.python_exe,
@@ -457,11 +462,11 @@ impl VenvProvisioner {
                     return Err(SupervisorError::Cancelled(req.model_name.clone()));
                 }
                 if started.elapsed() > PROVISION_TIMEOUT {
-                    let step = diagnostics.provision_step().unwrap_or("venv_provision");
+                    let (step, milestone) = diagnostics.provision_step();
                     diagnostics.event(step, "failed", "timeout", None);
                     reap();
                     return Err(SupervisorError::BadRequest(format!(
-                        "Timed out auto-creating virtualenv for `{}` after {}s (stage {step})",
+                        "Timed out auto-creating virtualenv for `{}` after {}s (stage {step}, last uv milestone {milestone})",
                         req.model_name,
                         PROVISION_TIMEOUT.as_secs()
                     )));

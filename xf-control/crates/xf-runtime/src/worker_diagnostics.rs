@@ -28,6 +28,7 @@ struct ProvisionDiagnostics {
     uv_install_failed: bool,
     drained: bool,
     step: Option<&'static str>,
+    milestone: Option<&'static str>,
 }
 
 impl ProvisionDiagnostics {
@@ -37,8 +38,14 @@ impl ProvisionDiagnostics {
             "uv_install" | "uv_cuda_install" | "uv_build_dependencies")
         {
             self.step = Some(record.stage);
+            self.milestone = None;
+        } else if matches!(self.step, Some("uv_install" | "uv_cuda_install" | "uv_build_dependencies"))
+            && matches!(record.stage, "uv_resolved" | "uv_prepared" | "uv_installed" | "uv_wheel_download")
+        {
+            self.milestone = Some(record.stage);
         } else if self.step == Some(record.stage) && record.status != "started" {
             self.step = None;
+            self.milestone = None;
         }
         match (record.stage, record.status, record.error_class) {
             // An offline miss is recoverable. Classify a subsequent normal
@@ -148,9 +155,12 @@ impl WorkerDiagnostics {
         }
     }
 
-    pub(crate) fn provision_step(&self) -> Option<&'static str> {
-        let (state, _) = self.provision.as_deref()?;
-        state.lock().unwrap().step
+    pub(crate) fn provision_step(&self) -> (&'static str, &'static str) {
+        let Some((state, _)) = self.provision.as_deref() else {
+            return ("venv_provision", "none");
+        };
+        let state = state.lock().unwrap();
+        (state.step.unwrap_or("venv_provision"), state.milestone.unwrap_or("none"))
     }
 
     /// Call after reaping the provisioner's Job so its redirected stderr can drain.
@@ -247,6 +257,23 @@ fn parse_record(line: &[u8]) -> Option<Record> {
         });
     }
     let Some(fields) = line.strip_prefix("XF_DIAGNOSTIC_V1 ") else {
+        // uv writes progress to stderr. Never retain a URL, name, or duration
+        // from the child. Server timestamps supply the elapsed time.
+        let mut words = line.split_ascii_whitespace();
+        let milestone = match (words.next(), words.next(), words.next(), words.next()) {
+            (Some("Downloading"), Some("xllamacpp"), _, _) => Some(("uv_wheel_download", "started")),
+            (Some(action), Some(count), Some("package" | "packages"), Some("in"))
+                if count.parse::<u32>().is_ok() => match action {
+                    "Resolved" => Some(("uv_resolved", "succeeded")),
+                    "Prepared" => Some(("uv_prepared", "succeeded")),
+                    "Installed" => Some(("uv_installed", "succeeded")),
+                    _ => None,
+                },
+            _ => None,
+        };
+        if let Some((stage, status)) = milestone {
+            return Some(Record { stage, status, error_class: "none", exit_code: None, hub: None });
+        }
         // Match fixed symptoms but publish only the corresponding category.
         let error_class = [
             ("CUDA out of memory", "cuda_out_of_memory"),
@@ -381,6 +408,26 @@ fn read_diagnostics(mut input: impl Read, mut report: impl FnMut(Record)) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uv_milestones_are_scoped_to_the_active_install() {
+        let mut state = ProvisionDiagnostics::default();
+        state.record(&parse_record(b"Resolved 3 packages in 20ms").unwrap());
+        assert_eq!(state.milestone, None);
+        state.record(&parse_record(b"XF_DIAGNOSTIC_V1 uv_cuda_install started none -").unwrap());
+        for (line, expected) in [
+            ("Resolved 1 package in 2ms", "uv_resolved"),
+            ("Downloading xllamacpp (private detail)", "uv_wheel_download"),
+            ("Prepared 1 package in 3s", "uv_prepared"),
+            ("Installed 2 packages in 6ms", "uv_installed"),
+        ] {
+            state.record(&parse_record(line.as_bytes()).unwrap());
+            assert_eq!(state.milestone, Some(expected));
+        }
+        state.record(&parse_record(b"XF_DIAGNOSTIC_V1 uv_cuda_install succeeded none 0").unwrap());
+        assert_eq!(state.milestone, None);
+        assert!(parse_record(b"Downloading xllamacpp-other").is_none());
+    }
 
     #[test]
     fn cuda_timeout_context_is_bounded_and_does_not_leak_between_steps() {
