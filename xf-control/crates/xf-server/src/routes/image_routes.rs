@@ -135,7 +135,8 @@ pub async fn create_image_edits(
     }
     let size = form
         .first_field("size")
-        .unwrap_or("original")
+        .filter(|size| *size != "original")
+        .unwrap_or_default()
         .replace('x', "*");
     let n = form.first_field("n").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1);
     let stream_mode = form
@@ -144,27 +145,35 @@ pub async fn create_image_edits(
         .unwrap_or(false);
     let mask_b64 = form.first_file("mask").map(|f| B64.encode(&f.bytes));
     let imgs_b64: Vec<String> = imgs.iter().map(|f| B64.encode(&f.bytes)).collect();
-    let kw = match parse_optional_kwargs(form.first_field("kwargs")) {
+    let mut kw = match parse_optional_kwargs(form.first_field("kwargs")) {
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
+    };
+    if let Some(raw) = form.first_field("use_lightning") {
+        let Some(enabled) = parse_lightning(raw) else {
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail":"Invalid use_lightning"}))).into_response();
+        };
+        kw["use_lightning"] = json!(enabled);
+    }
+    let description = match state.supervisor.describe_model(&model_uid) {
+        Ok(desc) => desc,
+        Err(e) => return supervisor_error_to_response(e),
     };
     let request_id = extract_request_id(form.first_field("request_id"), &kw);
 
     let params = json!({
         "model": model_uid,
+        "model_name": description.get("model_name"),
         "prompt": prompt,
         "images_base64": imgs_b64,
         "mask_base64": mask_b64,
-        "n": n,
+        "n": if n == 0 { 1 } else { n },
         "size": size,
         "response_format": rf,
         "kwargs": kw,
     });
 
     if stream_mode {
-        if let Err(e) = state.supervisor.describe_model(&model_uid) {
-            return supervisor_error_to_response(e);
-        }
         let has_mask = mask_b64.is_some();
         let state_clone = state.clone();
         let model_uid_clone = model_uid.clone();
@@ -442,4 +451,19 @@ pub async fn create_doc_analyze(
         Ok(res) => Json(res).into_response(),
         Err(e) => media_error_to_response(e, request_id.as_deref()),
     }
+}
+
+fn parse_lightning(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" | "t" | "y" => Some(true),
+        "false" | "0" | "no" | "off" | "f" | "n" => Some(false),
+        _ => None,
+    }
+}
+
+#[test]
+fn image_edits_distinguish_false_from_invalid_lightning() {
+    assert_eq!(parse_lightning("False"), Some(false));
+    assert_eq!(parse_lightning("1"), Some(true));
+    assert_eq!(parse_lightning("maybe"), None);
 }

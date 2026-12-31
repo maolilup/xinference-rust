@@ -41,7 +41,7 @@ pub enum HelloValidationError {
         origin: String,
         abi: String,
     },
-    #[error("xinference version mismatch: expected `4.2.0`, got `{actual:?}` (file={file:?})")]
+    #[error("xinference version mismatch: expected `4.2.0` or `4.3.0`, got `{actual:?}` (file={file:?})")]
     XinferenceVersionMismatch {
         actual: Option<String>,
         file: Option<String>,
@@ -152,7 +152,7 @@ pub fn validate_hello(
     }
 
     if exp.require_xinference_v420 {
-        if hello.xinference_version.as_deref() != Some("4.2.0") {
+        if !matches!(hello.xinference_version.as_deref(), Some("4.2.0" | "4.3.0")) {
             return Err(HelloValidationError::XinferenceVersionMismatch {
                 actual: hello.xinference_version.clone(),
                 file: hello.xinference_file.clone(),

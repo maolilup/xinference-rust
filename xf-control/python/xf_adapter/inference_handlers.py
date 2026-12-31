@@ -593,16 +593,21 @@ def dispatch_real_inference(
         img_arg: Any = pil_imgs[0] if len(pil_imgs) == 1 else pil_imgs
         mask_b64 = params.get("mask_base64")
         kwargs = dict(params.get("kwargs") or {})
+        negative_prompt = params.get("negative_prompt")
+        if method == "image_edits":
+            from .image_edits import edit_arguments
+
+            img_arg, negative_prompt = edit_arguments(pil_imgs, params, kwargs)
         with TorchCancelGuard(model, cancel_event), _media_progress(params, kwargs, cancel_event, emit_json) as progressor:
             kwargs["progressor"] = progressor
             if mask_b64:
                 mask_img = Image.open(io.BytesIO(base64.b64decode(mask_b64)))
                 return _resolve_awaitable(
                     model.inpainting(
-                        image=pil_imgs[0],
+                        image=img_arg if method == "image_edits" else pil_imgs[0],
                         mask_image=mask_img,
                         prompt=params.get("prompt"),
-                        negative_prompt=params.get("negative_prompt"),
+                        negative_prompt=negative_prompt,
                         n=int(params.get("n", 1)),
                         size=params.get("size"),
                         response_format=params.get("response_format", "url"),
@@ -613,7 +618,7 @@ def dispatch_real_inference(
                 model.image_to_image(
                     image=img_arg,
                     prompt=params.get("prompt"),
-                    negative_prompt=params.get("negative_prompt"),
+                    negative_prompt=negative_prompt,
                     n=int(params.get("n", 1)),
                     size=params.get("size"),
                     response_format=params.get("response_format", "url"),

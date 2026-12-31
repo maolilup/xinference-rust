@@ -95,7 +95,7 @@ pub fn enrich_abi_config_from_venv(abi_config: &mut AbiBaseConfig, fallback_venv
     }
 }
 
-/// Only explicitly named, ABI-matching bases with a complete v4.2.0 catalog.
+/// Only explicitly named, ABI-matching bases with a supported Python catalog.
 pub fn managed_bases(root: &Path, contract: &str) -> Vec<PathBuf> {
     ["3.12", "3.11", "3.10", "3.13"].into_iter().filter_map(|abi| {
         let path = root.join(format!("py{}", abi.replace('.', "")));
@@ -283,6 +283,20 @@ mod tests {
             fs::create_dir_all(&dist).unwrap();
             fs::write(dist.join("index.html"), b"<html></html>").unwrap();
         }
+    }
+
+    #[test]
+    fn managed_bases_accept_43_but_reject_mixed_installations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("py312");
+        make_mock_venv(&path, "3.12", true);
+        let site = venv_site_packages(&path);
+        let metadata = site.join("xinference-4.3.0.dist-info");
+        fs::create_dir_all(&metadata).unwrap();
+        fs::write(metadata.join("METADATA"), "Version: 4.3.0\n").unwrap();
+        assert_eq!(managed_bases(dir.path(), "4.2.0"), vec![path.clone()]);
+        fs::create_dir_all(site.join("xinference-4.2.0.dist-info")).unwrap();
+        assert!(managed_bases(dir.path(), "4.2.0").is_empty());
     }
 
     #[test]

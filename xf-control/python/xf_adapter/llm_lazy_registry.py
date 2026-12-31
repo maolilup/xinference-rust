@@ -209,6 +209,13 @@ def register_single_llm_engine_and_family(
     if not model_name or not model_engine:
         return False
 
+    # 4.3 owns metadata initialization, catalog priority and refresh locking.
+    # Replaying the 4.2 merge here would skip those rules.
+    from xinference import __version__
+
+    if __version__ != "4.2.0":
+        return False
+
     canonical_engine = _resolve_canonical_engine(model_engine)
     if canonical_engine is None:
         return False

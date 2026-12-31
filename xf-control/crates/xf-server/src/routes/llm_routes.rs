@@ -157,16 +157,16 @@ pub async fn create_chat_completion(
         return (StatusCode::NOT_IMPLEMENTED, Json(json!({ "detail": "logit_bias is not supported" }))).into_response();
     }
     let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let n = obj.get("n").and_then(|v| v.as_i64()).unwrap_or(1);
-    if n < 1 || (n > 1 && stream) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Invalid `n` parameter" }))).into_response();
-    }
-
     let (session, meta) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
         Ok(s) => s,
         Err(e) => return supervisor_error_to_response(e),
     };
 
+    let engine = meta.get("model_engine").and_then(Value::as_str).unwrap_or_default();
+    let tools = obj.get("tools").and_then(Value::as_array).is_some_and(|v| !v.is_empty());
+    if let Err(detail) = validate_chat_count(obj.get("n"), stream, tools, engine) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "detail": detail }))).into_response();
+    }
     let mut gen_cfg = serde_json::Map::new();
     for (k, v) in obj {
         if k != "model" && k != "messages" {
@@ -555,4 +555,38 @@ async fn handle_anthropic_count_tokens(
         }
         Err(e) => anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string(), &req_id),
     }
+}
+
+fn validate_chat_count(n: Option<&Value>, stream: bool, tools: bool, engine: &str) -> Result<(), &'static str> {
+    let Some(n) = n.filter(|v| !v.is_null()) else { return Ok(()) };
+    let n = n.as_i64().ok_or("n must be an integer")?;
+    if n < 1 {
+        return Err("n must be at least 1");
+    }
+    if n == 1 {
+        return Ok(());
+    }
+    if stream {
+        return Err("n > 1 is not supported with streaming");
+    }
+    if tools {
+        return Err("n > 1 is not supported with tools");
+    }
+    match engine.to_ascii_lowercase().as_str() {
+        "vllm" | "llama.cpp" | "llama_cpp" => Ok(()),
+        _ => Err("n > 1 is not supported by this model backend"),
+    }
+}
+
+#[test]
+fn chat_count_respects_engine_stream_and_tools() {
+    let n = json!(2);
+    for engine in ["llama.cpp", "llama_cpp", "vLLM"] {
+        assert!(validate_chat_count(Some(&n), false, false, engine).is_ok());
+        assert!(validate_chat_count(Some(&n), true, false, engine).is_err());
+        assert!(validate_chat_count(Some(&n), false, true, engine).is_err());
+    }
+    assert!(validate_chat_count(Some(&n), false, false, "Transformers").is_err());
+    assert!(validate_chat_count(Some(&json!(0)), false, false, "vLLM").is_err());
+    assert!(validate_chat_count(None, true, true, "Transformers").is_ok());
 }
