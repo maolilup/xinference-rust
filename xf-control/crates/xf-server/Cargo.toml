@@ -9,6 +9,11 @@ name = "xf-server"
 path = "src/main.rs"
 
 [dependencies]
+http-body = "1"
+opentelemetry = { version = "0.31", default-features = false, features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "0.31", default-features = false, features = ["trace", "metrics", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime", "experimental_metrics_periodicreader_with_async_runtime"] }
+opentelemetry-otlp = { version = "0.31", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-client", "grpc-tonic", "tls-webpki-roots"] }
+tonic = { version = "0.14", default-features = false, features = ["transport", "tls-webpki-roots", "tls-ring"] }
 anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true

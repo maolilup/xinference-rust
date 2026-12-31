@@ -318,6 +318,15 @@ impl SystemSettingsStore {
         self.current.lock().unwrap().apply_to_env_map(env);
     }
 
+    /// Immutable startup snapshot. Never serialize this unmasked value into API responses.
+    pub fn otel_runtime(&self) -> super::OtelOptions {
+        self.telemetry.lock().unwrap().runtime.clone()
+    }
+
+    pub fn mark_otel_initialized(&self) {
+        self.telemetry.lock().unwrap().initialized = true;
+    }
+
     pub fn observability_public(&self) -> Value {
         self.telemetry.lock().unwrap().public()
     }

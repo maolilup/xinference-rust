@@ -34,6 +34,7 @@ use xf_server::{
 
 mod embedded_adapter;
 mod embedded_frontend;
+mod telemetry;
 mod installed_layout;
 mod startup_console;
 mod startup_defaults;
@@ -371,7 +372,11 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
         bind_addr,
     });
 
-    let app = build_router(state).layer(axum::Extension(runtime_log.health()));
+    let export = telemetry::Export::start(&state.settings, &state.bind_addr);
+    let mut app = build_router(state).layer(axum::Extension(runtime_log.health()));
+    if let Some(export) = &export {
+        app = export.instrument(app);
+    }
     tracing::info!(
         target: RUNTIME_LOG_TARGET,
         "xf-server listening on http://{} (startup {} ms)",
@@ -410,6 +415,9 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
     let (served, cleaned) = tokio::join!(async { server.await }, cleanup);
     benchmarks.close().await;
     supervisor.shutdown_all().await;
+    if let Some(export) = export {
+        export.shutdown().await;
+    }
     cleaned?;
     served?;
     Ok(())

@@ -44,7 +44,7 @@ Python 检测 issue_ticket 的 reserve 参数，4.3 预留待握手名额，4.2 
 
 对照上游 api/routers/observability_settings.py、core/observability_settings_store.py。新增 GET、PUT /v1/cluster/observability_settings 和 POST /v1/cluster/observability_settings/reset，分别使用 settings:read 和 settings:write。按既有解析路径在 system-settings.json 的 observability.opentelemetry 下存储。系统设置和监控设置共用进程内写锁，重新读取文件后只替换负责的节，先写临时文件再更名。两者均为空且无其他节时才移除文件。密钥在 API 回显时掩码，回传星号保留旧值。落盘与上游一样包含真实值，必须保护状态目录。
 
-通过新建模型进程的环境映射传递配置，不在多线程网关修改全局环境。配置变更不追溯已有进程。Rust API 暂无 OTLP 导出器，启用后报告 restart_error，不能把保存成功等同于已经发送遥测。未测试远程收集器、托管重启或 OTLP 网络传输。
+通过新建模型进程的环境映射传递配置，不在多线程网关修改全局环境。配置变更不追溯已有进程。第二批当时仅实现配置；实际导出已在下节补齐。
 
 ### 定向验证记录
 
@@ -52,3 +52,30 @@ Python 检测 issue_ticket 的 reserve 参数，4.3 预留待握手名额，4.2 
 - xf-server 新增推理参数单测通过。Python test_reasoning_preflight.py 三项通过，覆盖协程、参数异常和缺失后端能力。
 - 隔离 4.3.0 官方 wheel，使用其实际 normalize_reasoning_controls 与模拟能力声明，验证 none、模板允许零值、普通零值拒绝、预算不得达到 max_tokens、正值启用思考和上下层冲突。官方 RealtimeRuntime 配合模拟音频模型签发首个会话后，第二次申请在握手前得到 capacity_exceeded。未加载模型或使用 GPU。
 - 最终 p4_oidc_benchmark_realtime_contracts 1/1（23.68 秒）。临时回环 HTTP 测试通过管理员读取、无效采样率 422、掩码回显、恢复启动基线以及普通和流式聊天在握手前返回 JSON 501。使用两个 4.2 模拟音频副本，主动推进游标使忙副本优先，第二个连接成功，第三个返回容量错误及关闭码 1013，首个会话仍完成 PCM16 收发。未验证真实麦克风、FunASR、vLLM 或真实推理质量。
+
+## 第三批 · Rust 网关实际导出 OTLP
+
+### 为什么需要独立的导出生命周期
+
+上游 7bba5e5d 的 xinference/api/restful_api.py 将 HTTP 跟踪挂在 API 服务，core/supervisor.py 负责节点采集，core/otel.py 定义协议、时间参数和仪表名称。单机 Rust 进程兼任两者。第二批已能落盘和传递环境变量，但只有设置并不会创建采集器。现在由服务启动读取不可变配置快照，启用时才创建两个独立的 SDK provider。关闭时不挂中间件、不采集硬件。运行中修改仍需重启 API，不会把新端点和旧密钥混用。
+
+采用 [OpenTelemetry Rust OTLP](https://docs.rs/opentelemetry-otlp/0.31.1/opentelemetry_otlp/) 的 protobuf 和 tonic 客户端，配合 [SDK 异步批处理](https://docs.rs/opentelemetry_sdk/0.31.0/opentelemetry_sdk/trace/span_processor_with_async_runtime/struct.BatchSpanProcessor.html) 和周期读取器。复用 Tokio 多线程运行时。批量队列、批次、采样率、周期及 trace/metric 超时使用既有配置。关停时先等 HTTP 排空，停止采集，再在阻塞线程并行关闭两个 provider，让 Tokio 网络任务有机会完成发送。
+
+- HTTP/protobuf 默认基于 otlp_base_endpoint 补 /v1/traces 和 /v1/metrics，也可分别覆盖完整 URL；gRPC 使用服务地址，由 tonic 生成标准 RPC 路径。两者支持 Bearer，HTTP 禁止重定向。初始化失败保留 API 可用并在配置中返回 restart_error。初始化成功不保证远端一直可用，仍应在接收方检查到达情况。
+- 参考 Axum MatchedPath 和 http_body::Body 的逐帧语义。在请求进入时开始服务端 span，转发响应帧、结束标志、大小提示和 trailers，完成或提前断开时结束计时。仅记录方法、模板路由、状态等低基数字段，不读取请求内容、请求头或完整 URL。请求指标为 http.server.request.duration 和 xinference.api.requests。
+- 复用 hardware_probe 的 sysinfo 与 NVML 快照，每轮只采集一次，在阻塞池执行。上报 xinference.worker 下 CPU 数与利用率、内存使用与总量、GPU 利用率和显存使用、总量、空闲，共八项。GPU 使用整卡读数，不能直接等同于单模型分配量。此处仅导出 traces 和 metrics，不包含日志。
+
+### 独立验收
+
+在 Windows 上对本分支 debug xf-server 运行 xf-control/python/tests/otel_collector_probe.py。依赖 grpcio 和 opentelemetry-proto 仅安装到临时目录。脚本要求 --binary、--venv 和 --protocol（http/protobuf 或 grpc），由临时服务和本机接收器各自分配独立端口，独立 XINFERENCE_HOME。实际解析 OTLP protobuf，检查服务名、鉴权、时间、路由和敏感内容哨兵。未调用 9997。
+
+| 单独运行的场景 | 接收端结论 |
+|---|---|
+| HTTP/protobuf 自定义 trace 路径与默认 metric 路径 | 3 类路由、10 项指标，Bearer 正确。批次周期 60 秒，提前正常停服仍收到关停请求自身的 span |
+| gRPC 两个标准 Export RPC | 同样收到 trace、10 项指标和正确的鉴权元数据 |
+| --mode off | 服务正常，接收器未收到数据 |
+| --mode invalid | 无效端点未阻止 API 就绪，配置显示错误和待重启，接收器无数据 |
+| --mode metrics-only | 采样率 0 时无 span，指标仍有 10 项 |
+| --gpu，HTTP/protobuf | 复用本机只读 Hy-MT2-1.8B GGUF Q4_K_M 与 llama.cpp 虚拟环境。只跑一次流式聊天，4,727 字节，含 content 和 [DONE]。收到加载、聊天、卸载模板路由。显存样本最低 1,828 MiB，最高 3,190 MiB。事后整卡占用 1,714 MiB，未看到相关推理计算进程 |
+
+未重复旧版模型注册、推理矩阵和全量测试。未实测外部 TLS 收集器、远端断网重试、长期高负载、托管重启或跨服务 trace 上下文传播。构建环境曾提示增量缓存无法硬链接，Cargo 回退复制后编译成功。没有替换主线安装。

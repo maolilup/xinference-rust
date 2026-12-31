@@ -5,20 +5,20 @@ use std::{collections::BTreeMap, path::Path};
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Options {
-    enable_otel: bool,
-    otlp_base_endpoint: String,
-    otlp_trace_endpoint: String,
-    otlp_metric_endpoint: String,
-    otlp_api_key: String,
-    otel_exporter_otlp_protocol: String,
-    otel_sampling_rate: f64,
-    otel_batch_export_schedule_delay: u32,
-    otel_max_queue_size: u32,
-    otel_max_export_batch_size: u32,
-    otel_metric_export_interval: u32,
-    otel_batch_export_timeout: u32,
-    otel_metric_export_timeout: u32,
+pub struct OtelOptions {
+    pub enable_otel: bool,
+    pub otlp_base_endpoint: String,
+    pub otlp_trace_endpoint: String,
+    pub otlp_metric_endpoint: String,
+    pub otlp_api_key: String,
+    pub otel_exporter_otlp_protocol: String,
+    pub otel_sampling_rate: f64,
+    pub otel_batch_export_schedule_delay: u32,
+    pub otel_max_queue_size: u32,
+    pub otel_max_export_batch_size: u32,
+    pub otel_metric_export_interval: u32,
+    pub otel_batch_export_timeout: u32,
+    pub otel_metric_export_timeout: u32,
 }
 
 fn invalid(msg: &str) -> SystemSettingsError {
@@ -29,7 +29,7 @@ fn env_key(key: &str) -> String {
     format!("XINFERENCE_{}", key.to_ascii_uppercase())
 }
 
-impl Options {
+impl OtelOptions {
     fn from_env() -> Self {
         let get = |k| {
             std::env::var(env_key(k))
@@ -122,23 +122,25 @@ impl Options {
 }
 
 pub(super) struct Telemetry {
-    startup: Options,
-    runtime: Options,
-    pub(super) current: Options,
+    startup: OtelOptions,
+    pub(super) runtime: OtelOptions,
+    pub(super) initialized: bool,
+    pub(super) current: OtelOptions,
 }
 
 impl Telemetry {
     pub(super) fn open(path: &Path) -> Self {
-        let startup = Options::from_env();
+        let startup = OtelOptions::from_env();
         let current = std::fs::read(path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .filter(|v| v["version"] == 1)
-            .and_then(|v| Options::parse(&v["observability"]["opentelemetry"]).ok())
+            .and_then(|v| OtelOptions::parse(&v["observability"]["opentelemetry"]).ok())
             .unwrap_or_else(|| startup.clone());
         Self {
             startup,
             runtime: current.clone(),
+            initialized: false,
             current,
         }
     }
@@ -157,11 +159,8 @@ impl Telemetry {
                 ))
             };
         }
-        // The Rust gateway has no OTLP exporter; do not claim successful initialization.
-        let error = self
-            .runtime
-            .enable_otel
-            .then_some("OpenTelemetry initialization failed. Rust API exporter unavailable.");
+        let error = (self.runtime.enable_otel && !self.initialized)
+            .then_some("OpenTelemetry initialization failed. Check collector endpoint and protocol.");
         let pending = self.runtime != self.current || error.is_some();
         json!({"opentelemetry":options,"runtime_enable_otel":self.runtime.enable_otel,
             "restart_required":pending,"restart_supported":false,"restart_error":error,
@@ -172,7 +171,7 @@ impl Telemetry {
         &self,
         body: Option<&Value>,
         doc: &mut Value,
-    ) -> Result<Options, SystemSettingsError> {
+    ) -> Result<OtelOptions, SystemSettingsError> {
         if let Some(body) = body {
             if body.as_object().is_none_or(|m| {
                 m.keys().any(|k| {
@@ -189,7 +188,7 @@ impl Telemetry {
             }) {
                 return Err(invalid("Invalid observability settings"));
             }
-            let mut next = Options::parse(&body["opentelemetry"])?;
+            let mut next = OtelOptions::parse(&body["opentelemetry"])?;
             if next.otlp_api_key.contains('*') {
                 next.otlp_api_key = self.current.otlp_api_key.clone();
             }
