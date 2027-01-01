@@ -66,6 +66,37 @@ class PlanCatalogTests(unittest.TestCase):
             self.assertFalse(self.eligible())
             file.unlink()
 
+    def test_custom_name_comes_from_content_not_filename(self):
+        for folder in (self.root / "llm", self.root / "v2" / "llm"):
+            folder.mkdir(parents=True, exist_ok=True)
+            card = folder / "different-filename.json"
+            card.write_text(json.dumps({"model_name": "unrelated"}), encoding="utf-8")
+            self.assertTrue(self.eligible())
+            card.write_text(json.dumps({"model_name": self.payload["model_name"]}),
+                            encoding="utf-8")
+            self.assertFalse(self.eligible())
+            card.unlink()
+
+    def test_migrated_filename_takes_precedence(self):
+        legacy = self.root / "llm"
+        current = self.root / "v2" / "llm"
+        legacy.mkdir()
+        current.mkdir(parents=True)
+        (legacy / "same.json").write_text(json.dumps(self.payload), encoding="utf-8")
+        (current / "same.json").write_text('{"model_name":"other"}', encoding="utf-8")
+        self.assertTrue(self.eligible())
+
+    def test_unreadable_or_ambiguous_custom_card_falls_back(self):
+        folder = self.root / "v2" / "llm"
+        folder.mkdir(parents=True)
+        card = folder / "broken.json"
+        for content in (b"{", b"[]", b'{"model_name": 1}', b'{"model_name": " "}', b"\xff"):
+            with self.subTest(content=content):
+                card.write_bytes(content)
+                self.assertFalse(self.eligible())
+        with patch.object(Path, "read_text", side_effect=PermissionError):
+            self.assertFalse(self.eligible())
+
     def test_unknown_other_engine_and_legacy(self):
         with patch.object(xinference, "__version__", "4.2.0"):
             self.assertFalse(self.eligible())

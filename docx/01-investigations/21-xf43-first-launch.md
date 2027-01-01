@@ -25,7 +25,7 @@
 
 新模块 llm_plan_catalog 使用官方 load_model_catalog、read_github_catalog 读取候选全集。若所有同名候选经官方 filter_virtualenv_packages_by_markers 过滤都只剩该引擎默认占位符，或本就采用默认，最终安装计划与目录优先级无关。此时直接复用原有默认分支，保留额外依赖、索引选择、约束、ABI 排除、CUDA 及安装后设备验证。没有缓存跨请求结果，也不改变实际加载的注册和校验。
 
-只适用于 4.3.0 LLM。存在自定义目录条目、引擎钩子、不同的包或源、目录不可读或未知模型时走原解析。代价是每次要读取目录，以及无关自定义模型也会触发保守回退。回退只需恢复无条件调用 _resolve_model_family。没有修改上游源码或已安装的二进制。
+只适用于 4.3.0 LLM。存在同名自定义模型、无法判定名称的条目、引擎钩子、不同的包或源、目录不可读或未知模型时走原解析。代价是每次要读取目录及自定义卡片。回退只需恢复无条件调用 _resolve_model_family。没有修改上游源码或已安装的二进制。
 
 ## 验证
 
@@ -39,3 +39,24 @@ test_llm_plan_catalog 五项通过。覆盖用户追加包、保护 ABI、条件
 | MT2 内置卡 | 59.684 s | 0.255 s |
 
 两者的安装规格均为 xllamacpp>=0.2.6，排除 torch 和 torchvision，附加约束为空，参数均为 --index-strategy first-index --torch-backend cu130。脚本逐项比较四组返回值通过，检查优化进程未载入 torch、anthropic 或 xinference.model.llm。未执行安装、模型加载、GPU 或端到端计时，不推算首次就绪秒数。
+
+## 自定义模型冲突与跨引擎回归
+
+最初只要自定义目录非空就回退，导入一个 HF 模型也会影响其他模型首次启动。对照 4.2 和 4.3 的 model/llm/llm_family.py::match_llm、4.3 的 model/custom.py::migrate_from_v1_to_v2 和 model/llm/__init__.py::register_custom_model。按卡片内部 model_name 精确比较，不依赖文件名或扩展名。v2 已有同文件名时忽略旧目录对应项，旧目录其余文件仍检查。这里只读取，不执行迁移或修改目录。无法解析名称、读取失败或不是普通文件时回退。其他模型不会因一张名称明确且无关的自定义卡而失去优化。
+
+按 pathlib.Path.iterdir 和 read_text 的文件操作语义，允许目录不存在，枚举后文件消失或读失败时交回上游。未新增常驻缓存，防止编辑模型卡后使用过期结果。参考 [Python pathlib](https://docs.python.org/3.12/library/pathlib.html)。
+
+定向执行 test_llm_plan_catalog 的 custom 与 migrated 用例，4/4 通过，含 v1、v2 的异名与同名、文件名与内部名称不一致、迁移遮盖、损坏 JSON、非法名称、读取失败与注册钩子。
+
+test_llm_plan_parity 使用 XF_V430_PYTHON 指定独立 4.3 解释器。离线临时目录放入一张带固定依赖的自定义卡，完整注册一次后复用不变的注册表，替换重复注册调用。每组先确认上游实际匹配家族，随后强制完整解析并与正常策略比较安装包、排除项、约束、源参数四组有序清单，同时断言是否回退。共 12/12 一致，耗时 93.648 秒。
+
+| 引擎 | 走默认依赖 | 走完整解析 |
+|---|---|---|
+| Transformers | Qwen2.5 0.5B 的 PyTorch、AWQ Int4、GPTQ Int8 | Hy-MT2 PyTorch、自定义模型固定 example-addon==1.2 |
+| llama.cpp | Qwen2.5 Q4_K_M、Llama 3.1 Q5_K_M | — |
+| MLX | Llama 3.1 4bit | — |
+| SGLang | Qwen3 FP8 | — |
+| TRT-LLM | Qwen3 PyTorch | — |
+| vLLM | — | Qwen3 FP8、Llama 3.1 AWQ Int4 |
+
+覆盖 6 种引擎的依赖计划，不代表 Windows 能执行这些推理引擎。未下载权重、安装模型依赖、访问生产服务或执行 GPU 测试。

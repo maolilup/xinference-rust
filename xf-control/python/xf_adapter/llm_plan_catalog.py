@@ -1,5 +1,6 @@
 """Prove an LLM plan is engine-only without importing inference backends."""
 
+import json
 from pathlib import Path
 
 
@@ -35,6 +36,27 @@ def _candidates(root, bundled):
     yield from github
 
 
+def _custom_conflict(root, name):
+    """Match upstream v1 migration precedence and v2 registration by content."""
+    current = root / "v2" / "llm"
+    for folder in (current, root / "llm"):
+        try:
+            entries = list(folder.iterdir())
+        except FileNotFoundError:
+            continue
+        for entry in entries:
+            # Upstream skips v1 files already migrated under the same filename.
+            if folder != current and (current / entry.name).exists():
+                continue
+            if entry.is_symlink() or not entry.is_file():
+                return True
+            record = json.loads(entry.read_text(encoding="utf-8"))
+            registered = record.get("model_name") if isinstance(record, dict) else None
+            if not isinstance(registered, str) or not registered.strip() or registered == name:
+                return True
+    return False
+
+
 def can_use_engine_defaults(payload, cuda_version, filter_markers):
     """Only for dependency planning. Loading still validates the actual model."""
     engine = payload.get("model_engine")
@@ -53,10 +75,8 @@ def can_use_engine_defaults(payload, cuda_version, filter_markers):
     root = Path(XINFERENCE_MODEL_DIR)
     bundled = Path(xinference.__file__).parent / "model" / "llm" / "models"
     try:
-        # Keep custom migration and registration on the upstream path.
-        for folder in (root / "llm", root / "v2" / "llm"):
-            if folder.is_dir() and any(folder.iterdir()):
-                return False
+        if _custom_conflict(root, name):
+            return False
         found = False
         for record in _candidates(root, bundled):
             if record["model_name"] != name:
@@ -65,5 +85,5 @@ def can_use_engine_defaults(payload, cuda_version, filter_markers):
             if not _uses_default(record["virtualenv"], engine, cuda_version, filter_markers):
                 return False
         return found
-    except (OSError, ValueError, KeyError, TypeError, ImportError):
+    except (OSError, ValueError, KeyError, TypeError, ImportError, RecursionError):
         return False
