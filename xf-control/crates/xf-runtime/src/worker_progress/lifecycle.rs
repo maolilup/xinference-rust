@@ -65,6 +65,19 @@ pub(crate) fn loaded(
         create_ms = timing(&meta["create_ms"]),
         model_load_ms = timing(&meta["model_load_ms"]),
         post_load_ms = timing(&detail["post_load_ms"]),
+        bootstrap_cpu_ms = timing(&detail["bootstrap_cpu_ms"]),
+        bootstrap_read_ops = detail["bootstrap_read_ops"].as_u64(),
+        bootstrap_read_bytes = detail["bootstrap_read_bytes"].as_u64(),
+        llm_import_cpu_ms = timing(&detail["llm_import_cpu_ms"]),
+        llm_import_read_ops = detail["llm_import_read_ops"].as_u64(),
+        llm_import_read_bytes = detail["llm_import_read_bytes"].as_u64(),
+        torch_loaded = detail["torch_loaded"].as_bool(),
+        openai_loaded = detail["openai_loaded"].as_bool(),
+        torch_import_ms = timing(&detail["torch_import_ms"]),
+        openai_import_ms = timing(&detail["openai_import_ms"]),
+        gguf_cache_hit = detail["gguf_cache_hit"].as_bool(),
+        gpu_estimate_ok = detail["gpu_estimate_ok"].as_bool(),
+        gpu_estimate_ms = timing(&detail["gpu_estimate_ms"]),
         "Model load timing");
 }
 

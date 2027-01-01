@@ -172,14 +172,21 @@ def _install_lazy_model_pkg_shim() -> None:
 class _StageTimer:
     """Monotonic splits. Diagnostics travel only in the worker reply."""
 
-    def __init__(self):
+    def __init__(self, *, measure_imports=False):
         self.values = {}
+        self._snapshot = None
+        if measure_imports:
+            from .import_metrics import snapshot
+            self._snapshot = snapshot()
         self._last = time.perf_counter()
 
     def mark(self, stage: str) -> None:
         now = time.perf_counter()
         self.values[stage] = round((now - self._last) * 1000, 3)
         self._last = now
+        if self._snapshot and stage in ("bootstrap_ms", "llm_import_ms"):
+            from .import_metrics import record
+            self._snapshot = record(self.values, stage[:-3], self._snapshot)
 
 
 def _ensure_builtin_registered(
@@ -415,14 +422,17 @@ class ModelEngineHost:
             if self._quarantined:
                 raise RuntimeError("Adapter is currently unloading")
             t0 = time.perf_counter()
-            timer = _StageTimer()
-            _ensure_builtin_registered(
-                params["model_type"],
-                model_name=params.get("model_name"),
-                model_engine=params.get("model_engine"),
-                model_worker=True, timer=timer,
-            )
-            timer.mark("registry_finish_ms")
+            from .import_metrics import observe_sdk
+            llm = params["model_type"] == "LLM"
+            timer = _StageTimer(measure_imports=llm)
+            with observe_sdk(timer.values) if llm else contextlib.nullcontext():
+                _ensure_builtin_registered(
+                    params["model_type"],
+                    model_name=params.get("model_name"),
+                    model_engine=params.get("model_engine"),
+                    model_worker=True, timer=timer,
+                )
+                timer.mark("registry_finish_ms")
             t1 = time.perf_counter()
             progress_context = contextlib.nullcontext()
             if emit_progress is not None and cancel_event is not None:
@@ -443,7 +453,14 @@ class ModelEngineHost:
                     os.name == "nt" and params["model_type"] in ("embedding", "rerank", "LLM")
                     and params.get("model_format") != "ggufv2"
                 )
-                with _windows_checkpoint_links(model) if needs_checkpoint_reader else contextlib.nullcontext():
+                placement = contextlib.nullcontext()
+                if (timer.values.get("registration") == "single_engine"
+                        and params.get("model_format") == "ggufv2"
+                        and str(params.get("model_engine")).lower() == "llama.cpp"):
+                    from .gguf_estimate_cache import measure_placement
+                    placement = measure_placement(timer.values)
+                reader = _windows_checkpoint_links(model) if needs_checkpoint_reader else contextlib.nullcontext()
+                with reader, placement:
                     model.load()
                 t3 = time.perf_counter()
 

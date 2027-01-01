@@ -179,3 +179,23 @@ Release 构建 efca6ca6aaa014d9ad0c8736804973c3e2d49c6b，SHA256 为 3D867C9DA65
 ### P1 首轮 38.107 秒仍未复现
 
 2importnormal 的导入跟踪显示，xinference.model.llm.__init__:22 经 model/utils.py:50 引入 torch，torch 累计 4.558 秒，openai 累计 1.655 秒，整个 llm 包 6.727 秒。4.3 types.py:479 仍依赖 OpenAI 类型。2importempty 用空 pycache_prefix 配合 -B，LLM 包 7.883 秒，torch 5.303 秒、openai 1.889 秒。子导入已包含在父项内。空字节码目录不能模拟冷磁盘，也不足以解释 38 秒。线上那次没有逐包 CPU、硬缺页或文件等待记录，无法判定额外约 31 秒的去向。建议下次自然冷启动时按阶段保留进程 CPU、墙钟、I/O 及 torch/openai 子导入耗时，再针对慢段采样。没有清理系统缓存或变更安全扫描策略。
+
+## 2027-01-01 四项优化的定向验收
+
+取 7c04175a 的 xf_adapter 作为基线，新旧均用独立进程、独立测试 HOME、同卡 RTX 4060、原 4.3 ABI 与两个模型各自的既有虚拟环境、Q4_K_M 本地文件和上述历史参数。测量 ModelEngineHost.load_model() 墙钟，不含网关、虚拟环境准备、HELLO 和进程退出。使用非流式 model.chat() 翻译 Hello world，所有列入比较的请求均得到「你好，世界。」并完成 unload_model。测试没有访问 9997。设计与失效条件见 [启动优化决策](../02-decisions/xf43-llama-worker.md)。
+
+| 原始记录目录 | Worker 加载 s | 注册 s | LLM 导入 s | model.load s | 翻译 s |
+|---|---:|---:|---:|---:|---:|
+| 2basepaired | 24.218 | 12.153 | 7.167 | 12.056 | 0.210 |
+| 2cachemiss | 16.855 | 5.200 | 0.710 | 11.646 | 0.236 |
+| 2cachehit | 9.068 | 5.479 | 0.601 | 3.580 | 0.196 |
+| 3basewarm | 16.231 | 12.591 | 7.203 | 3.631 | 0.171 |
+| 3optfinal | 10.273 | 6.384 | 0.646 | 3.880 | 0.162 |
+
+原始记录在 audit/.mt-p1-ab-7c04175a 各子目录的 log、err。MT2 最后一组按新未命中、旧版、新命中顺序；MT3 按旧版、新版顺序。每项单样本，存在明显系统波动，不能视作服务启动 SLA。更早的基线 2base、2basewarm 分别用时 68.94、42.56 秒，3base 为 36.61 秒。旧版曾再次出现 LLM 导入 39.234 秒，原有计时无法分离当次等待和 CPU。本轮没有据此推断磁盘或实时扫描是根因。
+
+新版本两个模型均在加载和首次 chat 后确认 torch、openai 未加载。实际需要 SDK 时，定向验证了上游 CreateCompletion、CreateChatCompletion、torch 版本与设备函数，llama.cpp 的 8 个规格与完整注册一致。热态 MT2 记录的 llm_import_ms 为 600.913，llm_import_cpu_ms 为 546.875，read_ops 为 294，read_bytes 为 2731210。新日志增加两阶段 CPU、读操作与读字节，SDK 状态与执行耗时，gguf_cache_hit、gpu_estimate_ok、gpu_estimate_ms。缺少对应阶段时不编造数值。
+
+MT2 静态缓存约 12 KiB，动态估算首次 7686.740 ms，命中 75.398 ms。使用真实 MT2 文件与原估算器，另传入模拟可用显存和上下文组合（6000 MiB / 4096 与 2800 MiB / 8192），原版与命中缓存的完整 MemoryEstimate 对象均相等，层数从 33 变为 9。MT3 环境缺 gguf，原估算异常由 4.3 捕获，gpu_estimate_ok=false，仍可加载和推理。未将其算为缓存命中。
+
+中间修正了 AST 变量名读取和引入读取器指纹后缓存写入前身份比较不一致的问题。最终用新的缓存键重测 MT2，强制断言首次未命中、再次命中、两次均继续估算。8 项 Python 定向测试、Rust 旧 worker 与私有字段测试通过，另通过上述 llama.cpp 上游注册对照。Rust 增量编译硬链接失败后自动复制。没有运行全量、HTTP 端到端或更换 9997 的安装文件。

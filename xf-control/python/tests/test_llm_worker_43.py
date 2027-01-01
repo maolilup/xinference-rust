@@ -44,9 +44,17 @@ def compare(engine, home):
     if engine == "llama.cpp":
         assert "xinference.model.llm.transformers.core" not in sys.modules
         assert "transformers" not in sys.modules
+        assert "torch" not in sys.modules
+        assert "openai" not in sys.modules
     from xinference.types import CreateChatCompletion, CreateCompletion
     assert "messages" in CreateChatCompletion.__fields__
     assert "prompt" in CreateCompletion.__fields__
+    if engine == "llama.cpp":
+        assert "openai" in sys.modules
+        from xinference.model import utils
+        assert utils.torch.__version__ == sys.modules["torch"].__version__
+        from xinference.device_utils import is_device_available
+        assert utils.is_device_available("cpu") == is_device_available("cpu")
 
     def snapshot():
         family = llm.match_llm("qwen3", download_hub="huggingface")

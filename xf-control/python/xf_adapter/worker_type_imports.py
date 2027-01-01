@@ -7,23 +7,28 @@ import sys
 from importlib.machinery import PathFinder, SourceFileLoader
 
 
+def worker_builtins():
+    normal_import = builtins.__import__
+
+    def import_during_type_setup(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "anthropic.types" and level == 0:
+            raise ImportError("Optional Anthropic API types are deferred in model workers")
+        return normal_import(name, globals, locals, fromlist, level)
+
+    scoped = vars(builtins).copy()
+    scoped["__import__"] = import_during_type_setup
+    return scoped
+
+
 class _WorkerTypesLoader(SourceFileLoader):
     def exec_module(self, module):
-        normal_import = builtins.__import__
-
-        def import_during_type_setup(name, globals=None, locals=None, fromlist=(), level=0):
-            if name == "anthropic.types" and level == 0:
-                raise ImportError("Optional Anthropic API types are deferred in model workers")
-            return normal_import(name, globals, locals, fromlist, level)
-
-        scoped = vars(builtins).copy()
-        scoped["__import__"] = import_during_type_setup
+        scoped = worker_builtins()
         module.__dict__["__builtins__"] = scoped
         try:
             super().exec_module(module)
         finally:
             # Functions defined by the module retain a reference to this dictionary.
-            scoped["__import__"] = normal_import
+            scoped["__import__"] = builtins.__import__
 
 
 class _WorkerTypesFinder:

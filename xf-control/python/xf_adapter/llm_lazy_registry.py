@@ -194,7 +194,12 @@ def _register_worker_43(
     from .worker_type_imports import install_worker_types_finder
 
     install_worker_types_finder()
-    llm = importlib.import_module("xinference.model.llm")
+    if canonical_engine == "llama.cpp":
+        from .llama_imports import llama_imports
+        with llama_imports():
+            llm = importlib.import_module("xinference.model.llm")
+    else:
+        llm = importlib.import_module("xinference.model.llm")
     if mark:
         mark("llm_import_ms")
     if llm.SUPPORTED_ENGINES or not callable(getattr(llm, "_ensure_model_metadata", None)):
