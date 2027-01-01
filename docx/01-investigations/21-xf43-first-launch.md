@@ -80,3 +80,38 @@ Release 构建 efca6ca6aaa014d9ad0c8736804973c3e2d49c6b，SHA256 为 3D867C9DA65
 两轮 chat/completions 对 Hello world. 均返回“你好，世界。”。首轮产生 venv_provisioner 日志，第二轮无此阶段。副本 PID 从 29416 变为 6488，实际使用同一个测试目录的 3.12.5 解释器，xllamacpp.pyd 路径、修改时间及文件大小（142816768 字节）一致。第二次耗时主要在 model_load，该日志没有进一步划分注册、导入、权重映射和设备加载，不能认定某一项为原因。两轮卸载均超过原定严格小于 2 秒指标，进程清理成功。样本各一次，不据此宣称稳定加速。不可将以前现场的环境进程计时与本次 HTTP 时间直接换算固定加速比例。
 
 本机原始记录见 audit/.mt3-efca6ca6-bug3ktyc/night-53361.json 和 night-53361.log。测试服务正常退出，退出码 0。
+
+## MT3 二次启动波动的分段核查
+
+### 旧记录可以确定什么
+
+复核 night-53361.log 与同名 JSON。首轮 HTTP 启动 39.797 秒，model_load 25.254 秒。第二轮 HTTP 启动 63.328 秒，进入 model_load 之前和结束后合计仅 1.768 秒，model_load 本身 61.560 秒。后一段增加了 36.306 秒。模型进程重新创建，复用了 Python 环境，没有再次安装。旧日志不包含该段内部时间。Python 在 model_engine.py 返回 register_ms、create_ms、model_load_ms，但旧测试没有保存这些字段。不能用后来的分段比例推算历史内部耗时。
+
+以 adapter succeeded 到 exit 的日志差值近似进程退出尾段。首次 1.134 秒，二次 1.576 秒。HTTP 卸载总共多 1.406 秒，退出尾段只解释约 0.442 秒，剩余约 0.964 秒在其他环节。exit 到 Model terminated 仅约 11 和 8 毫秒，均为正常退出码。首次握手 0.365 秒，第二次 0.680 秒。多个环节同时变慢，上次没有同步 CPU、磁盘及调度采样。事后查该时间段未见指定的 Windows 供电切换或限频事件，不足以排除系统负载影响。
+
+### 分段方法与探针对结果的影响
+
+在独立测试目录中复制 xf_adapter，用 --adapter-dir 指向临时副本。未改业务源码、运行中的服务或正式模型目录。沿用 efca6ca6 Release、相同 GGUF、上下文与 GPU 0，使用新虚拟环境、测试权重和本地 wheel。参考 [Python time](https://docs.python.org/3/library/time.html)、[gc.callbacks](https://docs.python.org/3/library/gc.html#gc.callbacks) 和 [atexit](https://docs.python.org/3/library/atexit.html)，在 Windows 同机用 perf_counter_ns 跨进程对时，process_time_ns 只在同一进程相减。导入只记录目标模块首次调用。参考上游 4.3 model/llm/__init__.py 的 _install、_ensure_model_metadata 和遍历全部家族构建引擎与版本表的调用顺序。检查本项目 replica_supervisor.rs 的 terminate_model，卸载命令完成后还有会话关闭和整树退出。
+
+初版 64941 探针对缓存的 transformers 导入也写文件，记录 52362 次，明显干扰注册，剔除首轮。修正为只记录首次导入，该组第二轮启动 25.922 秒，卸载 1.969 秒。另用 60053 两轮都使用相同的低频探针，增加元数据与 GC 边界。以下只比较 60053 的配对结果。独立测试目录 audit/.mt3-trace-dbamqskk 下的 phases.jsonl 按行记录系统纳秒、单调时钟纳秒、进程 CPU 纳秒、PID、事件名，另有 cpu.txt、night-60053.json 和 night-60053.log。
+
+| 秒 | 首次 | 二次 |
+|---|---:|---:|
+| HTTP 启动总计 | 40.172 | 27.703 |
+| 请求至进入加载函数，含环境与握手 | 14.259 | 1.038 |
+| Xinference 初始化与适配 | 2.990 | 2.924 |
+| LLM 模块导入 | 8.235 | 8.410 |
+| 引擎注册至开始元数据初始化 | 3.541 | 4.076 |
+| 元数据初始化 | 0.922 | 1.003 |
+| 后续引擎和版本表构建等 | 6.086 | 6.542 |
+| 创建实例及加载上下文 | 0.006 | 0.005 |
+| 实际 model.load() 含原生引擎与权重 | 4.138 | 3.708 |
+| 翻译 | 0.188 | 0.204 |
+| HTTP 卸载 | 1.954 | 1.922 |
+| 其中显式 gc.collect() | 0.963 | 0.931 |
+| 其中 Torch CUDA 清理 | 0.003 | 0.003 |
+| 其中 atexit 探针到 HTTP 返回 | 0.965 | 0.976 |
+
+第二轮初始化、导入、注册合计约 22.96 秒，其中进程 CPU 时间约 22.00 秒。上游 LLM 包导入包含 torch 4.22 秒、OpenAI 1.40 秒、Anthropic 2.30 秒。注册的引擎导入包含 Transformers 3.36 秒。均为嵌套时间，不应重复求和。环境复用不复用进程内的模块和注册表。第二轮实际 model.load() 比首轮更快。两轮排空到释放模型引用都小于 1 毫秒；显式 GC 包含可能的原生对象析构，无法把整段都归因给 Python 扫描。atexit 后包含解释器后续清理、系统回收及 Rust 确认，不等价于 Job 轮询。两轮模型正确翻译，退出后无残留副本，服务正常退出。
+
+结论是正常加载以重复导入和全量注册为主，正常卸载以显式回收和进程退出为主。没有复现历史 63 秒，不认定某个组件或 CPU 降频是历史异常的唯一原因。建议保留阶段日志用于下一次异常关联，在实验证明前不要删除 gc.collect()、依赖校验或整树退出确认。
