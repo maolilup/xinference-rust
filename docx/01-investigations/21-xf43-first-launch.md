@@ -115,3 +115,32 @@ Release 构建 efca6ca6aaa014d9ad0c8736804973c3e2d49c6b，SHA256 为 3D867C9DA65
 第二轮初始化、导入、注册合计约 22.96 秒，其中进程 CPU 时间约 22.00 秒。上游 LLM 包导入包含 torch 4.22 秒、OpenAI 1.40 秒、Anthropic 2.30 秒。注册的引擎导入包含 Transformers 3.36 秒。均为嵌套时间，不应重复求和。环境复用不复用进程内的模块和注册表。第二轮实际 model.load() 比首轮更快。两轮排空到释放模型引用都小于 1 毫秒；显式 GC 包含可能的原生对象析构，无法把整段都归因给 Python 扫描。atexit 后包含解释器后续清理、系统回收及 Rust 确认，不等价于 Job 轮询。两轮模型正确翻译，退出后无残留副本，服务正常退出。
 
 结论是正常加载以重复导入和全量注册为主，正常卸载以显式回收和进程退出为主。没有复现历史 63 秒，不认定某个组件或 CPU 降频是历史异常的唯一原因。建议保留阶段日志用于下一次异常关联，在实验证明前不要删除 gc.collect()、依赖校验或整树退出确认。
+
+## 4.3 单引擎注册与 SDK 导入优化
+
+**历史异常标为偶发，未复现，根因未确认。** 早前 63.328 秒启动及 3.453 秒卸载的样本继续保留。本次优化针对已经复现的常规耗时，不能证明偶发异常消失。
+
+### 路径与边界
+
+对照 4.2.0 的 model/llm/__init__.py 与 4.3.0 的 _install、_ensure_model_metadata、generate_engine_config_by_model_family 以及 llm_family.py 的 check_engine_by_spec_parameters_with_virtual_env。4.3.0 仍执行官方 _ensure_model_metadata(refresh=True)，让原锁、GitHub 完整与单卡覆盖、内置来源标记、自定义注册、模板和父家族信息继续生效。仅实际 LLM 加载进程明确传入 model_worker=True，按上游顺序导入指定引擎的类，使用官方函数生成目标家族的引擎表及版本表。保留空的家族引擎条目，以便上游继续判定仅在子环境可安装的引擎。这里没有减少元数据覆盖范围。未知引擎、钩子、已有引擎表或目标不存在时交给完整注册；4.3 下载和环境规划不主动选择该路径。
+
+4.3 的 xinference.types 对可选 anthropic.types 提供 ImportError 分支。复用 4.2 已有的模块局部导入控制，只在类型模块初始化期间使用，保留 SDK 后续按需导入能力。参考 [CPython importlib 加载器](https://docs.python.org/3/library/importlib.html#importlib.abc.Loader.exec_module)。llama.cpp 不再顺带注册 Transformers 引擎，真正选择 Transformers 仍正常加载。_compat.py 和 types.py 使用 OpenAI 类型构造 Pydantic 请求模型，保留其必需导入和校验。没有替换全局导入函数、禁用垃圾回收、删减设备验证或改变退出机制。
+
+### 定向验证
+
+- test_llm_worker_43 在独立子进程中设置完整 GitHub 目录，修改 qwen3 上下文并保留 Hy-MT2 内置卡。比较所选家族、引擎候选与版本表，确认变更卡和内置卡的信任标记、钩子回退以及 OpenAI 请求字段。4.3 底座未安装 xllamacpp 时两条路径均无可用 llama.cpp 规格，Transformers 20 条一致。另在已装 CUDA wheel 的模型环境验证 llama.cpp 8 条规格一致。WorkerTypesImportTests 验证导入控制的作用域和恢复，1/1 通过。
+- 复用前次的 Rust Release efca6ca6，--adapter-dir 显式指向本次 Python 源码的隔离计时副本。测试环境复制自上次 60053 实测的 3.12.5 环境，使用独立目录和端口 50808，未接触生产服务。验证的是本次适配器代码，旧程序内嵌资源没有更新。证据在本机 audit/.mt3-trace-7hcigmc_ 的 phases.jsonl、night-50808.json、night-50808.log。
+- MT3-7B Q4_K_M、8192 上下文、GPU 0。无安装，整卡显存 1930 → 7331 MiB。OpenAI 聊天 203 ms 正确翻译 Hello world.；Anthropic /v1/messages 普通与 SSE 均 200，普通文本非空，流式有 content_block_delta 和 message_stop。卸载后 1243 MiB，无残留副本，服务退出码 0。
+
+| 复用环境，单位秒 | 旧版 60053 第二轮 | 优化版 50808 |
+|---|---:|---:|
+| HTTP 启动 | 27.703 | 18.078 |
+| 请求到进入加载 | 1.038 | 4.060 |
+| Xinference 初始化 | 2.924 | 3.044 |
+| LLM 模块导入 | 8.410 | 6.015 |
+| 引擎注册与元数据处理 | 11.621 | 1.140 |
+| 其中元数据初始化 | 1.003 | 1.026 |
+| 原生 model.load | 3.708 | 3.808 |
+| HTTP 卸载 | 1.922 | 1.687 |
+
+优化后未观察到 anthropic 或 transformers 的首次导入，OpenAI 导入 1.333 秒。新旧均为单次复用环境样本，启动前置耗时不同，仅作阶段定位，不承诺稳定提速比例。未重复全新环境规划、全模态测试，未验证其余四个引擎的实模。回退时撤销 4.3 模型加载调用的 model_worker=True 即可。

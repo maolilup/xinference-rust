@@ -173,12 +173,14 @@ def _ensure_builtin_registered(
     model_type: str,
     model_name: str | None = None,
     model_engine: str | None = None,
+    *,
+    model_worker: bool = False,
 ) -> None:
     _install_lazy_model_pkg_shim()
     if model_type == "LLM":
         from .llm_lazy_registry import register_single_llm_engine_and_family
 
-        if register_single_llm_engine_and_family(model_name, model_engine):
+        if register_single_llm_engine_and_family(model_name, model_engine, model_worker=model_worker):
             from xinference.model.llm.cache_manager import LLMCacheManager  # type: ignore
 
             _wrap_cache_method_two_tier(LLMCacheManager)
@@ -391,6 +393,7 @@ class ModelEngineHost:
                 params["model_type"],
                 model_name=params.get("model_name"),
                 model_engine=params.get("model_engine"),
+                model_worker=True,
             )
             t1 = time.perf_counter()
             progress_context = contextlib.nullcontext()

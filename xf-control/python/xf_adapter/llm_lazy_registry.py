@@ -1,9 +1,7 @@
 """Targeted single-engine, single-family LLM registration for worker subprocesses.
 
-Mirrors upstream `xinference/model/llm/__init__.py#_install()` semantics (including
-`has_downloaded_models()` timestamp-based merging with vetted built-in tie-breaking and
-custom model registration) without importing all 6 heavy LLM engines or parsing ~250+
-unrelated model JSON files on every model launch.
+4.3 keeps the upstream metadata loader and builds the requested engine table.
+4.2 filters the catalog before merging timestamped entries and custom models.
 """
 
 from __future__ import annotations
@@ -189,12 +187,52 @@ def _load_matching_downloaded_families(
     )
 
 
+def _register_worker_43(model_name: str, canonical_engine: str) -> bool:
+    """A single-model adapter owns this registry; never use it for discovery."""
+    from .worker_type_imports import install_worker_types_finder
+
+    install_worker_types_finder()
+    llm = importlib.import_module("xinference.model.llm")
+    if llm.SUPPORTED_ENGINES or not callable(getattr(llm, "_ensure_model_metadata", None)):
+        return False
+
+    module, names, attr = _LLM_ENGINE_SPECS[canonical_engine]
+    engine = importlib.import_module(module)
+    classes = getattr(llm, attr)
+    llm.extend_classes_once(classes, [getattr(engine, name) for name in names])
+    llm.SUPPORTED_ENGINES[canonical_engine] = classes
+
+    # 4.3 owns the refresh lock, trust flags, catalog precedence, custom
+    # registration, inherited templates and auxiliary model metadata.
+    llm._ensure_model_metadata(refresh=True)
+    families = [*llm.BUILTIN_LLM_FAMILIES, *llm.get_user_defined_llm_families()]
+    engines = {}
+    versions = {}
+    for family in families:
+        if family.model_name == model_name:
+            llm.generate_engine_config_by_model_family(family, engines)
+            versions.update(llm.generate_llm_version_info(family))
+    if model_name not in engines:
+        # Restore a pristine engine table for upstream registration order.
+        llm.SUPPORTED_ENGINES.pop(canonical_engine, None)
+        return False
+
+    # Keep an empty per-family entry: upstream virtualenv resolution needs
+    # that key even for engines that are only installable in the child.
+    llm.LLM_ENGINES.clear()
+    llm.LLM_ENGINES.update(engines)
+    llm.LLM_VERSION_INFOS.clear()
+    llm.LLM_VERSION_INFOS.update(versions)
+    return True
+
+
 def register_single_llm_engine_and_family(
-    model_name: Optional[str], model_engine: Optional[str]
+    model_name: Optional[str], model_engine: Optional[str], *, model_worker: bool = False
 ) -> bool:
     """Register ONLY the requested LLM engine and target `model_name` family.
 
-    Exact merge parity with upstream `xinference.model.llm._install()`:
+    On 4.3 only model workers opt in; the upstream metadata loader owns merging.
+    On 4.2 mirror upstream `xinference.model.llm._install()`:
     1. Load built-in candidates matching `model_name` (`is_builtin = True`).
     2. If `has_downloaded_models()` is true, load matching downloaded catalog entries
        (`is_builtin = False`), stable-sort `builtins + downloaded` by `updated_at`
@@ -213,7 +251,7 @@ def register_single_llm_engine_and_family(
     # Replaying the 4.2 merge here would skip those rules.
     from xinference import __version__
 
-    if __version__ != "4.2.0":
+    if __version__ != "4.2.0" and not (model_worker and __version__ == "4.3.0"):
         return False
 
     canonical_engine = _resolve_canonical_engine(model_engine)
@@ -229,6 +267,9 @@ def register_single_llm_engine_and_family(
     # fall back to full `register_builtin_model()` when any LLM hook is registered.
     if _ENGINE_REGISTRATION_HOOKS.get(MODEL_TYPE_LLM):
         return False
+
+    if __version__ == "4.3.0":
+        return _register_worker_43(model_name, canonical_engine)
 
     import xinference.model.llm as llm_pkg  # type: ignore
     from xinference.model.llm.llm_family import (  # type: ignore

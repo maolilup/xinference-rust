@@ -1,4 +1,4 @@
-"""Use v4.2.0's optional Anthropic type fallback in model worker processes."""
+"""Use Xinference's optional Anthropic type fallback in model worker processes."""
 
 from __future__ import annotations
 
@@ -38,5 +38,6 @@ class _WorkerTypesFinder:
 
 
 def install_worker_types_finder() -> None:
-    # The adapter calls this only when it creates its private v4.2.0 model shim.
+    if "xinference.types" in sys.modules or any(isinstance(f, _WorkerTypesFinder) for f in sys.meta_path):
+        return
     sys.meta_path.insert(0, _WorkerTypesFinder())
