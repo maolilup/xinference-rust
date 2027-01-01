@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use crate::worker_progress::lifecycle::{self, Environment};
 
 use rand::RngCore;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -693,6 +694,7 @@ impl ReplicaSupervisor {
         cancel_flag: Arc<AtomicBool>,
         keep_error_instance: bool,
     ) -> Result<String, SupervisorError> {
+        let launch_start = Instant::now();
         let result = self
             .launch_model_inner(&model_uid, &mut req, &gpu_plans, &cancel_flag)
             .await;
@@ -759,6 +761,8 @@ impl ReplicaSupervisor {
                     format!("Model {model_uid} is ready with {replica_count} replica(s)"),
                 );
                 self.launch_cancels.lock().unwrap().remove(&model_uid);
+                tracing::info!(target: crate::WORKER_PROGRESS_LOG_TARGET, ?model_uid, replica_count,
+                    launch_total_ms = lifecycle::ms(launch_start.elapsed()), "Model ready");
                 Ok(model_uid)
             }
             Err(err) => {
@@ -963,6 +967,7 @@ impl ReplicaSupervisor {
         abi_for_session.writable_cache_dir = Some(self.writable_cache_dir.clone());
 
         let current_settings = self.system_settings.as_ref().map(|s| s.current());
+        let spawn_start = Instant::now();
         let start_fut = MultiplexedSession::start_with_worker(
             ReplicaStartOptions {
                 runtime_id: plan.replica_model_uid.clone(),
@@ -991,6 +996,7 @@ impl ReplicaSupervisor {
             return Err(SupervisorError::Cancelled(model_uid.to_string()));
         }
 
+        let startup = spawn_start.elapsed();
         let eff_engine = eff_engine.map(str::to_owned);
 
         let last_meta = if adapter_mode != "mock" {
@@ -1015,6 +1021,7 @@ impl ReplicaSupervisor {
                 model_uid, req, eff_engine.as_deref(), &merged_kwargs, venv_enabled,
             );
             let mut download_log = crate::worker_progress::DownloadProgressLog::default();
+            let load_start = Instant::now();
             let loaded_with_progress = session.invoke_model_load_reporting(
                 load_params, self.model_load_timeouts, |chunk| {
                     if launch_progress.is_some() {
@@ -1038,7 +1045,11 @@ impl ReplicaSupervisor {
                 result = loaded_with_progress => result,
             };
             match loaded {
-                Ok(meta) => meta,
+                Ok(mut meta) => {
+                    lifecycle::loaded(session.runtime_id(), session.generation(), startup,
+                        load_start.elapsed(), &mut meta);
+                    meta
+                }
                 Err(e) => {
                     let _ = session.shutdown().await;
                     return Err(SupervisorError::Runtime(e));
@@ -1283,6 +1294,7 @@ impl ReplicaSupervisor {
         exact_engine_override: bool,
         cuda_devices: Option<&str>,
     ) -> Result<ResolvedVenv, SupervisorError> {
+        let env_start = Instant::now();
         req.model_engine = effective_model_engine(&req.model_type, req.model_engine.as_deref())
             .map(str::to_owned);
         let llama_gpu = cuda_devices.filter(|devices| {
@@ -1300,6 +1312,7 @@ impl ReplicaSupervisor {
                     return Err(SupervisorError::BadRequest(
                         "Selected Python environment has no CUDA-capable xllamacpp. Enable the model virtualenv or install a compatible GPU wheel.".into()));
                 }
+                Environment::Base.log(model_uid, req.model_engine.as_deref(), env_start);
                 return Ok(resolved);
             }
             return Err(SupervisorError::BadRequest(format!(
@@ -1331,6 +1344,7 @@ impl ReplicaSupervisor {
             let compatible = adapter_mode == "mock" || self.venv_provisioner
                 .existing_dependencies_compatible(&resolved, llama_gpu, cancel_flag, model_uid).await?;
             if compatible {
+                Environment::Existing.log(model_uid, req.model_engine.as_deref(), env_start);
                 return Ok(resolved);
             }
             Some(resolved.python_abi)
@@ -1345,9 +1359,9 @@ impl ReplicaSupervisor {
                 "LAUNCHING",
                 "Provisioning isolated Python v4 virtualenv on first launch",
             );
-            let provisioned = self
+            let (provisioned, outcome) = self
                 .venv_provisioner
-                .provision_model_venv(
+                .provision_with_outcome(
                     req,
                     &self.xinference_home,
                     &self.writable_cache_dir,
@@ -1357,6 +1371,7 @@ impl ReplicaSupervisor {
                 )
                 .await?;
             self.validate_resolved_venv(&provisioned)?;
+            outcome.log(model_uid, req.model_engine.as_deref(), env_start);
             return Ok(provisioned);
         }
 
@@ -1418,10 +1433,16 @@ impl ReplicaSupervisor {
         let mut first_err: Option<RuntimeError> = None;
 
         for sess in sessions {
-            let _ = sess
+            let unload_start = Instant::now();
+            let reply = sess
                 .invoke_unary("unload_model", json!({}), Duration::from_secs(5))
                 .await;
-            match sess.shutdown().await {
+            let unload = unload_start.elapsed();
+            let shutdown_start = Instant::now();
+            let result = sess.shutdown().await;
+            lifecycle::unloaded(sess.runtime_id(), sess.generation(), reply.as_ref().ok(),
+                unload, shutdown_start.elapsed(), result.as_ref().ok().map(|s| s.forced_terminate));
+            match result {
                 Ok(s) => {
                     last_summary.forced_terminate |= s.forced_terminate;
                     last_summary.active_processes_after += s.active_processes_after;

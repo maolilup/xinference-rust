@@ -10,7 +10,7 @@ import importlib
 import json
 import os
 import warnings
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 
 _LLM_ENGINE_SPECS = {
@@ -187,12 +187,16 @@ def _load_matching_downloaded_families(
     )
 
 
-def _register_worker_43(model_name: str, canonical_engine: str) -> bool:
+def _register_worker_43(
+    model_name: str, canonical_engine: str, mark: Optional[Callable[[str], None]]
+) -> bool:
     """A single-model adapter owns this registry; never use it for discovery."""
     from .worker_type_imports import install_worker_types_finder
 
     install_worker_types_finder()
     llm = importlib.import_module("xinference.model.llm")
+    if mark:
+        mark("llm_import_ms")
     if llm.SUPPORTED_ENGINES or not callable(getattr(llm, "_ensure_model_metadata", None)):
         return False
 
@@ -204,7 +208,11 @@ def _register_worker_43(model_name: str, canonical_engine: str) -> bool:
 
     # 4.3 owns the refresh lock, trust flags, catalog precedence, custom
     # registration, inherited templates and auxiliary model metadata.
+    if mark:
+        mark("engine_import_ms")
     llm._ensure_model_metadata(refresh=True)
+    if mark:
+        mark("metadata_ms")
     families = [*llm.BUILTIN_LLM_FAMILIES, *llm.get_user_defined_llm_families()]
     engines = {}
     versions = {}
@@ -227,7 +235,8 @@ def _register_worker_43(model_name: str, canonical_engine: str) -> bool:
 
 
 def register_single_llm_engine_and_family(
-    model_name: Optional[str], model_engine: Optional[str], *, model_worker: bool = False
+    model_name: Optional[str], model_engine: Optional[str], *, model_worker: bool = False,
+    mark: Optional[Callable[[str], None]] = None,
 ) -> bool:
     """Register ONLY the requested LLM engine and target `model_name` family.
 
@@ -269,7 +278,7 @@ def register_single_llm_engine_and_family(
         return False
 
     if __version__ == "4.3.0":
-        return _register_worker_43(model_name, canonical_engine)
+        return _register_worker_43(model_name, canonical_engine, mark)
 
     import xinference.model.llm as llm_pkg  # type: ignore
     from xinference.model.llm.llm_family import (  # type: ignore

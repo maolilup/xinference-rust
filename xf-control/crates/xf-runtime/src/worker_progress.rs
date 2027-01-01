@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 mod download;
 mod inference;
+pub(crate) mod lifecycle;
 
 pub(crate) use download::{log_download_status, DownloadProgressLog};
 pub(crate) use inference::InferenceProgress;

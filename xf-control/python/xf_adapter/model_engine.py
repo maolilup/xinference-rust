@@ -169,18 +169,40 @@ def _install_lazy_model_pkg_shim() -> None:
     _wrap_cache_method_two_tier(CacheManager)
 
 
+class _StageTimer:
+    """Monotonic splits. Diagnostics travel only in the worker reply."""
+
+    def __init__(self):
+        self.values = {}
+        self._last = time.perf_counter()
+
+    def mark(self, stage: str) -> None:
+        now = time.perf_counter()
+        self.values[stage] = round((now - self._last) * 1000, 3)
+        self._last = now
+
+
 def _ensure_builtin_registered(
     model_type: str,
     model_name: str | None = None,
     model_engine: str | None = None,
     *,
     model_worker: bool = False,
+    timer: _StageTimer | None = None,
 ) -> None:
     _install_lazy_model_pkg_shim()
+    if timer:
+        timer.mark("bootstrap_ms")
+        timer.values["registration"] = "full"
     if model_type == "LLM":
         from .llm_lazy_registry import register_single_llm_engine_and_family
 
-        if register_single_llm_engine_and_family(model_name, model_engine, model_worker=model_worker):
+        if register_single_llm_engine_and_family(
+            model_name, model_engine, model_worker=model_worker,
+            mark=timer.mark if timer else None,
+        ):
+            if timer:
+                timer.values["registration"] = "single_engine"
             from xinference.model.llm.cache_manager import LLMCacheManager  # type: ignore
 
             _wrap_cache_method_two_tier(LLMCacheManager)
@@ -205,8 +227,12 @@ def _ensure_builtin_registered(
         registered = register_single_embedding_family(model_name, model_engine)
     else:
         registered = False
+    if registered and timer:
+        timer.values["registration"] = "single_embedding"
     if not registered:
         mod = importlib.import_module(mod_name)
+        if timer:
+            timer.mark("fallback_import_ms")
         reg_fn = getattr(mod, "register_builtin_model", None)
         if callable(reg_fn):
             reg_fn()
@@ -389,12 +415,14 @@ class ModelEngineHost:
             if self._quarantined:
                 raise RuntimeError("Adapter is currently unloading")
             t0 = time.perf_counter()
+            timer = _StageTimer()
             _ensure_builtin_registered(
                 params["model_type"],
                 model_name=params.get("model_name"),
                 model_engine=params.get("model_engine"),
-                model_worker=True,
+                model_worker=True, timer=timer,
             )
+            timer.mark("registry_finish_ms")
             t1 = time.perf_counter()
             progress_context = contextlib.nullcontext()
             if emit_progress is not None and cancel_event is not None:
@@ -457,7 +485,8 @@ class ModelEngineHost:
                 "load_elapsed_ms": round((t3 - t0) * 1000.0, 2),
                 "cuda_allocated_mib": cuda_allocated_mib,
             }
-            return {"status": "loaded", **self._meta}
+            timer.values["post_load_ms"] = round((time.perf_counter() - t3) * 1000, 3)
+            return {"status": "loaded", **self._meta, "_xf_timing": timer.values}
 
     @property
     def batch_loop(self) -> BatchInferenceLoop | None:
@@ -620,6 +649,7 @@ class ModelEngineHost:
                 self._cond.notify_all()
 
     def unload_model(self) -> Dict[str, Any]:
+        timer = _StageTimer()
         with self._lifecycle_lock:
             with self._cond:
                 self._quarantined = True
@@ -629,11 +659,14 @@ class ModelEngineHost:
                 while self._active_calls or self._active_realtime:
                     self._cond.wait()
                 t0 = time.perf_counter()
+            timer.mark("drain_ms")
             self._close_batch_loop()
             with self._cond:
                 self._model = None
                 self._meta = {}
+            timer.mark("release_ms")
             gc.collect()
+            timer.mark("gc_ms")
             try:
                 torch_mod = sys.modules.get("torch")
                 if torch_mod is not None and torch_mod.cuda.is_available():
@@ -644,4 +677,5 @@ class ModelEngineHost:
             with self._cond:
                 self._quarantined = False
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            return {"status": "unloaded", "unload_inner_ms": elapsed_ms}
+            timer.mark("cuda_cleanup_ms")
+            return {"status": "unloaded", "unload_inner_ms": elapsed_ms, "_xf_timing": timer.values}

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use crate::worker_progress::lifecycle::Environment;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -321,6 +322,19 @@ impl VenvProvisioner {
         repair_abi: Option<&str>,
         llama_gpu: Option<&str>,
     ) -> Result<ResolvedVenv, SupervisorError> {
+        self.provision_with_outcome(req, xinference_home, writable_cache_dir, cancel_flag, repair_abi, llama_gpu)
+            .await.map(|(venv, _)| venv)
+    }
+
+    pub(crate) async fn provision_with_outcome(
+        &self,
+        req: &LaunchModelRequest,
+        xinference_home: &Path,
+        writable_cache_dir: &Path,
+        cancel_flag: &Arc<AtomicBool>,
+        repair_abi: Option<&str>,
+        llama_gpu: Option<&str>,
+    ) -> Result<(ResolvedVenv, Environment), SupervisorError> {
         let base = self.resolve_base_python(repair_abi)?;
         let mut repair_dependencies = repair_abi.is_some();
         let engine_dir = req
@@ -363,7 +377,7 @@ impl VenvProvisioner {
             if (!repair_dependencies && llama_gpu.is_none()) || self.existing_dependencies_compatible(
                 &resolved, llama_gpu, cancel_flag, &req.model_name,
             ).await? {
-                return Ok(resolved);
+                return Ok((resolved, Environment::ExistingUnderLock));
             }
             if repair_dependencies {
                 return Err(dependency_setup_failed(if llama_gpu.is_some() {
@@ -539,7 +553,8 @@ impl VenvProvisioner {
         };
         // Publish only after the interpreter and dependency probe both passed.
         std::fs::remove_file(&marker).map_err(setup_error)?;
-        Ok(resolved)
+        let outcome = if repair_dependencies { Environment::CreatedSide } else { Environment::Created };
+        Ok((resolved, outcome))
     }
 
     pub(crate) async fn existing_dependencies_compatible(
@@ -826,7 +841,7 @@ print(json.dumps(dict(compatible=Path(sys.executable).parent.parent.name.endswit
         let owner = lock.lock().await;
         let flag = Arc::new(AtomicBool::new(false));
         let req = sample_req("demo", Some("llama.cpp"));
-        let waiting = prov.provision_model_venv(&req, root, root, &flag, None, Some("2"));
+        let waiting = prov.provision_with_outcome(&req, root, root, &flag, None, Some("2"));
         let (result, ()) = tokio::join!(waiting, async {
             for dir in [&original, &side] {
                 std::fs::create_dir_all(dir.join("Scripts")).unwrap();
@@ -838,7 +853,9 @@ print(json.dumps(dict(compatible=Path(sys.executable).parent.parent.name.endswit
             std::fs::write(side.join(REPAIRED_VENV_READY), b"").unwrap();
             drop(owner);
         });
-        assert_eq!(result.unwrap().venv_root, side);
+        let (resolved, outcome) = result.unwrap();
+        assert_eq!(outcome, Environment::ExistingUnderLock);
+        assert_eq!(resolved.venv_root, side);
         assert_eq!(std::fs::read(original.join("owner")).unwrap(), b"cpu");
         assert!(lock.try_lock().is_ok());
     }

@@ -144,3 +144,16 @@ Release 构建 efca6ca6aaa014d9ad0c8736804973c3e2d49c6b，SHA256 为 3D867C9DA65
 | HTTP 卸载 | 1.922 | 1.687 |
 
 优化后未观察到 anthropic 或 transformers 的首次导入，OpenAI 导入 1.333 秒。新旧均为单次复用环境样本，启动前置耗时不同，仅作阶段定位，不承诺稳定提速比例。未重复全新环境规划、全模态测试，未验证其余四个引擎的实模。回退时撤销 4.3 模型加载调用的 model_worker=True 即可。
+
+## 正式 runtime.log 的阶段记录
+
+现场的 model_load 只有起止行，事后无法判断是 Python 导入、注册还是模型自身耗时。沿用原有 Python load_model 和 unload_model 的 JSON 回包，临时增加 _xf_timing。Rust 在保存模型元数据前取走该字段，仅输出固定字段、非负有限数值及枚举。不记录载荷、安装源、环境路径或输入文本。旧适配器无诊断时显示 unknown，不推断为未命中。参考 [Rust Instant](https://doc.rust-lang.org/std/time/struct.Instant.html)、[tracing 结构化事件](https://docs.rs/tracing/latest/tracing/macro.info.html)、[Python perf_counter](https://docs.python.org/3/library/time.html#time.perf_counter)。不再使用临时探针的导入钩子和逐次文件写入。记录在原有 worker_progress 目标，服务日志与终端共用。原有 4.2 协议帧、超时、调度和上游加载调用不变。
+
+按 model_uid 或 worker_id 与 generation 辨认各次请求，计时单位为毫秒。
+
+- Model environment ready 显示 environment_ms 和 venv_reused。Existing 表示已有独立环境，ExistingUnderLock 表示取得安装锁后发现环境已经可用。Created、CreatedSide 分别为新建、旁路新建，Base 为关闭模型虚拟环境后使用底座。这个布尔值仅代表独立环境复用，不能由本地 wheel 命中推断。
+- Model load timing 按副本输出 spawn_hello_ms 和 load_rpc_ms。registration 为 single_engine、full、single_embedding 或 unknown，single_engine_hit 由实际注册分支给出。register_ms 包含 bootstrap_ms、llm_import_ms、engine_import_ms、metadata_ms、registry_finish_ms，完整回退时另有 fallback_import_ms。只显示发生的阶段。4.2 的注册内部不再细分。create_ms 包含模型创建和可能的缓存及下载操作，model_load_ms 是模型自身 load 调用，post_load_ms 为之后的设备与元数据处理。load_rpc_ms 包含这些阶段，不重复相加。
+- Model ready 的 launch_total_ms 从准备好的启动任务开始至副本就绪，不含网关鉴权和排队。已经存在的 HTTP 审计 latency_ms 才是整个请求耗时。
+- Model unload timing 在普通删除模型时输出。unload_rpc_ms 含 drain_ms、release_ms、gc_ms、cuda_cleanup_ms，另列 shutdown_ms、forced_terminate 及两个操作是否成功。进程关闭含控制通信、解释器退出和 Job 回收。失败或取消沿用阶段失败日志，没有成功回包时不编造内部分段。
+
+隔离定向单测通过。Python 验证单引擎与回退标识、临时计时不落模型元数据和卸载字段；Rust 验证缺字段与异常值兼容、锁后复用真实环境分支。锁后复用用例显式提供 XF_TEST_PLAN_VENV 并执行 ignored 单项。
