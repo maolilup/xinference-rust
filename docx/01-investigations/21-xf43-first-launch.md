@@ -157,3 +157,25 @@ Release 构建 efca6ca6aaa014d9ad0c8736804973c3e2d49c6b，SHA256 为 3D867C9DA65
 - Model unload timing 在普通删除模型时输出。unload_rpc_ms 含 drain_ms、release_ms、gc_ms、cuda_cleanup_ms，另列 shutdown_ms、forced_terminate 及两个操作是否成功。进程关闭含控制通信、解释器退出和 Job 回收。失败或取消沿用阶段失败日志，没有成功回包时不编造内部分段。
 
 隔离定向单测通过。Python 验证单引擎与回退标识、临时计时不落模型元数据和卸载字段；Rust 验证缺字段与异常值兼容、锁后复用真实环境分支。锁后复用用例显式提供 XF_TEST_PLAN_VENV 并执行 ignored 单项。
+
+## 2027-01-01 两个 7B 模型的分段排查（7c04175a）
+
+### 如何比较
+
+只读查看 runtime.log 及启动历史，排除 1.8B 的 API 记录。两次 MT2-7B 的 model_load_ms 为 13.51 / 13.10 秒，MT3-7B 为 4.74 / 3.65 秒。两者都是 Q4_K_M，并已命中环境复用及单引擎注册。这个字段计时涵盖整个 model.load()，包含 GPU 层数估算。MT2 的文件为 4,624,648,896 字节，MT3 为 5,145,531,232 字节。
+
+隔离进程用原模型环境以 -S -B 启动，独立 HOME、离线、显式读取已有 GGUF，按历史参数调用 ModelEngineHost。首轮隔离目录漏了下载目录的 llm_models.json，MT3 未找到规格，该轮作废。复制同一目录清单到测试实例后两者均命中 single_engine。按实际传给 Server 的参数，MT2 为 n_ctx 4096、并行 1、no_kv_offload 真，MT3 为 n_ctx 8192、并行 8、no_kv_offload 假（前端每路 1024）。保留这些差异做同一 MT3 跨环境对照。未操作 9997，未全量回归。原始计时位于工作区 audit/.p1-mt-7c04175a/ 下对应目录的 log、err 与 fields.log。
+
+### P1 估算成本随环境变化
+
+| 目录 | 权重及环境 | GPU 层数估算 | 其中 GGUFReader 构造 | 原生 Server 构造 |
+|---|---|---:|---:|---:|
+| 2real | MT2 / MT2 | 7.983 s | 7.653 s | 3.517 s |
+| 3real | MT3 / MT3 | 0.001 s 异常返回 | 未执行 | 3.332 s |
+| 3swap | MT3 / MT2 | 7.988 s | 7.681 s | 3.568 s |
+
+三轮均正常卸载。4.3 的 model/llm/llama_cpp/core.py 在创建 Server 前调用 model/_llamacpp.py 的 configure_gpu_layers。两个环境均为 xllamacpp 2026.10.11549。旧接口先设 INT32_MAX，再由 xllamacpp/memory.py 的 estimate_gpu_layers 调用 GGUFReader。MT3 环境没有可选 gguf，估算抛错后被上游捕获，保留全层尝试值。MT2 安装 gguf 0.19.0，会逐项解码元数据。单独对 MT2 做字段计时，gguf_reader.py 的数组循环耗时主要落在 tokens 128167 项 1.912 秒、token_type 128167 项 1.055 秒、merges 264306 项 4.172 秒，总计占 7.168 秒构造中的 7.139 秒。该耗时不属于权重传输。建议按不可变文件身份缓存估算需要的静态元数据，保留每次显存和上下文动态估算，解析失败退回原逻辑。不要卸载 gguf 或强制全层。另需补充估算失败的可见性。
+
+### P1 首轮 38.107 秒仍未复现
+
+2importnormal 的导入跟踪显示，xinference.model.llm.__init__:22 经 model/utils.py:50 引入 torch，torch 累计 4.558 秒，openai 累计 1.655 秒，整个 llm 包 6.727 秒。4.3 types.py:479 仍依赖 OpenAI 类型。2importempty 用空 pycache_prefix 配合 -B，LLM 包 7.883 秒，torch 5.303 秒、openai 1.889 秒。子导入已包含在父项内。空字节码目录不能模拟冷磁盘，也不足以解释 38 秒。线上那次没有逐包 CPU、硬缺页或文件等待记录，无法判定额外约 31 秒的去向。建议下次自然冷启动时按阶段保留进程 CPU、墙钟、I/O 及 torch/openai 子导入耗时，再针对慢段采样。没有清理系统缓存或变更安全扫描策略。
