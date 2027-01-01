@@ -8,7 +8,7 @@ pub mod runtime_config;
 
 pub use abi_base_config::AbiBaseConfig;
 pub use audit_log_config::AuditLogConfig;
-pub use model_load_timeouts::ModelLoadTimeouts;
+pub use model_load_timeouts::{ModelLoadTimeouts, ProvisionTimeouts};
 pub use ipc_limits::{
     IpcRuntimeConfig, DEFAULT_CANCEL_WAIT_WINDOW_MS, DEFAULT_DATA_CHUNK_BYTES,
     DEFAULT_HELLO_TIMEOUT_MS, DEFAULT_SETTLED_CAPACITY, DEFAULT_SHUTDOWN_GRACE_MS,

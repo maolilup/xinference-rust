@@ -14,6 +14,7 @@ pub mod replica_supervisor;
 pub mod resource_reservation;
 mod sdapi_requests;
 pub mod supervisor_facade;
+mod provision_deadline;
 pub mod venv_provisioner;
 mod worker_diagnostics;
 mod worker_progress;

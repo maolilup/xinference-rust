@@ -13,7 +13,7 @@ use crate::dual_channel_session::RuntimeError;
 use crate::replica_supervisor::{validate_path_segment, LaunchModelRequest, SupervisorError};
 use crate::worker_diagnostics::WorkerDiagnostics;
 
-const PROVISION_TIMEOUT: Duration = Duration::from_secs(600);
+
 const PROVISION_JOB_REAP_TIMEOUT_MS: u64 = 5_000;
 const MODEL_ENGINE_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(60);
 const DEPENDENCY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -412,6 +412,11 @@ impl VenvProvisioner {
             "target_dir": target_dir.to_string_lossy(),
             "plan_root": self.writable_virtualenv_dir,
             "llama_cuda_devices": llama_gpu,
+            // Resolve against the server home before applying model-specific paths.
+            "llama_wheel_dir": std::env::var_os("XF_XLLAMACPP_WHEEL_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| xinference_home.join("wheels")),
             "base_python": base.python_exe.to_string_lossy(),
             "uv_bin": uv_bin,
             "extra_packages": req.extra_kwargs.get("virtual_env_packages").cloned().unwrap_or(Value::Null),
@@ -445,6 +450,9 @@ impl VenvProvisioner {
             current_dir: None,
             env,
         };
+        let mut deadline = crate::provision_deadline::ProvisionDeadline::new(
+            xf_config::ProvisionTimeouts::from_env(),
+        );
         let started = Instant::now();
         let mut retried = false;
         let resolved = loop {
@@ -469,14 +477,15 @@ impl VenvProvisioner {
                     reap();
                     return Err(SupervisorError::Cancelled(req.model_name.clone()));
                 }
-                if started.elapsed() > PROVISION_TIMEOUT {
-                    let (step, milestone) = diagnostics.provision_step();
+                let (step, milestone) = diagnostics.provision_step();
+                if let Some((phase, limit)) = deadline.expired(started.elapsed(), step) {
                     diagnostics.event(step, "failed", "timeout", None);
                     reap();
                     return Err(SupervisorError::BadRequest(format!(
-                        "Timed out auto-creating virtualenv for `{}` after {}s (stage {step}, last uv milestone {milestone})",
+                        "Timed out auto-creating virtualenv for `{}` after {}s ({phase} limit {}s, stage {step}, last uv milestone {milestone})",
                         req.model_name,
-                        PROVISION_TIMEOUT.as_secs()
+                        started.elapsed().as_secs(),
+                        limit.as_secs()
                     )));
                 }
                 match child.try_exit_code() {

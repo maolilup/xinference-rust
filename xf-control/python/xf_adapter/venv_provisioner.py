@@ -350,7 +350,7 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
             pins = [c for c in constraints if c.startswith("xllamacpp==")]
             llama_cuda.install_gpu_wheel(
                 uv_bin, venv_python, gpu_index, [*gpu_specs, *pins], _run_uv,
-                fresh=not install_specs,
+                fresh=not install_specs, wheel_dir=payload.get("llama_wheel_dir"),
             )
 
         lib = "Lib" if os.name == "nt" else f"lib/python{sys.version_info.major}.{sys.version_info.minor}"

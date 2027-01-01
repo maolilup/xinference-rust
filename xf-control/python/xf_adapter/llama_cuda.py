@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
+import zipfile
+from pathlib import Path
 from typing import Any
 
 # uv combines inherited sources with CLI flags. CPU and CUDA wheels share
@@ -63,12 +66,64 @@ def exclusive_index(payload: dict[str, Any], cuda_version: str | None) -> str | 
             os.environ["CUDA_VISIBLE_DEVICES"] = old
 
 
-def install_gpu_wheel(uv, python, index, specs, run, *, fresh=False):
+def local_cuda_wheel(directory, index, specs) -> Path | None:
+    """Look only in the server wheelhouse, never in other model environments.
+
+    Windows CPU and CUDA releases share filenames. A matching ABI plus a
+    bundled cuBLAS and delvewheel CUDA build marker distinguish the GPU wheel.
+    The native device probe remains mandatory before publication.
+    """
+    if not directory:
+        return None
+    from packaging.requirements import Requirement
+    from packaging.tags import sys_tags
+    from packaging.utils import InvalidWheelFilename, parse_wheel_filename
+
+    requirements = [Requirement(spec) for spec in specs]
+    if not requirements or any(req.url for req in requirements):
+        return None
+    channel = index.rstrip("/").rsplit("/", 1)[-1]
+    if not re.fullmatch(r"cu[0-9]{3}", channel):
+        return None
+    major, minor = channel[2:4], channel[4:]
+    marker = re.compile(rf"CUDA[/\\]+v{major}\.{minor}[/\\]", re.I)
+    supported = set(sys_tags())
+    candidates = []
+    root = Path(directory)
+    if not root.is_dir():
+        return None
+    for wheel in root.glob("xllamacpp-*.whl"):
+        try:
+            name, version, _, tags = parse_wheel_filename(wheel.name)
+            if name != "xllamacpp" or not tags.intersection(supported):
+                continue
+            if any(not req.specifier.contains(version) for req in requirements):
+                continue
+            if wheel.is_symlink() or not wheel.is_file():
+                continue
+            with zipfile.ZipFile(wheel) as archive:
+                meta = archive.getinfo(f"xllamacpp-{version}.dist-info/DELVEWHEEL")
+                if meta.file_size > 65536 or not marker.search(archive.read(meta).decode("utf-8")):
+                    continue
+                if not any(n.startswith(f"xllamacpp.libs/cublas64_{major}") and n.endswith(".dll")
+                           for n in archive.namelist()):
+                    continue
+            candidates.append((version, wheel))
+        except (InvalidWheelFilename, OSError, ValueError, KeyError, zipfile.BadZipFile):
+            continue
+    return max(candidates)[1] if candidates else None
+
+
+def install_gpu_wheel(uv, python, index, specs, run, *, fresh=False, wheel_dir=None):
     env = {k: v for k, v in os.environ.items()
            if k.removeprefix("UV_").removeprefix("PIP_") not in _SOURCE_KEYS}
     # --reinstall-package implies --refresh-package. A pristine venv cannot
     # contain a CPU wheel. Keep the forced replacement after a mixed install.
     replace = [] if fresh else ["--reinstall-package", "xllamacpp"]
-    run([uv, "pip", "install", "--no-config", "--python", python,
-         "--index-url", index, "--only-binary", ":all:", "--no-deps",
-         *replace, *specs], "uv_cuda_install", env=env)
+    cmd = [uv, "pip", "install", "--no-config", "--python", python,
+           "--only-binary", ":all:", "--no-deps", *replace]
+    wheel = local_cuda_wheel(wheel_dir, index, specs)
+    if wheel is not None:
+        run([*cmd, "--offline", "--no-index", str(wheel.resolve())], "uv_cuda_local", env=env)
+    else:
+        run([*cmd, "--index-url", index, *specs], "uv_cuda_install", env=env)

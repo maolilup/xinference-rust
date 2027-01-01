@@ -35,11 +35,11 @@ impl ProvisionDiagnostics {
     fn record(&mut self, record: &Record) {
         if record.status == "started" && matches!(record.stage,
             "dependency_plan" | "cuda_select" | "uv_venv" | "uv_replay" |
-            "uv_install" | "uv_cuda_install" | "uv_build_dependencies")
+            "uv_install" | "uv_cuda_install" | "uv_cuda_local" | "uv_build_dependencies")
         {
             self.step = Some(record.stage);
             self.milestone = None;
-        } else if matches!(self.step, Some("uv_install" | "uv_cuda_install" | "uv_build_dependencies"))
+        } else if matches!(self.step, Some("uv_install" | "uv_cuda_install" | "uv_cuda_local" | "uv_build_dependencies"))
             && matches!(record.stage, "uv_resolved" | "uv_prepared" | "uv_installed" | "uv_wheel_download")
         {
             self.milestone = Some(record.stage);
@@ -59,7 +59,7 @@ impl ProvisionDiagnostics {
             ("native", "failed", "uv_package_build") => self.build_failed = true,
             ("native", "failed", "uv_flash_attention_build") => self.flash_attention_build_failed = true,
             ("uv_venv", "failed", "uv_exit" | "uv_start") => self.uv_venv_failed = true,
-            ("uv_install" | "uv_cuda_install" | "uv_build_dependencies", "failed", "uv_exit" | "uv_start") => self.uv_install_failed = true,
+            ("uv_install" | "uv_cuda_install" | "uv_cuda_local" | "uv_build_dependencies", "failed", "uv_exit" | "uv_start") => self.uv_install_failed = true,
             _ => {}
         }
     }
@@ -312,6 +312,7 @@ fn parse_record(line: &[u8]) -> Option<Record> {
             "dependency_plan",
             "cuda_select",
             "uv_cuda_install",
+            "uv_cuda_local",
             "uv_venv",
             "uv_replay",
             "uv_install",

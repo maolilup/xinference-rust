@@ -25,3 +25,20 @@ fn read_timeout(name: &str, default_seconds: u64) -> Duration {
         .unwrap_or(default_seconds);
     Duration::from_secs(seconds)
 }
+
+/// The binary CUDA package is a separate uv transaction. Do not charge
+/// network time against the budget for resolving and creating the env.
+#[derive(Debug, Clone, Copy)]
+pub struct ProvisionTimeouts {
+    pub setup: Duration,
+    pub cuda_wheel: Duration,
+}
+
+impl ProvisionTimeouts {
+    pub fn from_env() -> Self {
+        Self {
+            setup: read_timeout("XF_VENV_PROVISION_TIMEOUT_SECONDS", 600),
+            cuda_wheel: read_timeout("XF_CUDA_WHEEL_TIMEOUT_SECONDS", 1800),
+        }
+    }
+}
