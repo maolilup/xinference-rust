@@ -60,3 +60,23 @@ test_llm_plan_parity 使用 XF_V430_PYTHON 指定独立 4.3 解释器。离线�
 | vLLM | — | Qwen3 FP8、Llama 3.1 AWQ Int4 |
 
 覆盖 6 种引擎的依赖计划，不代表 Windows 能执行这些推理引擎。未下载权重、安装模型依赖、访问生产服务或执行 GPU 测试。
+
+## efca6ca6 的 MT3 全新环境 GPU 验证
+
+Release 构建 efca6ca6aaa014d9ad0c8736804973c3e2d49c6b，SHA256 为 3D867C9DA652803A5D06D77A0FEA1494B24D738CD43D095EF9EE531F08914743。RTX 4060 Laptop，回环 53361，独立 XINFERENCE_HOME、空模型环境根和新 UV_CACHE_DIR，复用隔离 4.3.0 py312 底座、测试 GGUF 权重与本地 CUDA wheel。未访问 9997。Hy-MT3-7B，llama.cpp，Q4_K_M，8192 上下文，n_parallel=1，gpu_idx=[0]，n_gpu=auto。启动计时为 HTTP POST /v1/models 到 wait_ready=true 成功响应，不包含服务启动、权重及 CUDA 包公网下载。卸载计时为 DELETE 请求往返，另等 1 秒核对进程树。
+
+| 指标 | 首轮 | 第二轮 |
+|---|---:|---:|
+| HTTP 启动 | 39.797 s | 63.328 s |
+| dependency_plan | 1.729 s | 跳过 |
+| uv_cuda_local | 2.267 s | 跳过 |
+| model_load | 25.254 s | 61.560 s |
+| 加载后整卡已用显存 | 7519 MiB | 7460 MiB |
+| 翻译耗时 | 235 ms | 250 ms |
+| HTTP 卸载 | 2.047 s | 3.453 s |
+| 卸载后整卡已用显存 | 1473 MiB | 1258 MiB |
+| 残留子进程 | 0 | 0 |
+
+两轮 chat/completions 对 Hello world. 均返回“你好，世界。”。首轮产生 venv_provisioner 日志，第二轮无此阶段。副本 PID 从 29416 变为 6488，实际使用同一个测试目录的 3.12.5 解释器，xllamacpp.pyd 路径、修改时间及文件大小（142816768 字节）一致。第二次耗时主要在 model_load，该日志没有进一步划分注册、导入、权重映射和设备加载，不能认定某一项为原因。两轮卸载均超过原定严格小于 2 秒指标，进程清理成功。样本各一次，不据此宣称稳定加速。不可将以前现场的环境进程计时与本次 HTTP 时间直接换算固定加速比例。
+
+本机原始记录见 audit/.mt3-efca6ca6-bug3ktyc/night-53361.json 和 night-53361.log。测试服务正常退出，退出码 0。
