@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
 
 from .bootstrap_env import initialize_venv_and_abi
+from .llm_plan_catalog import can_use_engine_defaults, engine_placeholder
 from . import dependency_plan, llama_cuda
 from .model_engine import _ensure_builtin_registered, _install_lazy_model_pkg_shim
 from .multimodal_engine import normalize_model_engine, resolve_multimodal_engine
@@ -121,7 +122,10 @@ def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], Lis
     )
 
     model_format = payload.get("model_format")
-    family = _resolve_model_family(payload)
+    cuda_version = _detect_cuda_version()
+    family = None
+    if not can_use_engine_defaults(payload, cuda_version, filter_virtualenv_packages_by_markers):
+        family = _resolve_model_family(payload)
     if payload["model_type"] in {"image", "audio", "video", "world"}:
         model_engine = resolve_multimodal_engine(payload)
     else:
@@ -135,9 +139,8 @@ def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], Lis
     if family_pkgs:
         raw_packages.extend(list(family_pkgs))
     elif model_engine:
-        raw_packages.append(f"#{model_engine.lower().replace('-', '_').replace('.', '_')}_dependencies#")
+        raw_packages.append(engine_placeholder(model_engine))
 
-    cuda_version = _detect_cuda_version()
     filtered = filter_virtualenv_packages_by_markers(raw_packages, model_engine, cuda_version)
     expanded = expand_engine_dependency_placeholders(filtered, model_engine)
     family_packages = filter_virtualenv_packages_by_markers(expanded, model_engine, cuda_version)
