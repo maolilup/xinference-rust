@@ -70,6 +70,12 @@ import { shouldApplyPreferredDownloadSource } from './download-source-utils.mjs'
 import { recommendationUnavailable, recommendationWarningKeys } from './recommendation';
 import { useRecommendation } from './use-recommendation';
 import ContextLengthField from './context-length-field';
+import IdleSleepConfig, {
+  buildIdleSleepPayload,
+  DEFAULT_IDLE_SLEEP_STATE,
+  validateIdleSleepState,
+  type IdleSleepFormState,
+} from './idle-sleep-config';
 import RuntimePrecisionField from './runtime-precision-field';
 import { selectEngineDefaults, useModelDefaults } from './model-defaults';
 import { StructuredLaunchParameterError } from '../structured-launch-params';
@@ -144,6 +150,7 @@ export default function LaunchDialog({
   const [isDownloading, setIsDownloading] = useState(false);
   const [canceling, setCanceling] = useState(false);
   const [saveAutostart, setSaveAutostart] = useState(false);
+  const [idleSleep, setIdleSleep] = useState<IdleSleepFormState>(DEFAULT_IDLE_SLEEP_STATE);
   const [progress, setProgress] = useState(0);
   const [progressDetails, setProgressDetails] = useState<LaunchProgressResponse | null>(null);
   const [replicaStatuses, setReplicaStatuses] = useState<ReplicaItem[]>([]);
@@ -1864,8 +1871,18 @@ export default function LaunchDialog({
       return;
     }
 
+    const idleSleepError = validateIdleSleepState(idleSleep);
+    if (idleSleepError) {
+      toast.error(t(idleSleepError));
+      return;
+    }
+
     const launchRequestValues = getLaunchRequestValues(values);
     if (!launchRequestValues) return;
+    const idleSleepPayload = buildIdleSleepPayload(idleSleep);
+    if (idleSleepPayload) {
+      launchRequestValues.idle_sleep = idleSleepPayload;
+    }
     const cancellation = { canceled: false };
     launchCancellationRef.current = cancellation;
     const launchId = ++visibleLaunchIdRef.current;
@@ -1915,7 +1932,9 @@ export default function LaunchDialog({
             if (isVisibleLaunch()) setConfigCacheRefreshKey((key) => key + 1);
           });
         let autostartSaved = false;
-        if (saveAutostart) {
+        const shouldPersistAutostart =
+          saveAutostart || (idleSleep.enabled && idleSleep.restoreOnDemand);
+        if (shouldPersistAutostart) {
           try {
             await request.post('/v1/autostart/models', {
               enabled: true,
@@ -2015,6 +2034,7 @@ export default function LaunchDialog({
     setProgressDetails(null);
     setReplicaStatuses([]);
     setSaveAutostart(false);
+    setIdleSleep(DEFAULT_IDLE_SLEEP_STATE);
     cacheUidRef.current = undefined;
     isCanceledDownloadRef.current = false;
     stopPolling();
@@ -2212,6 +2232,7 @@ export default function LaunchDialog({
             <FormField hidden name="model_name" />
             <FormField hidden name="model_type" />
             {renderLaunchFields(currentLaunchFields)}
+            <IdleSleepConfig value={idleSleep} disabled={loading} onChange={setIdleSleep} />
           </Form>
           <DialogFooter className={cn(loading ? '!flex-col gap-4 border-t pt-4' : '')}>
             {loading && (

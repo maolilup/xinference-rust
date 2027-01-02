@@ -34,3 +34,7 @@ LLM 请求为翻译 Hello world，Whisper 使用 1 秒静音 WAV 检查转写响
 环境边界如下。隔离实例复制在线更新的 LLM 目录，否则内置目录找不到 MT3。MT2 旧虚拟环境在离线检查中报 CUDA 不可见，该轮改用测试目录内相同 llama.cpp 引擎的兼容 CUDA 环境副本，未修补旧环境。Whisper 通过测试进程 XINFERENCE_EXTRA_PATH 指向本机 FFmpeg。SD 使用已有隔离缓存和依赖。未改生产配置，未操作 9997。
 
 对应分段原始数据保存在同目录 25-idle-wake-measurements.json。
+
+## 前端交付
+
+启动对话框新增模型生命周期设置，运行列表展示 WARM 和 COLD，覆盖五种语言。idle-sleep-config.integration.test.tsx 定向用例 2/2 通过。Next.js 生产构建完成 25 个页面，已有 ESLint 警告未阻断构建。用 bundle-web-ui.py 将 182 份导出文件写入随 xf-server 编译的 web-dist.zip。默认关闭策略，启用后按分钟配置。勾选服务重启后恢复为按需加载时，会保存自启配置。

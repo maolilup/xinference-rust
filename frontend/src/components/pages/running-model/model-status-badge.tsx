@@ -6,6 +6,8 @@ const STATUSES = new Set([
   'LOADING',
   'UPDATING',
   'READY',
+  'WARM',
+  'COLD',
   'ERROR',
   'TERMINATING',
   'TERMINATED',
@@ -19,9 +21,13 @@ export function ModelStatusBadge({ status }: { status: string }) {
         'mt-2 inline-flex rounded-md border px-2 py-0.5 text-xs',
         status === 'READY'
           ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-          : status === 'ERROR'
-            ? 'border-destructive/30 bg-destructive/10 text-destructive'
-            : 'border-border bg-muted/40 text-muted-foreground'
+          : status === 'WARM'
+            ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+            : status === 'COLD'
+              ? 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+              : status === 'ERROR'
+                ? 'border-destructive/30 bg-destructive/10 text-destructive'
+                : 'border-border bg-muted/40 text-muted-foreground'
       )}
     >
       {STATUSES.has(status) ? t(`runningModels.statuses.${status}`) : status}
