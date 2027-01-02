@@ -65,8 +65,10 @@ def fingerprint(payload, specs, excludes, constraints, sources):
         base = os.environ.get("XF_ABI_SITE_PACKAGES", "")
         roots = [p for p in base.split(os.pathsep) if p]
         versions = sorted((d.name or "", d.version or "") for d in metadata.distributions(path=roots))
+        # Isolate optional engine add-ons from plain model plans.
+        profile = payload.get("gguf_profile")
         return _hash([
-            1, sys.version, sys.implementation.cache_tag, sysconfig.get_platform(),
+            *([profile] if profile else []), 1, sys.version, sys.implementation.cache_tag, sysconfig.get_platform(),
             _stamp(payload["base_python"]), _stamp(uv), base, versions,
             payload.get("model_type"), (payload.get("model_engine") or "").lower(),
             specs, excludes, constraints, sources, _settings(),

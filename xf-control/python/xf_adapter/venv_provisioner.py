@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .bootstrap_env import initialize_venv_and_abi
 from .llm_plan_catalog import can_use_engine_defaults, engine_placeholder
-from . import dependency_plan, llama_cuda
+from . import dependency_plan, gguf_dependencies, llama_cuda
 from .model_engine import _ensure_builtin_registered, _install_lazy_model_pkg_shim
 from .multimodal_engine import normalize_model_engine, resolve_multimodal_engine
 from .worker_diagnostics import classify_failure, report
@@ -217,6 +217,9 @@ def _resolve_packages_from_v420(payload: Dict[str, Any]) -> Tuple[List[str], Lis
     if "diffusers" in explicit_names and "transformers" not in explicit_names:
         install_specs.append("transformers")
 
+    if payload.get("gguf_profile") == "diffusers":
+        gguf_dependencies.image_requirements(install_specs, explicit_names, constraints)
+
     conf: Dict[str, Any] = {
         "index_url": payload.get("index_url") or (getattr(family_venv, "index_url", None) if family_venv else None),
         "extra_index_url": payload.get("extra_index_urls")
@@ -295,6 +298,7 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
         _run_uv(create, "uv_venv")
         created = True
         venv_python = os.path.join(target_dir, "Scripts", "python.exe") if os.name == "nt" else os.path.join(target_dir, "bin", "python")
+        key = None
         if install_specs:
             install_env = None
             if _NO_BUILD_ISOLATION in source_options:
@@ -334,7 +338,6 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
                 cmd.extend(source_options)
                 # A version-only CPU lock cannot prove CUDA support. Avoid
                 # enumerating the entire ABI base for a key we cannot reuse.
-                key = None
                 if not payload.get("llama_cuda_devices"):
                     key = dependency_plan.fingerprint(
                         payload, install_specs, excludes, constraints, source_options
@@ -346,6 +349,14 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
                         shutil.rmtree(target_dir)
                         _run_uv(create, "uv_venv")
                     _run_uv([*cmd, *install_specs], "uv_install", env=install_env)
+                    if payload.get("gguf_profile") == "vllm":
+                        from .vllm_gguf import missing_specs
+                        # Prefer the actual resolved wheel to the parent ABI.
+                        child = os.path.join(target_dir, "Lib", "site-packages")
+                        missing = missing_specs([child, *sys.path])
+                        if missing:
+                            _run_uv([*cmd, *install_specs, *missing], "uv_install", env=install_env)
+                            install_specs.extend(pkg for pkg in missing if pkg not in install_specs)
                     dependency_plan.save_plan(target_dir, key, False)
 
         if gpu_specs:
@@ -355,6 +366,13 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
                 uv_bin, venv_python, gpu_index, [*gpu_specs, *pins], _run_uv,
                 fresh=not install_specs, wheel_dir=payload.get("llama_wheel_dir"),
             )
+
+        if payload.get("gguf_profile") == "llama":
+            if gguf_dependencies.supplement_llama(
+                uv_bin, venv_python, excludes, constraints, source_options, _run_uv
+            ):
+                install_specs.append("gguf")
+                dependency_plan.save_plan(target_dir, key, False)
 
         lib = "Lib" if os.name == "nt" else f"lib/python{sys.version_info.major}.{sys.version_info.minor}"
         sp = os.path.join(target_dir, lib, "site-packages")

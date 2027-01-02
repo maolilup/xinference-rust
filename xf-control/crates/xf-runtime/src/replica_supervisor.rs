@@ -1297,10 +1297,11 @@ impl ReplicaSupervisor {
         let env_start = Instant::now();
         req.model_engine = effective_model_engine(&req.model_type, req.model_engine.as_deref())
             .map(str::to_owned);
-        let llama_gpu = cuda_devices.filter(|devices| {
+        let llama_devices = |req: &LaunchModelRequest| cuda_devices.filter(|devices| {
             adapter_mode != "mock" && !devices.is_empty() && *devices != "-1"
                 && is_llama_backend(req.model_engine.as_deref(), req.model_format.as_deref())
         });
+        let llama_gpu = llama_devices(req);
         // Follow the request override or the server default before any per-model venv lookup.
         let enabled = req.enable_virtual_env.unwrap_or_else(|| self.model_virtualenv_enabled());
         if !enabled {
@@ -1308,7 +1309,7 @@ impl ReplicaSupervisor {
                 let resolved = resolve_configured_venv(fallback, &self.abi_config)?;
                 self.validate_resolved_venv(&resolved)?;
                 if llama_gpu.is_some() && !self.venv_provisioner
-                    .existing_dependencies_compatible(&resolved, llama_gpu, cancel_flag, model_uid).await? {
+                    .existing_dependencies_compatible(&resolved, llama_gpu, None, cancel_flag, model_uid).await? {
                     return Err(SupervisorError::BadRequest(
                         "Selected Python environment has no CUDA-capable xllamacpp. Enable the model virtualenv or install a compatible GPU wheel.".into()));
                 }
@@ -1334,6 +1335,7 @@ impl ReplicaSupervisor {
             }
         }
 
+        let llama_gpu = llama_devices(req);
         let require_matching_engine = adapter_mode != "mock"
             && (exact_engine_override || uses_upstream_engine_default(&req.model_type))
             && req.model_engine.is_some();
@@ -1342,7 +1344,7 @@ impl ReplicaSupervisor {
             self.try_resolve_existing_model_venv(req, require_matching_engine)?
         {
             let compatible = adapter_mode == "mock" || self.venv_provisioner
-                .existing_dependencies_compatible(&resolved, llama_gpu, cancel_flag, model_uid).await?;
+                .existing_dependencies_compatible(&resolved, llama_gpu, crate::venv_provisioner::gguf_profile(req), cancel_flag, model_uid).await?;
             if compatible {
                 Environment::Existing.log(model_uid, req.model_engine.as_deref(), env_start);
                 return Ok(resolved);
@@ -2592,7 +2594,7 @@ fn assigned_cuda_devices<'a>(plans: &'a [ReplicaGpuPlan], base: &Map<String, Val
     })
 }
 
-fn is_llama_backend(engine: Option<&str>, format: Option<&str>) -> bool {
+pub(crate) fn is_llama_backend(engine: Option<&str>, format: Option<&str>) -> bool {
     match engine {
         Some(name) if !name.is_empty() => name.eq_ignore_ascii_case("llama.cpp")
             || name.eq_ignore_ascii_case("llama_cpp"),

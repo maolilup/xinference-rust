@@ -66,6 +66,10 @@ def main() -> None:
     if not isinstance(venv_root, str):
         raise RuntimeError("The dependency probe requires a model virtualenv")
     conflict = find_overlay_conflict(Path(venv_root, "Lib", "site-packages"), sys.path)
+    if not conflict and "--gguf-profile" in sys.argv:
+        from .gguf_dependencies import conflict as check_gguf
+
+        conflict = check_gguf(sys.argv[sys.argv.index("--gguf-profile") + 1])
     result = {"compatible": conflict is None}
     if conflict:
         result = {

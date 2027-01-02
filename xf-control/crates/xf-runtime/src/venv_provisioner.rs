@@ -19,7 +19,34 @@ const PROVISION_JOB_REAP_TIMEOUT_MS: u64 = 5_000;
 const MODEL_ENGINE_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(60);
 const DEPENDENCY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const REPAIRED_VENV_SUFFIX: &str = "+xf-deps1";
+const GGUF_REPAIR_SUFFIX: &str = "+xf-deps2";
 const REPAIRED_VENV_READY: &str = ".xf-dependencies-ready";
+
+// Match the loader that consumes each optional dependency.
+// A GGUF filename alone does not turn an OCR or vLLM request into llama.cpp.
+pub(crate) fn gguf_profile(req: &LaunchModelRequest) -> Option<&'static str> {
+    let engine = req.model_engine.as_deref();
+    if ["LLM", "embedding", "rerank"].iter().any(|kind| req.model_type.eq_ignore_ascii_case(kind))
+        && crate::replica_supervisor::is_llama_backend(engine, req.model_format.as_deref())
+    {
+        return Some("llama");
+    }
+    if req.model_type.eq_ignore_ascii_case("LLM")
+        && engine.is_some_and(|name| name.eq_ignore_ascii_case("vllm"))
+        && req.model_format.as_deref().is_some_and(|fmt| fmt.eq_ignore_ascii_case("ggufv2"))
+    {
+        return Some("vllm");
+    }
+    if ["image", "video"].iter().any(|kind| req.model_type.eq_ignore_ascii_case(kind))
+        && engine.is_some_and(|name| name.eq_ignore_ascii_case("diffusers"))
+        && ["gguf_quantization", "gguf_model_path"].iter().any(|key| {
+            req.extra_kwargs.get(*key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+        })
+    {
+        return Some("diffusers");
+    }
+    None
+}
 
 // The worker owns the pin format. Only expose aggregate installation facts.
 pub(crate) fn plan_summary(dir: &Path) -> Option<(&'static str, u64)> {
@@ -53,7 +80,7 @@ fn installing_marker(path: &Path) -> PathBuf {
 pub(crate) fn is_selectable_venv(path: &Path) -> bool {
     path.join("pyvenv.cfg").is_file()
         && matches!(installing_marker(path).try_exists(), Ok(false))
-        && (!path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(REPAIRED_VENV_SUFFIX))
+        && (!path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(REPAIRED_VENV_SUFFIX) || name.ends_with(GGUF_REPAIR_SUFFIX))
             || path.join(REPAIRED_VENV_READY).is_file())
 }
 
@@ -337,6 +364,8 @@ impl VenvProvisioner {
     ) -> Result<(ResolvedVenv, Environment), SupervisorError> {
         let base = self.resolve_base_python(repair_abi)?;
         let mut repair_dependencies = repair_abi.is_some();
+        let profile = gguf_profile(req);
+        let mut suffix = REPAIRED_VENV_SUFFIX;
         let engine_dir = req
             .model_engine
             .as_deref()
@@ -348,7 +377,7 @@ impl VenvProvisioner {
         // overwrite a published environment or hold both locks at once.
         let (target_dir, _permit) = loop {
             let version = if repair_dependencies {
-                format!("{}{}", base.python_version, REPAIRED_VENV_SUFFIX)
+                format!("{}{}", base.python_version, suffix)
             } else {
                 base.python_version.clone()
             };
@@ -374,10 +403,16 @@ impl VenvProvisioner {
             if !base.python_version.split('.').take(2).eq(resolved.python_abi.split('.')) {
                 return Err(dependency_setup_failed("launch_environment_setup"));
             }
-            if (!repair_dependencies && llama_gpu.is_none()) || self.existing_dependencies_compatible(
-                &resolved, llama_gpu, cancel_flag, &req.model_name,
+            if (!repair_dependencies && llama_gpu.is_none() && profile.is_none()) || self.existing_dependencies_compatible(
+                &resolved, llama_gpu, profile, cancel_flag, &req.model_name,
             ).await? {
                 return Ok((resolved, Environment::ExistingUnderLock));
+            }
+            // A previously published side environment can predate GGUF checks.
+            // Never repair it in place, even after waiting on its lock.
+            if repair_dependencies && profile.is_some() && suffix == REPAIRED_VENV_SUFFIX {
+                suffix = GGUF_REPAIR_SUFFIX;
+                continue;
             }
             if repair_dependencies {
                 return Err(dependency_setup_failed(if llama_gpu.is_some() {
@@ -426,6 +461,7 @@ impl VenvProvisioner {
             "target_dir": target_dir.to_string_lossy(),
             "plan_root": self.writable_virtualenv_dir,
             "llama_cuda_devices": llama_gpu,
+            "gguf_profile": profile,
             // Resolve against the server home before applying model-specific paths.
             "llama_wheel_dir": std::env::var_os("XF_XLLAMACPP_WHEEL_DIR")
                 .filter(|dir| !dir.is_empty())
@@ -524,7 +560,7 @@ impl VenvProvisioner {
             }
 
             let resolved = resolve_for_validation(&target_dir, &self.abi_config).inspect_err(|_| reap())?;
-            let compatible = self.existing_dependencies_compatible(&resolved, llama_gpu, cancel_flag, &req.model_name).await.inspect_err(|_| reap())?;
+            let compatible = self.existing_dependencies_compatible(&resolved, llama_gpu, profile, cancel_flag, &req.model_name).await.inspect_err(|_| reap())?;
             if cancel_flag.load(Ordering::SeqCst) {
                 reap();
                 return Err(SupervisorError::Cancelled(req.model_name.clone()));
@@ -561,6 +597,7 @@ impl VenvProvisioner {
         &self,
         venv: &ResolvedVenv,
         llama_gpu: Option<&str>,
+        profile: Option<&str>,
         cancel_flag: &AtomicBool,
         model_uid: &str,
     ) -> Result<bool, SupervisorError> {
@@ -570,7 +607,7 @@ impl VenvProvisioner {
                 entry.file_name().to_str().is_some_and(|name| name.starts_with("diffusers-") && name.ends_with(".dist-info"))
             })
         });
-        if !has_dedicated_diffusers && llama_gpu.is_none() {
+        if !has_dedicated_diffusers && llama_gpu.is_none() && profile.is_none() {
             return Ok(true);
         }
 
@@ -580,6 +617,9 @@ impl VenvProvisioner {
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if let Some(name) = profile {
+            cmd.arg("--gguf-profile").arg(name);
+        }
         if let Some(devices) = llama_gpu {
             cmd.arg("--llama-cuda").env("CUDA_VISIBLE_DEVICES", devices);
         }
@@ -704,6 +744,57 @@ mod tests {
         assert!(!is_selectable_venv(&target));
         std::fs::remove_file(marker).unwrap();
         assert!(is_selectable_venv(&target));
+    }
+
+    #[test]
+    fn gguf_dependency_profile_tracks_the_loader_not_the_model_name() {
+        let mut req = sample_req("custom", Some("llama.cpp"));
+        for kind in ["embedding", "rerank", "LLM"] {
+            req.model_type = kind.into();
+            assert_eq!(gguf_profile(&req), Some("llama"));
+        }
+        req.model_format = Some("ggufv2".into());
+        req.model_engine = Some("vLLM".into());
+        assert_eq!(gguf_profile(&req), Some("vllm"));
+        req.model_engine = None;
+        assert_eq!(gguf_profile(&req), Some("llama"));
+        req.model_type = "image".into();
+        req.model_engine = Some("diffusers".into());
+        assert_eq!(gguf_profile(&req), None);
+        req.extra_kwargs.insert("gguf_quantization".into(), json!("Q4_K_M"));
+        assert_eq!(gguf_profile(&req), Some("diffusers"));
+        req.model_engine = Some("llama.cpp".into());
+        assert_eq!(gguf_profile(&req), None); // OCR constructs Server directly.
+    }
+
+    #[test]
+    fn optional_gguf_templates_select_only_the_active_media_or_vllm_backend() {
+        let mut req = sample_req("family", Some("Diffusers"));
+        req.model_type = "video".into();
+        assert_eq!(gguf_profile(&req), None);
+        req.extra_kwargs.insert("gguf_model_path".into(), json!("transformer.gguf"));
+        assert_eq!(gguf_profile(&req), Some("diffusers"));
+        req.model_engine = Some("other".into());
+        assert_eq!(gguf_profile(&req), None);
+        req.model_type = "LLM".into();
+        req.model_engine = Some("vLLM".into());
+        req.model_format = Some("pytorch".into());
+        assert_eq!(gguf_profile(&req), None);
+        req.model_format = Some("ggufv2".into());
+        assert_eq!(gguf_profile(&req), Some("vllm"));
+    }
+
+    #[test]
+    fn second_gguf_repair_needs_a_publication_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let side = tmp.path().join(format!("3.12.5{GGUF_REPAIR_SUFFIX}"));
+        std::fs::create_dir(&side).unwrap();
+        std::fs::write(side.join("pyvenv.cfg"), "").unwrap();
+        assert!(!is_selectable_venv(&side));
+        std::fs::write(side.join(REPAIRED_VENV_READY), "").unwrap();
+        assert!(is_selectable_venv(&side));
+        std::fs::write(installing_marker(&side), "").unwrap();
+        assert!(!is_selectable_venv(&side));
     }
 
     #[test]
