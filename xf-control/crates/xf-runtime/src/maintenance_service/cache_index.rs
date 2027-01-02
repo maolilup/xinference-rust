@@ -278,7 +278,38 @@ fn shard_index_is_ready(path: &Path) -> bool {
         })
 }
 
+// A normal Windows directory tree cannot cycle without a reparse point.
+// FindFirstFile already supplied sizes. Avoid opening every directory a second
+// time to canonicalize it. Restart with the link-aware walker on any junction.
+#[cfg(windows)]
+fn plain_tree_size(root: &Path) -> Option<u64> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    let mut bytes = 0u64;
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let meta = entry.metadata().ok()?;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return None;
+            }
+            if meta.is_dir() {
+                dirs.push(entry.path());
+            } else if meta.is_file() {
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    Some(bytes)
+}
+
 pub(super) fn dir_size_bytes(path: &Path) -> u64 {
+    #[cfg(windows)]
+    if let Some(bytes) = plain_tree_size(path) {
+        return bytes;
+    }
     let mut bytes = 0u64;
     visit_files(path, |_, metadata| {
         if let Some(metadata) = metadata {
@@ -330,6 +361,18 @@ mod tests {
     #[cfg(windows)]
     use std::os::windows::fs::{symlink_dir, symlink_file};
 
+    #[cfg(windows)]
+    #[test]
+    fn venv_inventory_refreshes_nested_files_without_stale_sizes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("Lib/site-packages");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("file"), b"data").unwrap();
+        assert_eq!(plain_tree_size(temp.path()), Some(4));
+        fs::write(dir.join("file"), b"small").unwrap();
+        assert_eq!(dir_size_bytes(temp.path()), 5);
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn cache_inventory_counts_linked_weights_and_terminates_directory_cycles() {
@@ -347,6 +390,9 @@ mod tests {
             panic!("failed to create file symlink: {err}");
         }
         symlink_dir(&model, model.join("cycle")).unwrap();
+        #[cfg(windows)]
+        assert_eq!(plain_tree_size(&model), None);
+        assert_eq!(dir_size_bytes(&model), 15);
         let row = cache_row(&model, "demo-ggufv2-1b-Q4_K_M", true, "local", None).unwrap();
         assert_eq!(row["size_bytes"], 15);
         assert_eq!(row["read_only"], true);

@@ -215,7 +215,8 @@ def _register_worker_43(
     # registration, inherited templates and auxiliary model metadata.
     if mark:
         mark("engine_import_ms")
-    llm._ensure_model_metadata(refresh=True)
+    from .llm_catalog_keys import refresh_worker_metadata
+    refresh_worker_metadata(llm)
     if mark:
         mark("metadata_ms")
     families = [*llm.BUILTIN_LLM_FAMILIES, *llm.get_user_defined_llm_families()]

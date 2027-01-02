@@ -462,6 +462,8 @@ impl VenvProvisioner {
             "plan_root": self.writable_virtualenv_dir,
             "llama_cuda_devices": llama_gpu,
             "gguf_profile": profile,
+            // This path always probes the resolved target before publishing it.
+            "final_probe_by_supervisor": true,
             // Resolve against the server home before applying model-specific paths.
             "llama_wheel_dir": std::env::var_os("XF_XLLAMACPP_WHEEL_DIR")
                 .filter(|dir| !dir.is_empty())

@@ -72,10 +72,12 @@ def _estimate(original, root, metrics, **kwargs):
         identity = _identity(kwargs["model_path"])
         ns = original.__globals__.copy()
         reader, kind = ns["_import_gguf"]()
+        decoder_hash = None
         schema = [_MEMORY_SHA, identity[0]]
         if hasattr(reader, "_build_fields"):
             decoder = Path(reader._build_fields.__code__.co_filename)
-            schema.append(_digest(decoder.read_bytes()))
+            decoder_hash = _digest(decoder.read_bytes())
+            schema.append(decoder_hash)
         file = root / (_digest(_encode(schema)) + ".json")
     except Exception:
         return original(**kwargs)
@@ -91,6 +93,11 @@ def _estimate(original, root, metrics, **kwargs):
         captured.append(data)
         return data
 
+    from .gguf_projection import READER_SHA, projected_reader, project
+    projected = cached is None and decoder_hash == READER_SHA
+    if projected:
+        dump = project
+        ns["_import_gguf"] = lambda: (projected_reader(reader, kind), kind)
     if cached is None:
         ns["dump_metadata_json"] = capture
     else:
@@ -102,7 +109,7 @@ def _estimate(original, root, metrics, **kwargs):
                                  original.__defaults__, original.__closure__)
         result = calculate(**kwargs)
     except Exception:
-        if cached is None:
+        if cached is None and not projected:
             raise  # The real parser already ran. Keep the upstream exception.
         metrics["gguf_cache_hit"] = False
         return original(**kwargs)

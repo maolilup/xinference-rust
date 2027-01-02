@@ -369,7 +369,8 @@ def _provision(payload: Dict[str, Any]) -> Dict[str, Any]:
 
         if payload.get("gguf_profile") == "llama":
             if gguf_dependencies.supplement_llama(
-                uv_bin, venv_python, excludes, constraints, source_options, _run_uv
+                uv_bin, venv_python, excludes, constraints, source_options, _run_uv,
+                final_probe_by_supervisor=payload.get("final_probe_by_supervisor") is True,
             ):
                 install_specs.append("gguf")
                 dependency_plan.save_plan(target_dir, key, False)

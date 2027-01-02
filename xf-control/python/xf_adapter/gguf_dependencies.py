@@ -77,7 +77,8 @@ def _needs_gguf(python):
     return False
 
 
-def supplement_llama(uv, python, excludes, constraints, source_options, run):
+def supplement_llama(uv, python, excludes, constraints, source_options, run, *,
+                     final_probe_by_supervisor=False):
     if not _needs_gguf(python):
         return False
     # Never use the CUDA wheel index for Python dependencies. Keep explicit
@@ -90,7 +91,7 @@ def supplement_llama(uv, python, excludes, constraints, source_options, run):
                 path.write_text("".join(item + "\n" for item in items), encoding="utf-8")
                 command.extend([option, str(path)])
         run([*command, *source_options, "gguf"], "uv_install")
-    if _needs_gguf(python):
+    if not final_probe_by_supervisor and _needs_gguf(python):
         raise RuntimeError("Installed gguf does not provide the xllamacpp reader")
     return True
 

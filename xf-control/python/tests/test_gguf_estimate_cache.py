@@ -53,6 +53,17 @@ class MetadataCacheTests(unittest.TestCase):
         return cache._estimate(estimator, self.root, self.metrics,
                                model_path=str(self.model), free=free, context=context)
 
+    def test_projection_error_retries_real_reader(self):
+        from xf_adapter import gguf_projection
+        decoder = cache._digest(Path(__file__).read_bytes())
+        with patch.object(gguf_projection, "READER_SHA", decoder), patch.object(
+            gguf_projection, "projected_reader", side_effect=ValueError
+        ) as projected:
+            self.assertEqual(self.call(), 5)
+            projected.assert_called_once()
+            self.assertFalse(self.metrics["gguf_cache_hit"])
+            self.assertFalse(list(self.root.glob("*.json")))
+
     def test_dynamic_input_not_cached(self):
         self.assertEqual(self.call(), 5)
         self.assertFalse(self.metrics["gguf_cache_hit"])

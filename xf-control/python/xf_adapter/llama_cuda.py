@@ -16,7 +16,27 @@ _SOURCE_KEYS = {
 }
 
 
+def _visible_driver_device() -> bool:
+    """Probe in the masked provisioner process, never in the model worker."""
+    import ctypes
+
+    # System32 only, never a DLL from the current directory.
+    driver = ctypes.WinDLL("nvcuda.dll", winmode=0x00000800)
+    count = ctypes.c_int()
+    return (driver.cuInit(0) == 0
+            and driver.cuDeviceGetCount(ctypes.byref(count)) == 0
+            and count.value > 0)
+
+
 def cuda_available() -> bool:
+    # This only selects the candidate index. The installed xllamacpp still
+    # has to enumerate CUDA under the same mask before Rust publishes it.
+    if os.name == "nt":
+        try:
+            if _visible_driver_device():
+                return True
+        except (OSError, AttributeError):
+            pass
     import torch
 
     return torch.cuda.is_available()
