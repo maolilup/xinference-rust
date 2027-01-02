@@ -13,7 +13,7 @@ use crate::frontend::ShellStaticRouter;
 use crate::routes::{
     admin_user_routes, api_key_update_routes, audio_routes, audit_routes, auth_routes, autostart_routes,
     benchmark_routes, cache_download_routes, cluster_routes, embedding_rerank_routes,
-    image_routes, llm_routes, metrics_routes, model_lifecycle_routes, model_routes,
+    image_routes, llm_routes, log_center_routes, metrics_routes, model_lifecycle_routes, model_routes,
     monitor_routes, observability_routes, oidc_routes, ops_routes, realtime_routes, request_routes,
     runtime_log_routes, sdapi_routes, security_routes, settings_routes,
     video_world_flexible_routes, virtualenv_routes,
@@ -130,6 +130,10 @@ pub fn build_router(state: SharedState) -> Router {
             get(monitor_routes::get_monitor_config).put(monitor_routes::update_monitor_config),
         )
         .route(
+            "/v1/cluster/monitor_config/check-grafana",
+            post(monitor_routes::check_grafana),
+        )
+        .route(
             "/v1/cluster/monitor_config/reset",
             post(monitor_routes::reset_monitor_config),
         )
@@ -185,6 +189,7 @@ pub fn build_router(state: SharedState) -> Router {
             "/v1/cluster/runtime-logs",
             get(runtime_log_routes::read_runtime_logs),
         )
+        .merge(log_center_routes::router(&state))
         // Model static routes MUST come before `/v1/models/:model_uid`
         .route(
             "/v1/models",

@@ -2,7 +2,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::AuditLogConfig;
+use crate::{AuditLogConfig, ElasticsearchConfig};
 
 /// All environment variables that can override writable state or download settings paths.
 /// Isolated tests and rollback drills MUST strip or explicitly override every variable here
@@ -29,6 +29,10 @@ pub const ISOLATED_STATE_ENV_VARS: &[&str] = &[
     "XINFERENCE_DOWNLOAD_MAX_ATTEMPTS",
     "XINFERENCE_HUB_DETECT_TIMEOUT",
     "XINFERENCE_MODEL_DOWNLOAD_WORKERS",
+    "XINFERENCE_ES_URL",
+    "XINFERENCE_ES_INDEX",
+    "XINFERENCE_MODEL_REQUEST_ES_INDEX",
+    "XINFERENCE_ES_AUTH",
 ];
 
 /// Semantic state classification so snapshot/restore never guesses SQLite DBs by filename suffix.
@@ -64,6 +68,7 @@ pub struct ResolvedStatePaths {
     /// Runtime and audit log directory, respecting `XINFERENCE_LOG_DIR`.
     pub log_dir: PathBuf,
     pub audit_log_config: AuditLogConfig,
+    pub elasticsearch_config: ElasticsearchConfig,
     /// `XINFERENCE_MODEL_DIR`: custom registrations live in `v2/<type>` with legacy `<type>`.
     pub custom_model_dir: PathBuf,
     pub custom_model_v2_dir: PathBuf,
@@ -190,6 +195,7 @@ impl ResolvedStatePaths {
         let writable_virtualenv_dir = lookup("XINFERENCE_WRITABLE_VIRTUALENV_DIR")
             .unwrap_or_else(|| Self::legacy_virtualenv_dir(&model_write_home));
         let audit_log_config = AuditLogConfig::from_lookup(&mut env_lookup);
+        let elasticsearch_config = ElasticsearchConfig::from_lookup(&mut env_lookup);
 
         Self {
             xinference_home: xinference_home.to_path_buf(),
@@ -203,6 +209,7 @@ impl ResolvedStatePaths {
             system_settings_file,
             log_dir,
             audit_log_config,
+            elasticsearch_config,
             custom_model_dir,
             custom_model_v2_dir,
             model_runtime_home: model_write_home,

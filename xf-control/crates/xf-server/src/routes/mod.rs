@@ -12,6 +12,7 @@ pub mod cluster_routes;
 pub mod embedding_rerank_routes;
 pub mod image_routes;
 pub mod llm_routes;
+pub(crate) mod log_center_routes;
 pub mod metrics_routes;
 pub mod model_lifecycle_routes;
 pub mod model_routes;

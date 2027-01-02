@@ -1,5 +1,6 @@
 pub mod abi_base_config;
 mod audit_log_config;
+pub mod elasticsearch_config;
 pub mod ipc_limits;
 mod model_load_timeouts;
 pub mod rate_limit_config;
@@ -8,6 +9,10 @@ pub mod runtime_config;
 
 pub use abi_base_config::AbiBaseConfig;
 pub use audit_log_config::AuditLogConfig;
+pub use elasticsearch_config::{
+    ElasticsearchConfig, DEFAULT_ES_INDEX, DEFAULT_ES_TIMEOUT_SECS,
+    DEFAULT_MODEL_REQUEST_ES_INDEX,
+};
 pub use model_load_timeouts::{ModelLoadTimeouts, ProvisionTimeouts};
 pub use ipc_limits::{
     IpcRuntimeConfig, DEFAULT_CANCEL_WAIT_WINDOW_MS, DEFAULT_DATA_CHUNK_BYTES,

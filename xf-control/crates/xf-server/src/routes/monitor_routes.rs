@@ -1,14 +1,23 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use xf_store::MonitorConfigError;
 
 use crate::app_state::SharedState;
 use crate::auth_guard::{require_auth, MaybePeerAddr};
+
+const GRAFANA_CHECK_TIMEOUT_SECS: u64 = 10;
+
+#[derive(Debug, Deserialize)]
+pub struct CheckGrafanaRequest {
+    pub grafana_url: String,
+}
 
 fn monitor_error_to_response(err: MonitorConfigError) -> Response {
     (
@@ -45,7 +54,7 @@ pub async fn get_ui_config(State(state): State<SharedState>) -> Response {
         "grafana_dashboards": dashboards,
         "grafana_dashboards_configured": configured,
         "cluster_name": mon.get("cluster_name").cloned().unwrap_or_default(),
-        "es_enabled": false,
+        "es_enabled": state.paths.elasticsearch_config.is_enabled(),
         "auth_advanced": state.auth.config().auth_enabled,
         "oidc_enabled": state.oidc.is_enabled(),
         "token_router_enabled": false,
@@ -167,6 +176,56 @@ pub async fn update_monitor_config(
     match state.monitor_config.update(&updates, username) {
         Ok(()) => Json(json!({ "status": "ok" })).into_response(),
         Err(e) => monitor_error_to_response(e),
+    }
+}
+
+/// `POST /v1/cluster/monitor_config/check-grafana` (`admin`).
+pub async fn check_grafana(
+    State(state): State<SharedState>,
+    peer: MaybePeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<CheckGrafanaRequest>,
+) -> Response {
+    if let Err(resp) = require_auth(
+        &state,
+        "POST",
+        "/v1/cluster/monitor_config/check-grafana",
+        &headers,
+        peer.0,
+        &["admin"],
+    ) {
+        return resp;
+    }
+    let grafana_url = body.grafana_url.trim_end_matches('/');
+    if grafana_url.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Grafana URL is empty" })),
+        )
+            .into_response();
+    }
+
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(GRAFANA_CHECK_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return Json(json!({ "ok": false, "error": err.to_string() })).into_response();
+        }
+    };
+
+    let health_url = format!("{grafana_url}/api/health");
+    match client.get(&health_url).send().await {
+        Ok(resp) => match resp.error_for_status() {
+            Ok(ok_resp) => match ok_resp.json::<Value>().await {
+                Ok(parsed) => Json(json!({ "ok": true, "body": parsed })).into_response(),
+                Err(err) => Json(json!({ "ok": false, "error": err.to_string() })).into_response(),
+            },
+            Err(err) => Json(json!({ "ok": false, "error": err.to_string() })).into_response(),
+        },
+        Err(err) => Json(json!({ "ok": false, "error": err.to_string() })).into_response(),
     }
 }
 
