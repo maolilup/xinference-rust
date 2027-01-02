@@ -10,13 +10,16 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 use thiserror::Error;
 use tokio::sync::{oneshot, watch};
-use xf_config::{AbiBaseConfig, IpcRuntimeConfig, ModelLoadTimeouts};
+use xf_config::{AbiBaseConfig, IdleSleepPolicy, IpcRuntimeConfig, ModelLoadTimeouts};
 use xf_process::{JobShutdownSummary, ResolvedVenv};
 use xf_store::{validate_model_uid, LaunchHistoryStore};
 
 use crate::dual_channel_session::{ReplicaStartOptions, RuntimeError};
 use crate::gpu_allocator::{detect_host_gpu_indices, plan_replica_gpus, ReplicaGpuPlan};
+use crate::idle_sleep::{ModelActivityTracker, ModelSleepState};
 use crate::launch_progress::LaunchReplicaProgress;
+
+mod idle_lifecycle;
 use crate::model_launch_params::{build_load_model_params, effective_model_engine, uses_upstream_engine_default};
 use crate::model_load_deadline::{MODEL_DOWNLOAD_STALLED, MODEL_INITIALIZATION_TIMEOUT, MODEL_LOAD_TOTAL_TIMEOUT};
 use crate::model_reload::{
@@ -134,6 +137,8 @@ pub struct LaunchModelRequest {
     #[serde(default)]
     pub max_in_flight: Option<usize>,
     #[serde(default)]
+    pub idle_sleep: Option<IdleSleepPolicy>,
+    #[serde(default)]
     pub extra_kwargs: Map<String, Value>,
 }
 
@@ -157,6 +162,7 @@ const LAUNCH_KNOWN_KEYS: &[&str] = &[
     "adapter_mode",
     "require_xinference_v420",
     "max_in_flight",
+    "idle_sleep",
     "model_python_executable",
 ];
 
@@ -191,6 +197,16 @@ impl LaunchModelRequest {
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => {
                 return Err("enable_virtual_env must be a boolean or null".to_string());
+            }
+        };
+
+        let idle_sleep = match obj.get("idle_sleep") {
+            None | Some(Value::Null) => None,
+            Some(val) => {
+                let policy: IdleSleepPolicy = serde_json::from_value(val.clone())
+                    .map_err(|e| format!("Invalid idle_sleep configuration: {e}"))?;
+                policy.validate()?;
+                Some(policy)
             }
         };
 
@@ -241,6 +257,7 @@ impl LaunchModelRequest {
                 .get("require_xinference_v420")
                 .and_then(Value::as_bool),
             max_in_flight,
+            idle_sleep,
             extra_kwargs,
         })
     }
@@ -346,10 +363,16 @@ struct ActiveModelRecord {
     model_format: Option<String>,
     quantization: Option<String>,
     exclusive_gpu: bool,
+    gpu_committed: bool,
+    gpu_plans: Vec<ReplicaGpuPlan>,
+    scaled_venvs: HashMap<usize, ResolvedVenv>,
     resolved_venv: ResolvedVenv,
     adapter_mode: String,
     require_v420: bool,
     launch_req: LaunchModelRequest,
+    idle_sleep: IdleSleepPolicy,
+    sleep_state: ModelSleepState,
+    activity: Arc<ModelActivityTracker>,
     metadata: Value,
     replicas: Vec<ActiveReplica>,
     rr_cursor: AtomicUsize,
@@ -357,6 +380,13 @@ struct ActiveModelRecord {
 
 impl ActiveModelRecord {
     fn all_gpu_indices(&self) -> Vec<String> {
+        if self.replicas.is_empty() {
+            return self
+                .gpu_plans
+                .iter()
+                .flat_map(|p| p.gpu_indices.iter().cloned())
+                .collect();
+        }
         self.replicas
             .iter()
             .flat_map(|r| r.gpu_indices.iter().cloned())
@@ -364,7 +394,11 @@ impl ActiveModelRecord {
     }
 
     fn sync_metadata_counts(&mut self) {
-        let count = self.replicas.len();
+        let count = if self.replicas.is_empty() {
+            self.gpu_plans.len().max(1)
+        } else {
+            self.replicas.len()
+        };
         let mut accel_set = Vec::new();
         for rep in &self.replicas {
             for g in &rep.gpu_indices {
@@ -376,6 +410,10 @@ impl ActiveModelRecord {
         if let Some(obj) = self.metadata.as_object_mut() {
             obj.insert("replica".into(), json!(count));
             obj.insert("accelerators".into(), json!(accel_set));
+            obj.insert("status".into(), json!(self.sleep_state.as_str()));
+            if self.idle_sleep.enabled {
+                obj.insert("idle_sleep".into(), json!(self.idle_sleep));
+            }
         }
     }
 }
@@ -584,6 +622,9 @@ impl ReplicaSupervisor {
                 "replica must be >= 1".to_string(),
             ));
         }
+        if let Some(ref policy) = req.idle_sleep {
+            policy.validate().map_err(SupervisorError::BadRequest)?;
+        }
         let replica_count = req.replica.unwrap_or(1);
 
         let host_gpus = self.effective_host_gpus();
@@ -727,6 +768,7 @@ impl ReplicaSupervisor {
             Ok((replicas, metadata, resolved_venv, adapter_mode, require_v420)) => {
                 let (_, committed_excl) = guard.commit();
                 let replica_count = replicas.len();
+                let idle_sleep = req.idle_sleep.clone().unwrap_or_default();
                 let mut record = ActiveModelRecord {
                     model_uid: model_uid.clone(),
                     model_type: req.model_type.clone(),
@@ -735,10 +777,16 @@ impl ReplicaSupervisor {
                     model_format: req.model_format.clone(),
                     quantization: req.quantization.clone(),
                     exclusive_gpu: committed_excl,
+                    gpu_committed: true,
+                    gpu_plans,
+                    scaled_venvs: HashMap::new(),
                     resolved_venv,
                     adapter_mode,
                     require_v420,
                     launch_req: req,
+                    idle_sleep,
+                    sleep_state: ModelSleepState::Ready,
+                    activity: Arc::new(ModelActivityTracker::new()),
                     metadata,
                     replicas,
                     rr_cursor: AtomicUsize::new(0),
@@ -1419,12 +1467,12 @@ impl ReplicaSupervisor {
         };
         self.pending_launches.write().unwrap().remove(model_uid);
 
-        let (sessions, gpu_indices, exclusive_gpu) = {
+        let (sessions, gpu_indices, exclusive_gpu, gpu_committed) = {
             let mut rec = rec_arc.write().unwrap();
             let gpus = rec.all_gpu_indices();
             let sessions: Vec<Arc<MultiplexedSession>> =
                 rec.replicas.drain(..).map(|r| r.session).collect();
-            (sessions, gpus, rec.exclusive_gpu)
+            (sessions, gpus, rec.exclusive_gpu, rec.gpu_committed)
         };
 
         let mut last_summary = JobShutdownSummary {
@@ -1461,8 +1509,10 @@ impl ReplicaSupervisor {
         if let Some(err) = first_err {
             return Err(SupervisorError::Runtime(err));
         }
-        self.coordinator
-            .release_committed(model_uid, &gpu_indices, exclusive_gpu);
+        if gpu_committed {
+            self.coordinator
+                .release_committed(model_uid, &gpu_indices, exclusive_gpu);
+        }
         self.coordinator
             .record_event(model_uid, "INFO", format!("Terminated model {model_uid}"));
         Ok(last_summary)
@@ -1506,8 +1556,8 @@ impl ReplicaSupervisor {
     }
 
     pub fn instance_status(&self, model_uid: &str) -> Option<String> {
-        if self.models.read().unwrap().contains_key(model_uid) {
-            return Some("READY".to_string());
+        if let Some(rec_arc) = self.models.read().unwrap().get(model_uid) {
+            return Some(rec_arc.read().unwrap().sleep_state.as_str().to_string());
         }
         self.pending_launches
             .read()
@@ -1567,8 +1617,12 @@ impl ReplicaSupervisor {
                         model_version: rec.launch_req.model_version.clone(),
                         model_format: rec.model_format.clone(),
                         quantization: rec.quantization.clone(),
-                        replica: rec.replicas.len(),
-                        status: "READY".to_string(),
+                        replica: if rec.replicas.is_empty() {
+                            rec.gpu_plans.len().max(1)
+                        } else {
+                            rec.replicas.len()
+                        },
+                        status: rec.sleep_state.as_str().to_string(),
                         pids: rec.replicas.iter().map(|r| r.session.child_pid()).collect(),
                     },
                 );
@@ -1610,7 +1664,8 @@ impl ReplicaSupervisor {
         params: Value,
         wait: Duration,
     ) -> Result<Value, SupervisorError> {
-        let (session, _) = self.pick_session(model_uid, expected_type)?;
+        let (session, _, _activity_guard) =
+            self.pick_session_or_wake(model_uid, expected_type).await?;
         self.sdapi_requests
             .invoke(session, model_uid, request_id, method, params, wait)
             .await
@@ -1693,7 +1748,7 @@ impl ReplicaSupervisor {
         params: Value,
         wait: Duration,
     ) -> Result<Value, SupervisorError> {
-        let (session, _) = self.pick_session(model_uid, Some("image"))?;
+        let (session, _, _activity) = self.pick_session_or_wake(model_uid, Some("image")).await?;
         self.sdapi_requests
             .invoke(session, model_uid, request_id, method, params, wait)
             .await
@@ -1798,6 +1853,9 @@ impl ReplicaSupervisor {
                 .get(model_uid)
                 .ok_or_else(|| SupervisorError::BadRequest(format!("Model `{model_uid}` not found")))?;
             let rec = rec_arc.read().unwrap();
+            if rec.sleep_state != ModelSleepState::Ready {
+                return Err(SupervisorError::Conflict("Wake the sleeping model before changing replicas or reloading".into()));
+            }
             if rec.replicas.is_empty() {
                 return Err(SupervisorError::BadRequest(format!(
                     "No active replicas for model `{model_uid}`"
@@ -1934,6 +1992,13 @@ impl ReplicaSupervisor {
         let maybe_rec = self.models.read().unwrap().get(model_uid).cloned();
         if let Some(rec_arc) = maybe_rec {
             let mut rec = rec_arc.write().unwrap();
+            // Publish only after every new replica has loaded. Preserve the
+            // effective engine and environment even for mixed CPU/CUDA plans.
+            for (mut plan, active) in plans.into_iter().zip(&added) {
+                plan.model_engine = active.model_engine.clone();
+                rec.scaled_venvs.insert(plan.replica_id, resolved_venv.clone());
+                rec.gpu_plans.push(plan);
+            }
             rec.replicas.extend(added);
             rec.sync_metadata_counts();
             self.coordinator
@@ -1981,11 +2046,16 @@ impl ReplicaSupervisor {
                 .ok_or_else(|| SupervisorError::BadRequest(format!("Model `{model_uid}` not found")))?
                 .clone();
             let mut rec = rec_arc.write().unwrap();
+            if rec.sleep_state != ModelSleepState::Ready {
+                return Err(SupervisorError::Conflict("Wake the sleeping model before changing replicas or reloading".into()));
+            }
             let Some(pos) = rec.replicas.iter().position(|r| r.replica_id == replica_id) else {
                 return Err(SupervisorError::BadRequest(format!(
                     "Replica `{replica_id}` not found for model `{model_uid}`"
                 )));
             };
+            rec.gpu_plans.retain(|plan| plan.replica_id != replica_id);
+            rec.scaled_venvs.remove(&replica_id);
             let removed = rec.replicas.remove(pos);
             let remaining = rec.replicas.len();
             let excl = rec.exclusive_gpu;
@@ -2082,6 +2152,9 @@ impl ReplicaSupervisor {
                 SupervisorError::BadRequest(format!("Model not found: {model_uid}"))
             })?;
             let rec = rec_arc.read().unwrap();
+            if rec.sleep_state != ModelSleepState::Ready {
+                return Err(SupervisorError::Conflict("Wake the sleeping model before changing replicas or reloading".into()));
+            }
             if rec.replicas.is_empty() {
                 return Err(SupervisorError::BadRequest(format!(
                     "No active replicas for model: {model_uid}"
@@ -2780,6 +2853,7 @@ mod tests {
             adapter_mode: None,
             require_xinference_v420: None,
             max_in_flight: None,
+            idle_sleep: None,
             extra_kwargs: serde_json::Map::new(),
         };
         let err = sup.resolve_model_venv(&req).unwrap_err();
@@ -2853,6 +2927,7 @@ mod tests {
             adapter_mode: None,
             require_xinference_v420: None,
             max_in_flight: None,
+            idle_sleep: None,
             extra_kwargs: serde_json::Map::new(),
         };
         assert!(matches!(
@@ -2918,6 +2993,7 @@ mod tests {
             adapter_mode: Some("mock".to_string()),
             require_xinference_v420: None,
             max_in_flight: None,
+            idle_sleep: None,
             extra_kwargs: serde_json::Map::new(),
         };
         assert!(matches!(

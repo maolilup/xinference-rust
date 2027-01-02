@@ -48,10 +48,11 @@ pub async fn get_audio_capabilities(
     if let Err(resp) = check_model_access(principal.as_ref(), &model_uid, Some("audio")) {
         return resp;
     }
-    let (session, _) = match state.supervisor.pick_session(&model_uid, Some("audio")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
+    let (session, _, _activity) =
+        match state.supervisor.pick_session_or_wake(&model_uid, Some("audio")).await {
+            Ok(s) => s,
+            Err(e) => return supervisor_error_to_response(e),
+        };
     match session
         .invoke_unary("audio_capabilities", json!({}), Duration::from_secs(30))
         .await
@@ -249,10 +250,11 @@ pub async fn create_speech(
     if let Err(resp) = check_model_access(principal.as_ref(), &model_uid, Some("audio")) {
         return resp;
     }
-    let (session, meta) = match state.supervisor.pick_session(&model_uid, Some("audio")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
+    let (session, meta, activity) =
+        match state.supervisor.pick_session_or_wake(&model_uid, Some("audio")).await {
+            Ok(s) => s,
+            Err(e) => return supervisor_error_to_response(e),
+        };
 
     let params = json!({
         "model": model_uid,
@@ -281,31 +283,34 @@ pub async fn create_speech(
     if stream_mode {
         // Streaming audio: each binary frame arrives <= 64 KiB; dropping the HTTP response
         // drops `ipc_stream` and immediately sends Control `CANCEL` to abort synthesis!
-        let byte_stream = stream::unfold((ipc_stream, guard), |(mut st, mut g)| async move {
-            loop {
-                match st.next_event().await {
-                    Some(StreamEvent::ChunkBinary(b)) => {
-                        return Some((Ok::<Bytes, std::io::Error>(b), (st, g)))
-                    }
-                    Some(StreamEvent::ChunkJson(_)) => continue,
-                    Some(StreamEvent::End(_)) | None => return None,
-                    Some(StreamEvent::Error { message, .. }) => {
-                        g.mark_error();
-                        return Some((
-                            Err(std::io::Error::new(std::io::ErrorKind::Other, message)),
-                            (st, g),
-                        ));
-                    }
-                    Some(StreamEvent::GenerationInvalidated(r)) => {
-                        g.mark_error();
-                        return Some((
-                            Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, r)),
-                            (st, g),
-                        ));
+        let byte_stream = stream::unfold(
+            (ipc_stream, guard, activity),
+            |(mut st, mut g, act)| async move {
+                loop {
+                    match st.next_event().await {
+                        Some(StreamEvent::ChunkBinary(b)) => {
+                            return Some((Ok::<Bytes, std::io::Error>(b), (st, g, act)))
+                        }
+                        Some(StreamEvent::ChunkJson(_)) => continue,
+                        Some(StreamEvent::End(_)) | None => return None,
+                        Some(StreamEvent::Error { message, .. }) => {
+                            g.mark_error();
+                            return Some((
+                                Err(std::io::Error::new(std::io::ErrorKind::Other, message)),
+                                (st, g, act),
+                            ));
+                        }
+                        Some(StreamEvent::GenerationInvalidated(r)) => {
+                            g.mark_error();
+                            return Some((
+                                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, r)),
+                                (st, g, act),
+                            ));
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
         let mut resp = Response::new(Body::from_stream(byte_stream));
         resp.headers_mut().insert(
             header::CONTENT_TYPE,

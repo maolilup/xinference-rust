@@ -202,6 +202,16 @@ def _register_worker_43(
         llm = importlib.import_module("xinference.model.llm")
     if mark:
         mark("llm_import_ms")
+    # WARM keeps this dedicated worker and its completed 4.3 registration.
+    # Never infer ownership from a non-empty engine table alone.
+    if (
+        getattr(llm, "_xf_worker_registration", None) == (model_name, canonical_engine)
+        and set(llm.SUPPORTED_ENGINES) == {canonical_engine}
+        and model_name in llm.LLM_ENGINES
+    ):
+        if mark:
+            mark("registry_reuse_ms")
+        return True
     if llm.SUPPORTED_ENGINES or not callable(getattr(llm, "_ensure_model_metadata", None)):
         return False
 
@@ -237,6 +247,7 @@ def _register_worker_43(
     llm.LLM_ENGINES.update(engines)
     llm.LLM_VERSION_INFOS.clear()
     llm.LLM_VERSION_INFOS.update(versions)
+    llm._xf_worker_registration = (model_name, canonical_engine)
     return True
 
 

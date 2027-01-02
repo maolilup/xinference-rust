@@ -348,6 +348,9 @@ async fn run_server(args: CliArgs) -> anyhow::Result<()> {
     let autostart = Arc::new(AutostartScheduler::new(supervisor.clone(), history.clone()));
     let _autostart_handle = autostart.spawn_background();
     autostart.trigger();
+    let _idle_reaper = supervisor.spawn_idle_reaper(std::time::Duration::from_millis(
+        xf_config::DEFAULT_IDLE_REAPER_POLL_MS,
+    ));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 

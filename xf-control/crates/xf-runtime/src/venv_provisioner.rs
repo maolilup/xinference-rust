@@ -707,6 +707,7 @@ mod tests {
             adapter_mode: None,
             require_xinference_v420: None,
             max_in_flight: None,
+            idle_sleep: None,
             extra_kwargs: serde_json::Map::new(),
         }
     }

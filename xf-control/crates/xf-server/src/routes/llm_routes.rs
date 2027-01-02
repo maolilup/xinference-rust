@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::stream;
 use serde_json::{json, Value};
-use xf_runtime::{MultiplexedStream, StreamEvent};
+use xf_runtime::{ModelActivityGuard, MultiplexedStream, StreamEvent};
 
 use crate::app_state::SharedState;
 use crate::audit_middleware::{correlation_id, note_requested_model};
@@ -56,10 +56,11 @@ fn sse_from_multiplexed_stream(
     emit_done: bool,
     extra_request_id: Option<String>,
     metric_guard: RequestMetricGuard,
+    activity_guard: ModelActivityGuard,
 ) -> Response {
     let s = stream::unfold(
-        (ipc_stream, false, emit_done, metric_guard),
-        |(mut st, done_sent, send_done, mut guard)| async move {
+        (ipc_stream, false, emit_done, metric_guard, activity_guard),
+        |(mut st, done_sent, send_done, mut guard, activity)| async move {
             if done_sent {
                 return None;
             }
@@ -89,13 +90,19 @@ fn sse_from_multiplexed_stream(
                         let payload = v.get("sse_data").unwrap_or(&v);
                         Event::default().data(serde_json::to_string(payload).unwrap_or_default())
                     };
-                    Some((Ok::<Event, Infallible>(ev), (st, false, send_done, guard)))
+                    Some((
+                        Ok::<Event, Infallible>(ev),
+                        (st, false, send_done, guard, activity),
+                    ))
                 }
                 Some(StreamEvent::End(v)) => {
                     guard.record_ttft();
                     guard.record_usage_json(&v);
                     if send_done {
-                        Some((Ok(Event::default().data("[DONE]")), (st, true, false, guard)))
+                        Some((
+                            Ok(Event::default().data("[DONE]")),
+                            (st, true, false, guard, activity),
+                        ))
                     } else {
                         None
                     }
@@ -103,16 +110,16 @@ fn sse_from_multiplexed_stream(
                 Some(StreamEvent::Error { message, .. }) => {
                     guard.mark_error();
                     let ev = Event::default().data(json!({ "error": message }).to_string());
-                    Some((Ok(ev), (st, true, false, guard)))
+                    Some((Ok(ev), (st, true, false, guard, activity)))
                 }
                 Some(StreamEvent::GenerationInvalidated(reason)) => {
                     guard.mark_error();
                     let ev = Event::default().data(json!({ "error": reason }).to_string());
-                    Some((Ok(ev), (st, true, false, guard)))
+                    Some((Ok(ev), (st, true, false, guard, activity)))
                 }
                 Some(StreamEvent::ChunkBinary(_)) => Some((
                     Ok(Event::default().comment("bin")),
-                    (st, false, send_done, guard),
+                    (st, false, send_done, guard, activity),
                 )),
                 None => None,
             }
@@ -157,10 +164,11 @@ pub async fn create_chat_completion(
         return (StatusCode::NOT_IMPLEMENTED, Json(json!({ "detail": "logit_bias is not supported" }))).into_response();
     }
     let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let (session, meta) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
+    let (session, meta, activity) =
+        match state.supervisor.pick_session_or_wake(model_uid, Some("LLM")).await {
+            Ok(s) => s,
+            Err(e) => return supervisor_error_to_response(e),
+        };
 
     let engine = meta.get("model_engine").and_then(Value::as_str).unwrap_or_default();
     let tools = obj.get("tools").and_then(Value::as_array).is_some_and(|v| !v.is_empty());
@@ -206,7 +214,7 @@ pub async fn create_chat_completion(
         .begin_request(model_uid, &meta, stream);
     if stream {
         match session.invoke_inference_stream(model_uid, "llm_chat", params).await {
-            Ok(st) => sse_from_multiplexed_stream(st, true, None, guard),
+            Ok(st) => sse_from_multiplexed_stream(st, true, None, guard, activity),
             Err(e) => {
                 guard.mark_error();
                 supervisor_error_to_response(e.into())
@@ -255,10 +263,11 @@ pub async fn create_completion(
     }
     let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    let (session, meta) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
+    let (session, meta, activity) =
+        match state.supervisor.pick_session_or_wake(model_uid, Some("LLM")).await {
+            Ok(s) => s,
+            Err(e) => return supervisor_error_to_response(e),
+        };
 
     let mut gen_cfg = serde_json::Map::new();
     for (k, v) in obj {
@@ -277,7 +286,7 @@ pub async fn create_completion(
         .begin_request(model_uid, &meta, stream);
     if stream {
         match session.invoke_inference_stream(model_uid, "llm_completions", params).await {
-            Ok(st) => sse_from_multiplexed_stream(st, false, None, guard),
+            Ok(st) => sse_from_multiplexed_stream(st, false, None, guard, activity),
             Err(e) => {
                 guard.mark_error();
                 supervisor_error_to_response(e.into())
@@ -342,16 +351,17 @@ pub async fn create_response(
     }
     let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    let (session, meta) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
-        Ok(s) => s,
-        Err(e) => {
-            let status = match e {
-                xf_runtime::SupervisorError::ModelNotFound(_) => StatusCode::NOT_FOUND,
-                _ => StatusCode::BAD_REQUEST,
-            };
-            return responses_error(status, "model_not_found", "invalid_request_error", Some("model"), e.to_string());
-        }
-    };
+    let (session, meta, activity) =
+        match state.supervisor.pick_session_or_wake(model_uid, Some("LLM")).await {
+            Ok(s) => s,
+            Err(e) => {
+                let status = match e {
+                    xf_runtime::SupervisorError::ModelNotFound(_) => StatusCode::NOT_FOUND,
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                return responses_error(status, "model_not_found", "invalid_request_error", Some("model"), e.to_string());
+            }
+        };
 
     let params = json!({ "body": body });
     let mut guard = state
@@ -359,7 +369,7 @@ pub async fn create_response(
         .begin_request(model_uid, &meta, stream);
     if stream {
         match session.invoke_inference_stream(model_uid, "llm_responses", params).await {
-            Ok(st) => sse_from_multiplexed_stream(st, false, None, guard),
+            Ok(st) => sse_from_multiplexed_stream(st, false, None, guard, activity),
             Err(e) => {
                 guard.mark_error();
                 responses_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "server_error", None, e.to_string())
@@ -448,16 +458,17 @@ async fn handle_anthropic_message(
     }
     let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    let (session, meta) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
-        Ok(s) => s,
-        Err(e) => {
-            let status = match e {
-                xf_runtime::SupervisorError::ModelNotFound(_) => StatusCode::NOT_FOUND,
-                _ => StatusCode::BAD_REQUEST,
-            };
-            return anthropic_error(status, "not_found_error", e.to_string(), &req_id);
-        }
-    };
+    let (session, meta, activity) =
+        match state.supervisor.pick_session_or_wake(model_uid, Some("LLM")).await {
+            Ok(s) => s,
+            Err(e) => {
+                let status = match e {
+                    xf_runtime::SupervisorError::ModelNotFound(_) => StatusCode::NOT_FOUND,
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                return anthropic_error(status, "not_found_error", e.to_string(), &req_id);
+            }
+        };
 
     let params = json!({ "body": body, "request_id": req_id });
     let mut guard = state
@@ -465,7 +476,7 @@ async fn handle_anthropic_message(
         .begin_request(model_uid, &meta, stream);
     if stream {
         match session.invoke_inference_stream(model_uid, "anthropic_messages", params).await {
-            Ok(st) => sse_from_multiplexed_stream(st, false, Some(req_id), guard),
+            Ok(st) => sse_from_multiplexed_stream(st, false, Some(req_id), guard, activity),
             Err(e) => {
                 guard.mark_error();
                 anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string(), &req_id)
@@ -553,10 +564,11 @@ async fn handle_anthropic_count_tokens(
     if let Err(resp) = check_model_access(principal.as_ref(), model_uid, Some("LLM")) {
         return resp;
     }
-    let (session, _) = match state.supervisor.pick_session(model_uid, Some("LLM")) {
-        Ok(s) => s,
-        Err(e) => return anthropic_error(StatusCode::NOT_FOUND, "not_found_error", e.to_string(), &req_id),
-    };
+    let (session, _, _activity) =
+        match state.supervisor.pick_session_or_wake(model_uid, Some("LLM")).await {
+            Ok(s) => s,
+            Err(e) => return anthropic_error(StatusCode::NOT_FOUND, "not_found_error", e.to_string(), &req_id),
+        };
 
     match session
         .invoke_unary("anthropic_count_tokens", json!({ "body": body }), INFERENCE_TIMEOUT)

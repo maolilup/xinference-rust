@@ -133,7 +133,7 @@ pub async fn sdapi_options(
     if let Err(resp) = check_model_access(principal.as_ref(), model_uid, Some("image")) {
         return resp;
     }
-    match state.supervisor.pick_session(model_uid, Some("image")) {
+    match state.supervisor.pick_session_or_wake(model_uid, Some("image")).await {
         Ok(_) => StatusCode::OK.into_response(),
         Err(e) => supervisor_error_to_response(e),
     }
@@ -461,7 +461,9 @@ pub async fn controlnet_model_list(
     }
     let mut combined: Vec<Value> = Vec::new();
     for uid in sd_models {
-        if let Ok((session, _)) = state.supervisor.pick_session(&uid, Some("image")) {
+        if let Ok((session, _, _activity)) =
+            state.supervisor.pick_session_or_wake(&uid, Some("image")).await
+        {
             if let Ok(res) = session
                 .invoke_unary("controlnet_model_list", json!({}), SDAPI_TIMEOUT)
                 .await
@@ -496,10 +498,11 @@ async fn invoke_first_sd_controlnet(
         )
             .into_response();
     };
-    let (session, _) = match state.supervisor.pick_session(first_uid, Some("image")) {
-        Ok(s) => s,
-        Err(e) => return supervisor_error_to_response(e),
-    };
+    let (session, _, _activity) =
+        match state.supervisor.pick_session_or_wake(first_uid, Some("image")).await {
+            Ok(s) => s,
+            Err(e) => return supervisor_error_to_response(e),
+        };
     match session.invoke_unary(ipc_method, params, SDAPI_TIMEOUT).await {
         Ok(res) => Json(res).into_response(),
         Err(e) => supervisor_error_to_response(e.into()),

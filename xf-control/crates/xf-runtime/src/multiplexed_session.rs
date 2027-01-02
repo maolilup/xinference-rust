@@ -503,6 +503,11 @@ impl MultiplexedSession {
         self.demux.lock().unwrap().invalidated_reason.is_none()
     }
 
+    pub fn active_request_count(&self) -> usize {
+        let st = self.demux.lock().unwrap();
+        st.in_flight.len() + st.pending_responses.len()
+    }
+
     pub async fn wait_generation_invalidated(&self, wait: Duration) -> Result<String, RuntimeError> {
         let mut rx = self.invalidation_rx.clone();
         if let Some(reason) = rx.borrow().clone() {

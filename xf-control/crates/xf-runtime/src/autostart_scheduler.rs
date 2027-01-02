@@ -132,7 +132,7 @@ impl AutostartScheduler {
             }
 
             if let Some(inst_status) = self.supervisor.instance_status(&uid) {
-                if inst_status == "READY" {
+                if matches!(inst_status.as_str(), "READY" | "WARM" | "COLD") {
                     let mut guard = self.states.lock().unwrap();
                     let st = guard
                         .entry(uid.clone())
@@ -140,7 +140,8 @@ impl AutostartScheduler {
                     st.status = "active".to_string();
                     st.attempts = 0;
                     st.last_error = None;
-                    st.message = None;
+                    st.message = (inst_status != "READY")
+                        .then(|| format!("Model is sleeping ({inst_status})"));
                     continue;
                 }
                 if matches!(inst_status.as_str(), "CREATING" | "LOADING" | "CANCELLING") {
@@ -210,7 +211,16 @@ impl AutostartScheduler {
                 st.message = Some("Launching autostart model".to_string());
             }
 
-            match self.supervisor.start_launch_model(req, true).await {
+            let restore_on_demand = req
+                .idle_sleep
+                .as_ref()
+                .is_some_and(|p| p.enabled && p.restore_on_demand);
+            let launch_res = if restore_on_demand {
+                self.supervisor.register_cold_model(req).await
+            } else {
+                self.supervisor.start_launch_model(req, true).await
+            };
+            match launch_res {
                 Ok(_) => {
                     let mut guard = self.states.lock().unwrap();
                     let Some(st) = guard.get_mut(&uid) else {
@@ -220,7 +230,8 @@ impl AutostartScheduler {
                     st.attempts = 0;
                     st.last_started_ts = Some(now_ts());
                     st.last_error = None;
-                    st.message = None;
+                    st.message = restore_on_demand
+                        .then(|| "Restored as COLD (on-demand)".to_string());
                 }
                 Err(err) => {
                     tracing::warn!(model_uid = ?uid, error_kind = err.diagnostic_kind(), "Autostart launch failed");

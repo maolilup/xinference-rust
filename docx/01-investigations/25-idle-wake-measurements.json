@@ -1,0 +1,122 @@
+[
+  {
+    "model": "Hy-MT3-7B",
+    "base": 1659,
+    "launch_s": 10.422,
+    "pid": 34844,
+    "infer_s": 0.171,
+    "ready": 6938,
+    "warm": 1710,
+    "wake_infer_s": 25.906,
+    "reloaded": 6934,
+    "end": 1560,
+    "passed": true,
+    "before_registry_fix": true,
+    "trace": [
+      "2027-01-02T11:38:30.522667Z  INFO xf_runtime::worker_progress: Model environment ready model_uid=\"idleprobe\" engine=Some(\"llama.cpp\") environment=Existing venv_reused=true environment_ms=983.126",
+      "2027-01-02T11:38:39.896819Z  INFO xf_runtime::worker_progress: Model load timing worker_id=\"idleprobe-rep0\" generation=1 registration=\"single_engine\" single_engine_hit=true spawn_hello_ms=421.891 load_rpc_ms=8951.449 register_ms=4228.73 bootstrap_ms=2505.934 llm_import_ms=518.198 engine_import_ms=9.39 metadata_ms=1092.365 registry_finish_ms=88.851 create_ms=12.43 model_load_ms=4706.36 post_load_ms=0.261 bootstrap_cpu_ms=2250.0 bootstrap_read_ops=1214 bootstrap_read_bytes=15319176 llm_import_cpu_ms=453.125 llm_import_read_ops=290 llm_import_read_bytes=2669706 torch_loaded=false openai_loaded=false gguf_cache_hit=false gpu_estimate_ok=true gpu_estimate_ms=216.975",
+      "2027-01-02T11:38:40.083541Z  INFO xf_runtime::worker_progress: Inference ended model_uid=\"idleprobe\" replica_model_uid=\"idleprobe-rep0\" method=\"llm_chat\" generation=1 request_seq=2 request_id=\"f37ac999-e19b-495a-8cae-b429b89f65f3\" output_tokens=4 chunks=0 binary_bytes=0 elapsed_ms=150 status=\"completed\"",
+      "2027-01-02T11:38:47.836228Z  INFO xf_runtime::worker_progress: Unloaded model weights for WARM sleep model_uid=\"idleprobe\" runtime_id=\"idleprobe-rep0\" unload_ms=848.004 reply=Object {\"_xf_timing\": Object {\"cuda_cleanup_ms\": Number(0.021), \"drain_ms\": Number(0.01), \"gc_ms\": Number(846.754), \"release_ms\": Number(0.016)}, \"status\": String(\"unloaded\"), \"unload_inner_ms\": Number(846.79)}",
+      "2027-01-02T11:39:14.539511Z  INFO xf_runtime::worker_progress: Model load timing worker_id=\"idleprobe-rep0\" generation=1 registration=\"full\" single_engine_hit=false spawn_hello_ms=0.0 load_rpc_ms=25727.591 register_ms=13857.02 bootstrap_ms=0.049 llm_import_ms=0.069 fallback_import_ms=0.022 registry_finish_ms=13856.714 create_ms=1.74 model_load_ms=11865.04 post_load_ms=2.037 bootstrap_cpu_ms=0.0 bootstrap_read_ops=0 bootstrap_read_bytes=0 llm_import_cpu_ms=0.0 llm_import_read_ops=0 llm_import_read_bytes=0 torch_loaded=true openai_loaded=false torch_import_ms=4068.714",
+      "2027-01-02T11:39:14.539709Z  INFO xf_runtime::worker_progress: Model woke from WARM model_uid=\"idleprobe\" wake_from_warm_ms=25729.249",
+      "2027-01-02T11:39:14.700619Z  INFO xf_runtime::worker_progress: Inference ended model_uid=\"idleprobe\" replica_model_uid=\"idleprobe-rep0\" method=\"llm_chat\" generation=1 request_seq=5 request_id=\"0a2850ed-62f0-4332-a479-2f9506123f02\" output_tokens=4 chunks=0 binary_bytes=0 elapsed_ms=159 status=\"completed\"",
+      "2027-01-02T11:39:16.576486Z  INFO xf_runtime::worker_progress: Model unload timing worker_id=\"idleprobe-rep0\" generation=1 unload_ok=true shutdown_ok=true forced_terminate=false unload_rpc_ms=877.866 shutdown_ms=721.878 drain_ms=0.009 release_ms=779.332 gc_ms=88.322 cuda_cleanup_ms=9.038"
+    ]
+  },
+  {
+    "model": "Hy-MT3-7B",
+    "base": 1558,
+    "launch_s": 9.266,
+    "pid": 16360,
+    "infer_s": 0.141,
+    "ready": 6933,
+    "warm": 1658,
+    "wake_infer_s": 3.984,
+    "reloaded": 6934,
+    "end": 1559,
+    "passed": true,
+    "before_registry_fix": false,
+    "trace": [
+      "2027-01-02T11:40:13.549714Z  INFO xf_runtime::worker_progress: Model environment ready model_uid=\"idleprobe\" engine=Some(\"llama.cpp\") environment=Existing venv_reused=true environment_ms=983.608",
+      "2027-01-02T11:40:21.779476Z  INFO xf_runtime::worker_progress: Model load timing worker_id=\"idleprobe-rep0\" generation=1 registration=\"single_engine\" single_engine_hit=true spawn_hello_ms=400.575 load_rpc_ms=7828.787 register_ms=4179.34 bootstrap_ms=2477.659 llm_import_ms=553.157 engine_import_ms=8.484 metadata_ms=1041.503 registry_finish_ms=86.359 create_ms=10.43 model_load_ms=3636.19 post_load_ms=0.171 bootstrap_cpu_ms=2296.875 bootstrap_read_ops=1216 bootstrap_read_bytes=15319176 llm_import_cpu_ms=500.0 llm_import_read_ops=290 llm_import_read_bytes=2669833 torch_loaded=false openai_loaded=false gguf_cache_hit=false gpu_estimate_ok=true gpu_estimate_ms=201.719",
+      "2027-01-02T11:40:21.952362Z  INFO xf_runtime::worker_progress: Inference ended model_uid=\"idleprobe\" replica_model_uid=\"idleprobe-rep0\" method=\"llm_chat\" generation=1 request_seq=2 request_id=\"eaf907be-2585-4b5f-8c1e-8bda11277d71\" output_tokens=4 chunks=0 binary_bytes=0 elapsed_ms=131 status=\"completed\"",
+      "2027-01-02T11:40:28.753224Z  INFO xf_runtime::worker_progress: Unloaded model weights for WARM sleep model_uid=\"idleprobe\" runtime_id=\"idleprobe-rep0\" unload_ms=762.91 reply=Object {\"_xf_timing\": Object {\"cuda_cleanup_ms\": Number(0.014), \"drain_ms\": Number(0.008), \"gc_ms\": Number(761.874), \"release_ms\": Number(0.013)}, \"status\": String(\"unloaded\"), \"unload_inner_ms\": Number(761.9)}",
+      "2027-01-02T11:40:33.466537Z  INFO xf_runtime::worker_progress: Model load timing worker_id=\"idleprobe-rep0\" generation=1 registration=\"single_engine\" single_engine_hit=true spawn_hello_ms=0.0 load_rpc_ms=3829.25 register_ms=0.19 bootstrap_ms=0.036 llm_import_ms=0.047 registry_finish_ms=0.005 create_ms=1.31 model_load_ms=3826.42 post_load_ms=0.151 bootstrap_cpu_ms=0.0 bootstrap_read_ops=0 bootstrap_read_bytes=0 llm_import_cpu_ms=0.0 llm_import_read_ops=0 llm_import_read_bytes=0 torch_loaded=false openai_loaded=false gguf_cache_hit=true gpu_estimate_ok=true gpu_estimate_ms=37.988",
+      "2027-01-02T11:40:33.466775Z  INFO xf_runtime::worker_progress: Model woke from WARM model_uid=\"idleprobe\" wake_from_warm_ms=3829.552",
+      "2027-01-02T11:40:33.598832Z  INFO xf_runtime::worker_progress: Inference ended model_uid=\"idleprobe\" replica_model_uid=\"idleprobe-rep0\" method=\"llm_chat\" generation=1 request_seq=5 request_id=\"0a9436a3-54f1-498d-bb48-a7c19b522085\" output_tokens=4 chunks=0 binary_bytes=0 elapsed_ms=131 status=\"completed\"",
+      "2027-01-02T11:40:35.060402Z  INFO xf_runtime::worker_progress: Model unload timing worker_id=\"idleprobe-rep0\" generation=1 unload_ok=true shutdown_ok=true forced_terminate=false unload_rpc_ms=923.893 shutdown_ms=323.488 drain_ms=0.008 release_ms=880.323 gc_ms=42.19 cuda_cleanup_ms=0.023"
+    ]
+  },
+  {
+    "model": "Hy-MT2-1.8B",
+    "base": 1593,
+    "launch_s": 17.109,
+    "pid": 18756,
+    "infer_s": 0.109,
+    "ready": 2953,
+    "warm": 1693,
+    "wake_infer_s": 1.25,
+    "reloaded": 2953,
+    "end": 1594,
+    "passed": true,
+    "before_registry_fix": false,
+    "trace": [
+      "2027-01-02T11:43:57.136559Z  INFO xf_runtime::worker_progress: Model environment ready model_uid=\"idleprobe\" engine=Some(\"llama.cpp\") environment=Existing venv_reused=true environment_ms=7427.856",
+      "2027-01-02T11:44:06.773831Z  INFO xf_runtime::worker_progress: Model load timing worker_id=\"idleprobe-rep0\" generation=1 registration=\"single_engine\" single_engine_hit=true spawn_hello_ms=484.631 load_rpc_ms=9152.324 register_ms=7498.37 bootstrap_ms=4276.622 llm_import_ms=906.587 engine_import_ms=9.064 metadata_ms=2207.046 registry_finish_ms=85.29 create_ms=11.16 model_load_ms=1640.53 post_load_ms=0.173 bootstrap_cpu_ms=2453.125 bootstrap_read_ops=1216 bootstrap_read_bytes=15319176 llm_import_cpu_ms=484.375 llm_import_read_ops=290 llm_import_read_bytes=2669833 torch_loaded=false openai_loaded=false gguf_cache_hit=false gpu_estimate_ok=true gpu_estimate_ms=208.49",
+      "2027-01-02T11:44:06.898178Z  INFO xf_runtime::worker_progress: Inference ended model_uid=\"idleprobe\" replica_model_uid=\"idleprobe-rep0\" method=\"llm_chat\" generation=1 request_seq=2 request_id=\"aa0524d1-a47d-496c-ae55-05686597a617\" output_tokens=3 chunks=0 binary_bytes=0 elapsed_ms=84 status=\"completed\"",
+      "2027-01-02T11:44:13.460455Z  INFO xf_runtime::worker_progress: Unloaded model weights for WARM sleep model_uid=\"idleprobe\" runtime_id=\"idleprobe-rep0\" unload_ms=243.254 reply=Object {\"_xf_timing\": Object {\"cuda_cleanup_ms\": Number(0.02), \"drain_ms\": Number(0.013), \"gc_ms\": Number(241.909), \"release_ms\": Number(0.016)}, \"status\": String(\"unloaded\"), \"unload_inner_ms\": Number(241.94)}",
+      "2027-01-02T11:44:15.474365Z  INFO xf_runtime::worker_progress: Model load timing worker_id=\"idleprobe-rep0\" generation=1 registration=\"single_engine\" single_engine_hit=true spawn_hello_ms=0.0 load_rpc_ms=1219.895 register_ms=0.2 bootstrap_ms=0.039 llm_import_ms=0.051 registry_finish_ms=0.005 create_ms=1.6 model_load_ms=1216.77 post_load_ms=0.159 bootstrap_cpu_ms=0.0 bootstrap_read_ops=0 bootstrap_read_bytes=0 llm_import_cpu_ms=0.0 llm_import_read_ops=0 llm_import_read_bytes=0 torch_loaded=false openai_loaded=false gguf_cache_hit=true gpu_estimate_ok=true gpu_estimate_ms=30.405",
+      "2027-01-02T11:44:15.474596Z  INFO xf_runtime::worker_progress: Model woke from WARM model_uid=\"idleprobe\" wake_from_warm_ms=1220.217",
+      "2027-01-02T11:44:15.512628Z  INFO xf_runtime::worker_progress: Inference ended model_uid=\"idleprobe\" replica_model_uid=\"idleprobe-rep0\" method=\"llm_chat\" generation=1 request_seq=5 request_id=\"c39ee837-004f-4e2d-8a90-fa77b6f26ea1\" output_tokens=3 chunks=0 binary_bytes=0 elapsed_ms=37 status=\"completed\"",
+      "2027-01-02T11:44:16.199562Z  INFO xf_runtime::worker_progress: Model unload timing worker_id=\"idleprobe-rep0\" generation=1 unload_ok=true shutdown_ok=true forced_terminate=false unload_rpc_ms=209.834 shutdown_ms=252.264 drain_ms=0.007 release_ms=178.474 gc_ms=30.393 cuda_cleanup_ms=0.019"
+    ]
+  },
+  {
+    "model": "whisper-small",
+    "base": 1594,
+    "launch_s": 25.578,
+    "pid": 21816,
+    "infer_s": 2.156,
+    "ready": 2514,
+    "warm": 1694,
+    "wake_infer_s": 2.032,
+    "reloaded": 2514,
+    "end": 1560,
+    "passed": true,
+    "before_registry_fix": false,
+    "trace": [
+      "2027-01-02T11:44:20.639781Z  INFO xf_runtime::worker_progress: Model environment ready model_uid=\"idleprobe\" engine=Some(\"Transformers\") environment=Existing venv_reused=true environment_ms=2.094",
+      "2027-01-02T11:44:46.175541Z  INFO xf_runtime::worker_progress: Model load timing worker_id=\"idleprobe-rep0\" generation=1 registration=\"full\" single_engine_hit=false spawn_hello_ms=429.447 load_rpc_ms=25106.065 register_ms=11220.81 bootstrap_ms=2533.729 fallback_import_ms=8115.269 registry_finish_ms=570.448 create_ms=20.13 model_load_ms=13862.47 post_load_ms=0.823",
+      "2027-01-02T11:44:48.349850Z  INFO xf_runtime::worker_progress: Inference ended model_uid=\"idleprobe\" replica_model_uid=\"idleprobe-rep0\" method=\"transcribe\" generation=1 request_seq=2 request_id=\"3ee5162b-f653-4e06-814a-bceb54fe6afa\" chunks=0 binary_bytes=0 elapsed_ms=2134 status=\"completed\"",
+      "2027-01-02T11:44:55.368320Z  INFO xf_runtime::worker_progress: Unloaded model weights for WARM sleep model_uid=\"idleprobe\" runtime_id=\"idleprobe-rep0\" unload_ms=215.16 reply=Object {\"_xf_timing\": Object {\"cuda_cleanup_ms\": Number(14.778), \"drain_ms\": Number(0.038), \"gc_ms\": Number(198.373), \"release_ms\": Number(0.109)}, \"status\": String(\"unloaded\"), \"unload_inner_ms\": Number(213.25)}",
+      "2027-01-02T11:44:57.919549Z  INFO xf_runtime::worker_progress: Model load timing worker_id=\"idleprobe-rep0\" generation=1 registration=\"full\" single_engine_hit=false spawn_hello_ms=0.0 load_rpc_ms=1686.352 register_ms=22.81 bootstrap_ms=0.034 fallback_import_ms=0.016 registry_finish_ms=22.736 create_ms=1.14 model_load_ms=1660.34 post_load_ms=0.583",
+      "2027-01-02T11:44:57.919743Z  INFO xf_runtime::worker_progress: Model woke from WARM model_uid=\"idleprobe\" wake_from_warm_ms=1686.676",
+      "2027-01-02T11:44:58.236536Z  INFO xf_runtime::worker_progress: Inference ended model_uid=\"idleprobe\" replica_model_uid=\"idleprobe-rep0\" method=\"transcribe\" generation=1 request_seq=5 request_id=\"fa0d0275-93ab-432b-a559-610f1b97fd47\" chunks=0 binary_bytes=0 elapsed_ms=315 status=\"completed\"",
+      "2027-01-02T11:44:59.952024Z  INFO xf_runtime::worker_progress: Model unload timing worker_id=\"idleprobe-rep0\" generation=1 unload_ok=true shutdown_ok=true forced_terminate=false unload_rpc_ms=209.188 shutdown_ms=1260.805 drain_ms=0.008 release_ms=0.021 gc_ms=198.186 cuda_cleanup_ms=9.739"
+    ]
+  },
+  {
+    "model": "stable-diffusion-v1.5",
+    "base": 1560,
+    "launch_s": 58.875,
+    "pid": 35748,
+    "infer_s": 1.531,
+    "ready": 4365,
+    "warm": 1695,
+    "wake_infer_s": 4.203,
+    "reloaded": 4375,
+    "end": 1560,
+    "passed": true,
+    "before_registry_fix": false,
+    "trace": [
+      "2027-01-02T11:42:08.023122Z  INFO xf_runtime::worker_progress: Model environment ready model_uid=\"idleprobe\" engine=Some(\"diffusers\") environment=Existing venv_reused=true environment_ms=856.937",
+      "2027-01-02T11:43:06.000834Z  INFO xf_runtime::worker_progress: Model load timing worker_id=\"idleprobe-rep0\" generation=1 registration=\"full\" single_engine_hit=false spawn_hello_ms=406.775 load_rpc_ms=57570.664 register_ms=28309.05 bootstrap_ms=2489.655 fallback_import_ms=7954.424 registry_finish_ms=17863.538 create_ms=2.91 model_load_ms=29256.52 post_load_ms=0.378",
+      "2027-01-02T11:43:07.548296Z  INFO xf_runtime::worker_progress: Inference ended model_uid=\"idleprobe\" replica_model_uid=\"idleprobe-rep0\" method=\"sdapi_txt2img\" generation=1 request_seq=2 request_id=\"8da39e2a-5039-4abd-8f70-cbcb4cabc238\" chunks=0 binary_bytes=0 elapsed_ms=1508 status=\"completed\"",
+      "2027-01-02T11:43:13.913245Z  INFO xf_runtime::worker_progress: Unloaded model weights for WARM sleep model_uid=\"idleprobe\" runtime_id=\"idleprobe-rep0\" unload_ms=254.334 reply=Object {\"_xf_timing\": Object {\"cuda_cleanup_ms\": Number(33.593), \"drain_ms\": Number(0.009), \"gc_ms\": Number(207.017), \"release_ms\": Number(11.773)}, \"status\": String(\"unloaded\"), \"unload_inner_ms\": Number(252.38)}",
+      "2027-01-02T11:43:18.583858Z  INFO xf_runtime::worker_progress: Model load timing worker_id=\"idleprobe-rep0\" generation=1 registration=\"full\" single_engine_hit=false spawn_hello_ms=0.0 load_rpc_ms=3618.105 register_ms=30.45 bootstrap_ms=0.046 fallback_import_ms=0.024 registry_finish_ms=30.353 create_ms=1.01 model_load_ms=3584.13 post_load_ms=0.478",
+      "2027-01-02T11:43:18.584071Z  INFO xf_runtime::worker_progress: Model woke from WARM model_uid=\"idleprobe\" wake_from_warm_ms=3618.456",
+      "2027-01-02T11:43:19.151842Z  INFO xf_runtime::worker_progress: Inference ended model_uid=\"idleprobe\" replica_model_uid=\"idleprobe-rep0\" method=\"sdapi_txt2img\" generation=1 request_seq=5 request_id=\"effa2c8f-0f2e-48ba-9aea-896b23c368e3\" chunks=0 binary_bytes=0 elapsed_ms=567 status=\"completed\"",
+      "2027-01-02T11:43:20.954674Z  INFO xf_runtime::worker_progress: Model unload timing worker_id=\"idleprobe-rep0\" generation=1 unload_ok=true shutdown_ok=true forced_terminate=false unload_rpc_ms=213.917 shutdown_ms=1349.205 drain_ms=0.008 release_ms=5.377 gc_ms=175.044 cuda_cleanup_ms=32.257"
+    ]
+  }
+]

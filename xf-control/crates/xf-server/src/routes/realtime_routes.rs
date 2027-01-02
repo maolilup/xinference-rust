@@ -240,10 +240,18 @@ async fn handle_realtime_socket(
         }
     };
 
+    let (candidates, _activity_guard) =
+        match state.supervisor.realtime_candidates_or_wake(&model_uid).await {
+            Ok(pair) => pair,
+            Err(_) => {
+                send_close_with_error(&mut client_ws, 1013, "endpoint_unavailable", "Model is not ready").await;
+                return;
+            }
+        };
     let deadline = tokio::time::Instant::now() + START_TIMEOUT;
     let mut busy = false;
     let mut selected = None;
-    for session in state.supervisor.realtime_candidates(&model_uid) {
+    for session in candidates {
         let request = session.invoke_unary(
             "get_realtime_endpoint",
             json!({"model_uid": model_uid, "subject": subject, "task": task}),

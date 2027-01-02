@@ -3,6 +3,7 @@ mod audit_log_config;
 mod model_request_log_config;
 pub use model_request_log_config::ModelRequestLogConfig;
 pub mod elasticsearch_config;
+pub mod idle_sleep_config;
 pub mod ipc_limits;
 mod model_load_timeouts;
 pub mod rate_limit_config;
@@ -14,6 +15,10 @@ pub use audit_log_config::AuditLogConfig;
 pub use elasticsearch_config::{
     ElasticsearchConfig, DEFAULT_ES_INDEX, DEFAULT_ES_TIMEOUT_SECS,
     DEFAULT_MODEL_REQUEST_ES_INDEX,
+};
+pub use idle_sleep_config::{
+    IdleSleepPolicy, DEFAULT_IDLE_EXIT_SECONDS, DEFAULT_IDLE_REAPER_POLL_MS,
+    DEFAULT_IDLE_UNLOAD_SECONDS, MAX_IDLE_TIMEOUT_SECONDS,
 };
 pub use model_load_timeouts::{ModelLoadTimeouts, ProvisionTimeouts};
 pub use ipc_limits::{
