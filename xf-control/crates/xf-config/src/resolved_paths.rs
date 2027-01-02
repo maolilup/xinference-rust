@@ -29,6 +29,13 @@ pub const ISOLATED_STATE_ENV_VARS: &[&str] = &[
     "XINFERENCE_DOWNLOAD_MAX_ATTEMPTS",
     "XINFERENCE_HUB_DETECT_TIMEOUT",
     "XINFERENCE_MODEL_DOWNLOAD_WORKERS",
+    "XINFERENCE_AUDIT_ES_INDEX",
+    "XINFERENCE_MODEL_REQUEST_LOG_FILE",
+    "XINFERENCE_MODEL_REQUEST_LOG_ENABLED",
+    "XINFERENCE_MODEL_REQUEST_LOG_MAX_BYTES",
+    "XINFERENCE_MODEL_REQUEST_LOG_BACKUP_COUNT",
+    "XINFERENCE_MODEL_REQUEST_LOG_RETENTION_DAYS",
+    "XINFERENCE_MODEL_REQUEST_LOG_BODY_MAX_BYTES",
     "XINFERENCE_ES_URL",
     "XINFERENCE_ES_INDEX",
     "XINFERENCE_MODEL_REQUEST_ES_INDEX",
@@ -67,6 +74,7 @@ pub struct ResolvedStatePaths {
     pub system_settings_file: PathBuf,
     /// Runtime and audit log directory, respecting `XINFERENCE_LOG_DIR`.
     pub log_dir: PathBuf,
+    pub model_request_log: crate::ModelRequestLogConfig,
     pub audit_log_config: AuditLogConfig,
     pub elasticsearch_config: ElasticsearchConfig,
     /// `XINFERENCE_MODEL_DIR`: custom registrations live in `v2/<type>` with legacy `<type>`.
@@ -194,6 +202,7 @@ impl ResolvedStatePaths {
             };
         let writable_virtualenv_dir = lookup("XINFERENCE_WRITABLE_VIRTUALENV_DIR")
             .unwrap_or_else(|| Self::legacy_virtualenv_dir(&model_write_home));
+        let model_request_log = crate::ModelRequestLogConfig::resolve(&log_dir, &mut env_lookup);
         let audit_log_config = AuditLogConfig::from_lookup(&mut env_lookup);
         let elasticsearch_config = ElasticsearchConfig::from_lookup(&mut env_lookup);
 
@@ -208,6 +217,7 @@ impl ResolvedStatePaths {
             monitor_config_db,
             system_settings_file,
             log_dir,
+            model_request_log,
             audit_log_config,
             elasticsearch_config,
             custom_model_dir,

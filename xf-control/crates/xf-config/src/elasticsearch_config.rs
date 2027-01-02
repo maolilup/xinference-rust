@@ -3,6 +3,7 @@ use std::fmt;
 use serde::Serialize;
 
 pub const DEFAULT_ES_INDEX: &str = "xinference-logs-*";
+pub const DEFAULT_AUDIT_ES_INDEX: &str = "xinference-audit-*";
 pub const DEFAULT_MODEL_REQUEST_ES_INDEX: &str = "xinference-model-request-*";
 pub const DEFAULT_ES_TIMEOUT_SECS: u64 = 10;
 
@@ -11,6 +12,7 @@ pub const DEFAULT_ES_TIMEOUT_SECS: u64 = 10;
 pub struct ElasticsearchConfig {
     pub url: String,
     pub index: String,
+    pub audit_index: String,
     pub model_request_index: String,
     /// `ApiKey <token>` or `username:password`. Never serialized to avoid credential leaks.
     #[serde(skip_serializing)]
@@ -23,7 +25,14 @@ impl fmt::Debug for ElasticsearchConfig {
             .field("url", &self.url)
             .field("index", &self.index)
             .field("model_request_index", &self.model_request_index)
-            .field("auth", &if self.auth.is_empty() { "" } else { "<redacted>" })
+            .field(
+                "auth",
+                &if self.auth.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
             .finish()
     }
 }
@@ -33,6 +42,7 @@ impl Default for ElasticsearchConfig {
         Self {
             url: String::new(),
             index: DEFAULT_ES_INDEX.to_string(),
+            audit_index: DEFAULT_AUDIT_ES_INDEX.into(),
             model_request_index: DEFAULT_MODEL_REQUEST_ES_INDEX.to_string(),
             auth: String::new(),
         }
@@ -53,6 +63,9 @@ impl ElasticsearchConfig {
             url,
             index,
             model_request_index,
+            audit_index: lookup("XINFERENCE_AUDIT_ES_INDEX")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_AUDIT_ES_INDEX.into()),
             auth,
         }
     }

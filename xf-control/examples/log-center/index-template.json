@@ -1,0 +1,19 @@
+{
+  "index_patterns": ["xinference-model-request-*", "xinference-audit-*", "xinference-logs-*"],
+  "template": {
+    "mappings": {
+      "dynamic_templates": [
+        {"labels": {"match_mapping_type": "string", "mapping": {"type": "keyword", "ignore_above": 1024}}}
+      ],
+      "properties": {
+        "@timestamp": {"type": "date"},
+        "request_id": {"type": "keyword"},
+        "event_type": {"type": "keyword"},
+        "message": {"type": "text"},
+        "request_body": {"type": "object", "enabled": false},
+        "request_body_omitted": {"type": "object", "enabled": false},
+        "request_body_raw": {"type": "text", "index": false}
+      }
+    }
+  }
+}

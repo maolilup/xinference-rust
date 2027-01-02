@@ -1,6 +1,8 @@
 mod api_key_metrics_middleware;
 pub mod app_state;
 mod audit_middleware;
+mod elasticsearch;
+mod model_request_log;
 pub mod auth_guard;
 pub mod benchmark_service;
 pub mod frontend;

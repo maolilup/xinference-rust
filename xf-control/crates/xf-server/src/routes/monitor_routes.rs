@@ -5,7 +5,6 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use xf_store::MonitorConfigError;
 
@@ -13,11 +12,6 @@ use crate::app_state::SharedState;
 use crate::auth_guard::{require_auth, MaybePeerAddr};
 
 const GRAFANA_CHECK_TIMEOUT_SECS: u64 = 10;
-
-#[derive(Debug, Deserialize)]
-pub struct CheckGrafanaRequest {
-    pub grafana_url: String,
-}
 
 fn monitor_error_to_response(err: MonitorConfigError) -> Response {
     (
@@ -179,12 +173,52 @@ pub async fn update_monitor_config(
     }
 }
 
+fn grafana_field(headers: &HeaderMap, bytes: &[u8]) -> Result<String, Value> {
+    let missing =
+        |loc: Value| json!({"type":"missing","loc":loc,"msg":"Field required","input":null});
+    if bytes.is_empty() {
+        return Err(missing(json!(["body"])));
+    }
+    let media = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if media != "application/json" && !media.ends_with("+json") {
+        return Err(
+            json!({"type":"model_attributes_type","loc":["body"],"msg":"Input should be a valid dictionary or object to extract fields from","input":String::from_utf8_lossy(bytes)}),
+        );
+    }
+    let body:Value=serde_json::from_slice(bytes).map_err(|e|{
+        let offset=if e.is_eof(){bytes.len()}else{bytes.split_inclusive(|b|*b==b'\n').take(e.line().saturating_sub(1)).map(|l|l.len()).sum::<usize>()+e.column().saturating_sub(1)};
+        json!({"type":"json_invalid","loc":["body",offset],"msg":"JSON decode error","input":{},"ctx":{"error":e.to_string()}})
+    })?;
+    if body.is_null() {
+        return Err(missing(json!(["body"])));
+    }
+    if !body.is_object() {
+        return Err(
+            json!({"type":"model_attributes_type","loc":["body"],"msg":"Input should be a valid dictionary or object to extract fields from","input":body}),
+        );
+    }
+    let Some(field) = body.get("grafana_url") else {
+        return Err(
+            json!({"type":"missing","loc":["body","grafana_url"],"msg":"Field required","input":body}),
+        );
+    };
+    field.as_str().map(str::to_owned).ok_or_else(||json!({"type":"string_type","loc":["body","grafana_url"],"msg":"Input should be a valid string","input":field}))
+}
+
 /// `POST /v1/cluster/monitor_config/check-grafana` (`admin`).
 pub async fn check_grafana(
     State(state): State<SharedState>,
     peer: MaybePeerAddr,
     headers: HeaderMap,
-    Json(body): Json<CheckGrafanaRequest>,
+    input: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Response {
     if let Err(resp) = require_auth(
         &state,
@@ -196,7 +230,21 @@ pub async fn check_grafana(
     ) {
         return resp;
     }
-    let grafana_url = body.grafana_url.trim_end_matches('/');
+    let bytes = match input {
+        Ok(bytes) => bytes,
+        Err(e) => return e.into_response(),
+    };
+    let url = match grafana_field(&headers, &bytes) {
+        Ok(url) => url,
+        Err(detail) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"detail":[detail]})),
+            )
+                .into_response()
+        }
+    };
+    let grafana_url = url.trim_end_matches('/');
     if grafana_url.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -218,14 +266,19 @@ pub async fn check_grafana(
 
     let health_url = format!("{grafana_url}/api/health");
     match client.get(&health_url).send().await {
-        Ok(resp) => match resp.error_for_status() {
-            Ok(ok_resp) => match ok_resp.json::<Value>().await {
-                Ok(parsed) => Json(json!({ "ok": true, "body": parsed })).into_response(),
-                Err(err) => Json(json!({ "ok": false, "error": err.to_string() })).into_response(),
-            },
-            Err(err) => Json(json!({ "ok": false, "error": err.to_string() })).into_response(),
+        Ok(resp) if !resp.status().is_success() => {
+            Json(json!({"ok":false,"error":format!("Grafana health returned {}",resp.status())}))
+                .into_response()
+        }
+        Ok(resp) => match resp.json::<Value>().await {
+            Ok(parsed) => Json(json!({ "ok": true, "body": parsed })).into_response(),
+            Err(err) => {
+                Json(json!({ "ok": false, "error": err.without_url().to_string() })).into_response()
+            }
         },
-        Err(err) => Json(json!({ "ok": false, "error": err.to_string() })).into_response(),
+        Err(err) => {
+            Json(json!({ "ok": false, "error": err.without_url().to_string() })).into_response()
+        }
     }
 }
 

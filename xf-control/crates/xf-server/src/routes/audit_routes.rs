@@ -17,7 +17,9 @@ use crate::app_state::SharedState;
 use crate::audit_middleware::is_valid_request_id;
 use crate::auth_guard::{require_auth, MaybePeerAddr};
 
+mod indexed;
 mod page;
+use crate::elasticsearch::EsLogClient;
 
 use page::AuditPage;
 
@@ -53,6 +55,7 @@ pub(crate) fn router(state: &SharedState) -> Router<SharedState> {
 async fn search(
     State(state): State<SharedState>,
     Extension(log): Extension<Arc<AuditLog>>,
+    Extension(es): Extension<Arc<EsLogClient>>,
     peer: MaybePeerAddr,
     headers: HeaderMap,
     query: RawQuery,
@@ -100,6 +103,16 @@ async fn search(
             .into_response();
     };
 
+    if es.config().is_enabled() {
+        return indexed::search(
+            &es,
+            &query,
+            &request_id,
+            page_from.max(0) as usize,
+            size.clamp(1, 500) as usize,
+        )
+        .await;
+    }
     let (hits, total) = read_audit(move || {
         let time = TimeRange::from_query(&query);
         let text = TEXT_FIELDS.map(|field| {
@@ -148,6 +161,7 @@ async fn search(
 async fn filter_options(
     State(state): State<SharedState>,
     Extension(log): Extension<Arc<AuditLog>>,
+    Extension(es): Extension<Arc<EsLogClient>>,
     peer: MaybePeerAddr,
     headers: HeaderMap,
     query: RawQuery,
@@ -166,6 +180,12 @@ async fn filter_options(
         Ok(Query(query)) => query,
         Err(error) => return error.into_response(),
     };
+    if es.config().is_enabled() {
+        return match indexed::filter_options(&es, &query).await {
+            Ok(data) => Json(data).into_response(),
+            Err(err) => indexed::failure(err),
+        };
+    }
     let options = read_audit(move || {
         let time = TimeRange::from_query(&query);
         let mut options = TEXT_FIELDS.map(|_| BTreeSet::new());

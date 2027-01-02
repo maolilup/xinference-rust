@@ -541,7 +541,14 @@ pub fn build_router(state: SharedState) -> Router {
         app = app.route_layer(middleware::from_fn_with_state(state.clone(), record_api_key_metrics));
     }
     app = app
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::model_request_log::record,
+        ))
         .layer(middleware::from_fn_with_state(state.clone(), record_audit))
+        .layer(axum::Extension(std::sync::Arc::new(
+            crate::elasticsearch::EsLogClient::new(state.paths.elasticsearch_config.clone()),
+        )))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(CorsLayer::permissive());
 

@@ -97,6 +97,13 @@ pub(crate) fn note_model_access(model_id: &str, model_type: Option<&str>, allowe
     });
 }
 
+pub(crate) fn observed_model() -> Option<(String, String)> {
+    AUDIT_CONTEXT.try_with(|slot| {
+        let ctx = slot.borrow();
+        (ctx.model_id.clone(), ctx.model_type.to_ascii_lowercase())
+    }).ok()
+}
+
 pub(crate) fn note_requested_model(model_id: Option<&str>) {
     if let Some(model_id) = model_id.filter(|id| !id.is_empty()) {
         let _ = AUDIT_CONTEXT.try_with(|slot| {

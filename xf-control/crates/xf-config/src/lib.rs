@@ -1,5 +1,7 @@
 pub mod abi_base_config;
 mod audit_log_config;
+mod model_request_log_config;
+pub use model_request_log_config::ModelRequestLogConfig;
 pub mod elasticsearch_config;
 pub mod ipc_limits;
 mod model_load_timeouts;
